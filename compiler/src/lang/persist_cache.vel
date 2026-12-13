@@ -96,6 +96,7 @@ const MAGIC_VEL_NOOP: u32 = 0x504E4D56; // "VMNP"
 const MAGIC_VEL_SCAN: u32 = 0x35534D56; // "VMS5" (isTestBuild-aware hashing + locallyUsed flag)
 /// Verified whole-build batch-`stat` no-op hit for `vel` (`M1`, `M3`, `P3`, `D1`).
 pub owned struct VelNoOpHit {
+  pub packageTable: ByteBuf,
   pub moduleCount: u32,
   pub stderrBytes: ByteBuf,
 };
@@ -2826,11 +2827,13 @@ impl PersistCache {
       i = i + 1;
     }
     const stderrBytes := readBytesView(src, &mut r);
+    const packageTable := readBytesView(src, &mut r);
     if (!r.ok || r.pos != src.len) {
       return .Ok(.None);
     }
     return .Ok(.Some((VelNoOpHit){
       .moduleCount = moduleCount,
+      .packageTable = try ByteBuf.fromSlice(a, packageTable),
       .stderrBytes = try ByteBuf.fromSlice(a, stderrBytes),
     }));
   }
@@ -2940,6 +2943,7 @@ impl PersistCache {
     presentPaths: &[ByteBuf],
     absentPaths: &[ByteBuf],
     stderrBytes: &[u8],
+    packageTable: &[u8],
   ) -> Result<bool, AllocError> {
     if (!self.isEnabled() || outputPath.len == 0) {
       return .Ok(true);
@@ -2980,6 +2984,7 @@ impl PersistCache {
       i = i + 1;
     }
     _ := try pushBytes(&mut enc, stderrBytes);
+    _ := try pushBytes(&mut enc, packageTable);
 
     stored := false;
     match &mut self.disk {
@@ -3022,7 +3027,7 @@ pub fn makeVelScanKey(filePath: &[u8], debugInfo: bool) -> Key128 {
   return makeVelScanKeyMode(filePath, debugInfo, false);
 }
 
-/// Pure whole-build no-op cache key for `vel` (`"vel-noop-v3:"` domain tag; zero dir mtimes).
+/// Pure whole-build no-op cache key for `vel` (`"vel-noop-v4:"` domain tag; zero dir mtimes).
 pub fn makeVelNoOpKey(
   actionTag: u32,
   entryAbsPath: &[u8],
@@ -3038,7 +3043,7 @@ pub fn makeVelNoOpKey(
   compilerIdentityHash: ContentHash,
 ) -> Key128 {
   s := ContentHash.stream();
-  ContentHash.append(&mut s, "vel-noop-v3:");
+  ContentHash.append(&mut s, "vel-noop-v4:");
   ContentHash.appendWord(&mut s, (u64)actionTag, 4);
   ContentHash.appendWord(&mut s, (u64)entryAbsPath.len, 4);
   ContentHash.append(&mut s, entryAbsPath);
@@ -3075,7 +3080,7 @@ pub fn makeVelIfaceKey(
   directImportHashes: &[ContentHash],
 ) -> Key128 {
   s := ContentHash.stream();
-  ContentHash.append(&mut s, "vmif-key-v1:");
+  ContentHash.append(&mut s, "vmif-key-v2:");
   ContentHash.appendWord(&mut s, (u64)modulePath.len, 4);
   ContentHash.append(&mut s, modulePath);
   ContentHash.appendWord(&mut s, (u64)triple.len, 4);
@@ -3111,7 +3116,7 @@ pub fn makeVelFragKey(
   directImportHashes: &[ContentHash],
 ) -> Key128 {
   s := ContentHash.stream();
-  ContentHash.append(&mut s, "vel-frag-v3:");
+  ContentHash.append(&mut s, "vel-frag-v4:");
   ContentHash.appendWord(&mut s, (u64)modulePath.len, 4);
   ContentHash.append(&mut s, modulePath);
   ContentHash.appendWord(&mut s, (u64)triple.len, 4);
@@ -3300,7 +3305,7 @@ test "lang.persist_cache VMF3 (owned + zero-copy view), VMS4 scan, and VMNP no-o
       outFile.asBytes(),
       presentPaths.asSlice(),
       absentPaths.asSlice(),
-      "noop-warn\n"
+      "noop-warn\n", ""
       ));
     expectEqual<u64>(pc.counters.noopStores, 1);
 
