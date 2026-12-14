@@ -2261,7 +2261,10 @@ fn shouldSkipTemplateEnvIdent(
     && (isPunct(tokSlice[ti + (usize)1], Tok.TK_PIPE) || isPunct(tokSlice[ti + (usize)1], Tok.TK_PIPE_PIPE))) {
     return true;
   }
-  if (ti > (usize)0 && isPunct(tokSlice[ti - (usize)1], Tok.TK_DOT)) {
+  // Skip member names, but capture the high bound in bytes[lo..hi].
+  // The lexer represents the range operator as two consecutive dots.
+  if (ti > 0 && isPunct(tokSlice[ti - 1], Tok.TK_DOT)
+    && (ti < 2 || !isPunct(tokSlice[ti - 2], Tok.TK_DOT))) {
     return true;
   }
   if (ti > (usize)0 && isPunct(tokSlice[ti - (usize)1], Tok.TK_ARROW) && bDepth > 0) {
