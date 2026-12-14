@@ -414,6 +414,8 @@ pub enum ProjKind {
 pub struct PlaceNode {
   pub parent: u32,
   pub rootLocal: u32,
+  /// Declaration id for a synthesized statement or match binding root.
+  pub stmtDeclId: u32,
   pub projKind: ProjKind,
   pub fieldIdx: u32,
   pub depth: u16,
@@ -661,6 +663,7 @@ impl BorrowCfg {
     try self.places.push(
       (PlaceNode){
       .parent = NO_PLACE,
+      .stmtDeclId = ~(u32)0,
       .rootLocal = id,
       .projKind = ProjKind.Root,
       .fieldIdx = 0,
@@ -767,6 +770,7 @@ impl BorrowCfg {
     try self.places.push(
       (PlaceNode){
       .parent = parent,
+      .stmtDeclId = ~(u32)0,
       .rootLocal = pNode.rootLocal,
       .projKind = kind,
       .fieldIdx = fieldIdx,

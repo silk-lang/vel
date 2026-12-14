@@ -1081,6 +1081,7 @@ impl BodyCfgLowerer {
     ownDrp := tagHasOwnDrop(types, ty);
     nf := structFieldCount(types, ty);
     pid := try self.cfg.addLocalEx(false, isCpy, hasDrp, ownDrp, canHold, nf);
+    self.cfg.places.asMutSlice()[(usize)pid].stmtDeclId = declId;
     try self.synthLocals.push((SynthLocalMap){ .declId = declId, .placeId = pid });
     return .Ok(pid);
   }
