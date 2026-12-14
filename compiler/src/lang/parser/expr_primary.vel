@@ -1919,7 +1919,7 @@ fn parseLambdaBodyExprOrBlock(
     if (finalRetTy.isValid()) {
       if (blkRes.hasTailExpr && bodyExprId != NO_EXPR && !session.types.isVoid(finalRetTy)) {
         const tSp := p.typed.getExpr(bodyExprId).span;
-        bodyExprId = try C.coerceAndCheckVelTarget(p, bodyExprId, finalRetTy, tSp, session);
+        bodyExprId = try C.coerceAndCheckVelReturn(p, bodyExprId, finalRetTy, tSp, session);
         if (blkRes.tailNodeId != ~(u32)0) {
           nodesMut := p.typed.stmtExprNodes.asMutSlice();
           nodesMut[(usize)blkRes.tailNodeId].exprId = bodyExprId;
@@ -1942,7 +1942,7 @@ fn parseLambdaBodyExprOrBlock(
     const bEx := p.typed.getExpr(bodyExprId);
     endBodySpan = bEx.span;
     if (finalRetTy.isValid() && !session.types.isVoid(finalRetTy)) {
-      bodyExprId = try C.coerceAndCheckVelTarget(p, bodyExprId, finalRetTy, endBodySpan, session);
+      bodyExprId = try C.coerceAndCheckVelReturn(p, bodyExprId, finalRetTy, endBodySpan, session);
     } else if (!finalRetTy.isValid()) {
       if (bEx.kind != ExprKind.Error) {
         const decTy := try session.types.decay(bEx.ty);
