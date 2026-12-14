@@ -739,6 +739,8 @@ pub enum DiagCode {
   NotCallable,
   /// V0095: interface call argument count differs from the declared method signature.
   InterfaceCallArityMismatch,
+  /// V0096: a function call does not supply the declared arguments.
+  CallArityMismatch,
 };
 
 /// Action encoded by a `#pragma GCC diagnostic` directive.
@@ -1419,12 +1421,13 @@ impl DiagCode {
       DiagCode.EffectBlockErrorConflict => 314,
       DiagCode.NotCallable => 315,
       DiagCode.InterfaceCallArityMismatch => 316,
+      DiagCode.CallArityMismatch => 317,
     };
   }
 
-  /// Total number of cataloged diagnostic codes (`1..=316`).
+  /// Total number of cataloged diagnostic codes (`1..=317`).
   pub fn catalogCount() -> u32 {
-    return 316;
+    return 317;
   }
 
   /// Looks up a [`DiagCode`] by its numeric ordinal (`1..=160`).
@@ -1746,6 +1749,7 @@ impl DiagCode {
       314 => .Some(DiagCode.EffectBlockErrorConflict),
       315 => .Some(DiagCode.NotCallable),
       316 => .Some(DiagCode.InterfaceCallArityMismatch),
+      317 => .Some(DiagCode.CallArityMismatch),
       _ => .None,
     };
   }
@@ -1767,7 +1771,7 @@ impl DiagCode {
     }
     if (text[0] == 86) {
       // C0221 occupies ordinal 315. Later Vel codes follow it.
-      if (ord == 95) { return .Some(DiagCode.InterfaceCallArityMismatch); }
+      if (ord >= 95 && ord <= 96) { return DiagCode.fromOrdinal(221 + ord); }
       if (ord < 1 || ord > 94) {
         return .None;
       }
@@ -2100,6 +2104,7 @@ impl DiagCode {
       DiagCode.TestRunnerMissing => { return "V0093"; },
       DiagCode.EffectBlockErrorConflict => { return "V0094"; },
       DiagCode.InterfaceCallArityMismatch => { return "V0095"; },
+      DiagCode.CallArityMismatch => { return "V0096"; },
     };
   }
 
@@ -2553,6 +2558,7 @@ impl DiagCode {
       DiagCode.DuplicateTestName => { return "duplicate `test` name in the same module"; },
       DiagCode.TestRunnerMissing => { return "test runner file not found"; },
       DiagCode.InterfaceCallArityMismatch => { return "wrong number of arguments to interface method"; },
+      DiagCode.CallArityMismatch => { return "wrong number of arguments to function"; },
       DiagCode.EffectBlockErrorConflict => {
         return "inferred inline `effect { ... }` mixes incompatible error types; annotate an explicit `! E`";
       },
@@ -3070,6 +3076,7 @@ impl DiagCode {
       DiagCode.TestRunnerMissing => { return "VEL-T"; },
       DiagCode.EffectBlockErrorConflict => { return "VEL-S10"; },
       DiagCode.InterfaceCallArityMismatch => { return "VEL-S8"; },
+      DiagCode.CallArityMismatch => { return "VEL-S1"; },
     };
   }
 }
@@ -3734,9 +3741,9 @@ pub fn replayDeclDiagnostics(
   return .Ok(out);
 }
 
-test "Vel DiagCode catalog V0001..V0095, WarningPolicy replay, formatting, and outer notes" {
+test "Vel DiagCode catalog V0001..V0096, WarningPolicy replay, formatting, and outer notes" {
   a := testAlloc();
-  expectEqual<u32>(DiagCode.catalogCount(), 316);
+  expectEqual<u32>(DiagCode.catalogCount(), 317);
   const c1 := expectSome<DiagCode>(DiagCode.parse("C0001"));
   expectEqual<u32>(c1.ordinal(), 1);
   expectStrEqual(c1.spelling(), "C0001");
@@ -3745,7 +3752,7 @@ test "Vel DiagCode catalog V0001..V0095, WarningPolicy replay, formatting, and o
   expectEqual<u32>(c220.ordinal(), 220);
   expectStrEqual(c220.ledgerGroup(), "LEG-12");
 
-  // Verify Vel codes V0001..V0095 round-trip cleanly and reject out-of-range codes.
+  // Verify Vel codes V0001..V0096 round-trip cleanly and reject out-of-range codes.
   const v1 := expectSome<DiagCode>(DiagCode.parse("V0001"));
   expectEqual<u32>(v1.ordinal(), 221);
   expectStrEqual(v1.spelling(), "V0001");
@@ -3763,7 +3770,7 @@ test "Vel DiagCode catalog V0001..V0095, WarningPolicy replay, formatting, and o
   expectStrEqual(v94.spelling(), "V0094");
   expectStrEqual(v94.ledgerGroup(), "VEL-S10");
 
-  // Round-trip every catalog ordinal 1..=316 through fromOrdinal -> spelling -> parse.
+  // Round-trip every catalog ordinal 1..=317 through fromOrdinal -> spelling -> parse.
   ord: u32 = 1;
   while (ord <= DiagCode.catalogCount()) {
     const dc := expectSome<DiagCode>(DiagCode.fromOrdinal(ord));
@@ -3777,7 +3784,7 @@ test "Vel DiagCode catalog V0001..V0095, WarningPolicy replay, formatting, and o
     .Some(_) => { expectTrue(false); },
     .None => {},
   };
-  match DiagCode.parse("V0096") {
+  match DiagCode.parse("V0097") {
     .Some(_) => { expectTrue(false); },
     .None => {},
   };
