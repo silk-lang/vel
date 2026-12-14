@@ -2900,7 +2900,8 @@ fn emitUnitWhole<'a>(
         if (pair && cand.function.valueCount() > 255 && cand.function.heldCount() <= 96) {
           _ := try cand.function.pack();
         }
-        _ := try WI.record(a, &mut iface.inlineBodies, &cand.function);
+        _ := try WI.recordWithHint(a, &mut iface.inlineBodies, &cand.function,
+          cand.hint == InlineHint.Hint || cand.hint == InlineHint.Always);
       }
     }
     match cached {
