@@ -133,9 +133,9 @@ test import std.testing {
 
 /// Binary magic `"VMIF"` for persisted `ModuleInterface` records (`PersistCache`).
 pub const MAGIC_MOD_IFACE: u32 = 0x46494D56;
-/// v16 combines export offsets with scalar leaves and native inline bodies.
-/// Earlier compilers assigned incompatible layouts to versions 14 and 15.
-pub const MOD_IFACE_VERSION: u32 = 16;
+/// v17 captures interface names referenced by generic templates. Older
+/// environments can omit them and bind names in the instantiating module.
+pub const MOD_IFACE_VERSION: u32 = 17;
 
 /// Sentinel for an absent type or tag index inside [`ExportedTypePool`].
 pub const NO_TYPE_IDX: u32 = ~(u32)0;
@@ -2805,6 +2805,14 @@ fn hashGenericTemplate(
     ContentHash.appendWord(stream, eb.itemDigest.low, 8);
     visited := Vec<u32>.new(a);
     try hashTypeGraphRec(a, pool, exportedInterfaces, eb.typeIdx, stream, &mut visited, 0);
+    if (eb.kind == TemplateEnvKind.Interface) {
+      const ifIdx := findExportedInterfaceIdx(exportedInterfaces, dm, cn);
+      if (ifIdx != NO_TYPE_IDX) {
+        const iface := &exportedInterfaces[(usize)ifIdx];
+        ContentHash.appendWord(stream, iface.ifaceHash.high, 8);
+        ContentHash.appendWord(stream, iface.ifaceHash.low, 8);
+      }
+    }
     if (depth < 16
       && (eb.kind == TemplateEnvKind.Function || eb.kind == TemplateEnvKind.GenericFn || eb.kind == TemplateEnvKind.GenericType)) {
       const hIdx := findExportedTemplateIdx(genericTemplates, dm, cn);
@@ -5179,7 +5187,7 @@ pub fn buildModuleInterfaceView<'a>(
   }
 
   // 4b. Transitively include interfaces referenced by `*dyn` tags in `pool.tags`, `exportedImpls`,
-  //     and generic template `typeParamBounds` so importers always have full `InterfaceRecord`s (`S8`).
+  //     and generic bounds or captures so importers always have full `InterfaceRecord`s (`S8`).
   addedIface := true;
   while (addedIface) {
     addedIface = false;
@@ -5205,6 +5213,13 @@ pub fn buildModuleInterfaceView<'a>(
     const curGts := genericTemplates.asSlice();
     cgi := (usize)0;
     while (cgi < curGts.len) {
+      const bindings := curGts[cgi].envBindings.asSlice();
+      for (bi: usize = 0; bi < bindings.len; bi++) {
+        if (bindings[bi].kind == TemplateEnvKind.Interface) {
+          try needIfMods.push(try ByteBuf.fromSlice(a, bindings[bi].definingModule.asBytes()));
+          try needIfNames.push(try ByteBuf.fromSlice(a, bindings[bi].canonicalName.asBytes()));
+        }
+      }
       const gbs := curGts[cgi].typeParamBounds.asSlice();
       gbi := (usize)0;
       while (gbi < gbs.len) {
@@ -6176,6 +6191,7 @@ fn populateGenericTemplateSlot<'a>(
   deps: &DependencyView<'a>,
   types: &mut TypeArena,
   generics: &mut GenericRegistry,
+  interfaces: &InterfaceRegistry,
   typed: &mut TypedUnit,
   linkNames: &mut Vec<ByteBuf>,
   linkIndex: &mut InternIndex,
@@ -6303,6 +6319,11 @@ fn populateGenericTemplateSlot<'a>(
     } else if (eb.kind == TemplateEnvKind.GenericType || eb.kind == TemplateEnvKind.GenericFn) {
       declId = match generics.findTemplateByCanonical(bDefSlice, bCanSlice) {
         .Some(tIdx) => tIdx,
+        .None => NO_DECL,
+      };
+    } else if (eb.kind == TemplateEnvKind.Interface) {
+      declId = match interfaces.findInterfaceByCanonical(bDefSlice, bCanSlice) {
+        .Some(iIdx) => iIdx,
         .None => NO_DECL,
       };
     } else if (eb.kind == TemplateEnvKind.ModuleAlias) {
@@ -7153,6 +7174,7 @@ fn populateClosedNamespace<'a>(
         deps,
         types,
         generics,
+        interfaces,
         typed,
         linkNames,
         linkIndex,
