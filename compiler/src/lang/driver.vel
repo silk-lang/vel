@@ -1076,6 +1076,9 @@ fn runLlvmBackend<'a>(
       i = i + 1;
     }
   }
+  if (LLVM.isWasm(target) && !fullLto) {
+    _ := try bitcode_mod.resolveWasmFunctionAddresses(a, fragSlice);
+  }
   if (opts.dumpLlvm) {
     fi: usize = 0;
     while (fi < fragSlice.len) {
