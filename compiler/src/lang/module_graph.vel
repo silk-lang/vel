@@ -1528,21 +1528,48 @@ fn guardWord(src: &[u8], cur: &mut Cursor, word: str) -> bool {
 
 // Only recognize a guard when its first statement is an import. Other static
 // declarations belong to the parser, including ones using the same condition.
-fn importGuard(src: &[u8], cur: &mut Cursor, flags: &[ByteBuf]) -> Option<bool> {
+fn importGuard(src: &[u8], cur: &mut Cursor, flags: &[ByteBuf], os: TargetOs) -> Option<bool> {
   c := snapCursor(cur);
   if (!guardWord(src, &mut c, "if") || !guardPunct(src, &mut c, 40)) return .None;
   negate := guardPunct(src, &mut c, 33);
-  if (!guardWord(src, &mut c, "Build") || !guardPunct(src, &mut c, 46)
-    || !guardWord(src, &mut c, "cfg") || !guardPunct(src, &mut c, 40)
-    || !guardPunct(src, &mut c, 34)) return .None;
-  start := c.pos;
-  while (c.pos < src.len && src[c.pos] != 34) {
-    if (src[c.pos] == 92 || src[c.pos] == 10) return .None;
+  skipTrivia(src, &mut c, false);
+  owner := readIdentSpan(src, &mut c);
+  if (!guardPunct(src, &mut c, 46)) return .None;
+  active := false;
+  if (sameBytes(owner, "Build")) {
+    if (!guardWord(src, &mut c, "cfg") || !guardPunct(src, &mut c, 40)
+      || !guardPunct(src, &mut c, 34)) return .None;
+    start := c.pos;
+    while (c.pos < src.len && src[c.pos] != 34) {
+      if (src[c.pos] == 92 || src[c.pos] == 10) return .None;
+      _ := advanceByte(src, &mut c);
+    }
+    flag := src[start..c.pos];
+    if (!guardPunct(src, &mut c, 34) || !guardPunct(src, &mut c, 41)) return .None;
+    for (i: usize = 0; i < flags.len; i++) {
+      if (sameBytes(flags[i].asBytes(), flag)) { active = true; break; }
+    }
+  } else if (sameBytes(owner, "Target") && !negate) {
+    // The dependency graph is resolved before parsing declarations. Accept
+    // only a comparison to a literal OS variant, using the requested target.
+    if (!guardWord(src, &mut c, "os")) return .None;
+    skipTrivia(src, &mut c, false);
+    if (c.pos+1 >= src.len || src[c.pos+1] != 61) return .None;
+    if (src[c.pos] != 61 && src[c.pos] != 33) return .None;
+    negate = src[c.pos] == 33;
     _ := advanceByte(src, &mut c);
-  }
-  flag := src[start..c.pos];
-  if (!guardPunct(src, &mut c, 34) || !guardPunct(src, &mut c, 41)
-    || !guardPunct(src, &mut c, 41) || !guardPunct(src, &mut c, 123)) return .None;
+    _ := advanceByte(src, &mut c);
+    if (!guardWord(src, &mut c, "TargetOs") || !guardPunct(src, &mut c, 46)) return .None;
+    skipTrivia(src, &mut c, false);
+    name := readIdentSpan(src, &mut c);
+    if (sameBytes(name, "Linux")) active = os == TargetOs.Linux;
+    else if (sameBytes(name, "Darwin")) active = os == TargetOs.Darwin;
+    else if (sameBytes(name, "Windows")) active = os == TargetOs.Windows;
+    else if (sameBytes(name, "Wasi")) active = os == TargetOs.Wasi;
+    else if (sameBytes(name, "Freestanding")) active = os == TargetOs.Freestanding;
+    else return .None;
+  } else return .None;
+  if (!guardPunct(src, &mut c, 41) || !guardPunct(src, &mut c, 123)) return .None;
   first := snapCursor(&c);
   skipTrivia(src, &mut first, false);
   prefix := readIdentSpan(src, &mut first);
@@ -1550,10 +1577,7 @@ fn importGuard(src: &[u8], cur: &mut Cursor, flags: &[ByteBuf]) -> Option<bool> 
     if (!guardWord(src, &mut first, "import")) return .None;
   } else if (!sameBytes(prefix, "import")) return .None;
   *cur = c;
-  for (i: usize = 0; i < flags.len; i++) {
-    if (sameBytes(flags[i].asBytes(), flag)) return .Some(!negate);
-  }
-  return .Some(negate);
+  return .Some(active != negate);
 }
 
 /// Scans the contiguous top-of-file import block (`[pub | test] import ...`) without parsing bodies (`I1`).
@@ -1565,7 +1589,7 @@ fn scanImportHeader(
   isTestBuild: bool,
   diags: &mut Vec<GraphDiagnostic>,
   outImports: &mut Vec<ParsedImport>,
-  flags: &[ByteBuf],
+  flags: &[ByteBuf], os: TargetOs,
 ) -> Result<usize, AllocError> {
   cur: Cursor = { .pos = 0, .line = 1, .col = 1 };
   headerEnd: usize = 0;
@@ -1603,7 +1627,7 @@ fn scanImportHeader(
     }
 
     if (!guarded && sameBytes(firstWord, "static")) {
-      if let .Some(active) = importGuard(src, &mut cur, flags) {
+      if let .Some(active) = importGuard(src, &mut cur, flags, os) {
         guarded = true;
         enabled = active;
         continue;
@@ -2558,7 +2582,7 @@ fn propagateDemandFromStmt(
 
 pub fn discoverWithPackages(
   a: AllocRef, entryPath: &[u8], rootDirOpt: Option<&[u8]>, stdlibDirOpt: Option<&[u8]>,
-  debugInfo: bool, isTestBuild: bool, persist: &mut PersistCache, overlays: &[SourceOverlay], packages: &mut Graph, flags: &[ByteBuf],
+  debugInfo: bool, isTestBuild: bool, persist: &mut PersistCache, overlays: &[SourceOverlay], packages: &mut Graph, flags: &[ByteBuf], os: TargetOs,
 ) -> Result<ModuleGraphResult, AllocError> {
   rootDir := match rootDirOpt {
     .Some(value) => try ByteBuf.fromSlice(a, value),
@@ -2624,7 +2648,7 @@ pub fn discoverWithPackages(
   if (useScanCache) {
     match entryStatOpt {
       .Some(entryStat) => {
-        const eScanKey := makeVelScanKeyConfigured(entryPath, debugInfo, isTestBuild, flags);
+        const eScanKey := makeVelScanKeyConfigured(entryPath, debugInfo, isTestBuild, flags, os);
         match try persist.tryLoadVelScanWithStat(eScanKey, entryStat) {
           .Some(cachedScan) => {
             parsed := try parsedFromCached(a, cachedScan.imports.asSlice());
@@ -2680,12 +2704,12 @@ pub fn discoverWithPackages(
     };
     const diagsBefore := diags.len();
     entryImports := Vec<ParsedImport>.new(a);
-    const entryHeaderEnd := try scanImportHeader(a, entryRaw.asBytes(), entryPath, isTestBuild, &mut diags, &mut entryImports, flags);
+    const entryHeaderEnd := try scanImportHeader(a, entryRaw.asBytes(), entryPath, isTestBuild, &mut diags, &mut entryImports, flags, os);
     const entryHash := computeTokensHashExt(entryRaw.asBytes(), debugInfo, isTestBuild);
     if (useScanCache && diags.len() == diagsBefore) {
       match entryStatOpt {
         .Some(entryStat) => {
-          const eScanKey := makeVelScanKeyConfigured(entryPath, debugInfo, isTestBuild, flags);
+          const eScanKey := makeVelScanKeyConfigured(entryPath, debugInfo, isTestBuild, flags, os);
           cImps := try cachedFromParsed(a, entryImports.asSlice());
           _ := try persist.storeVelScan(eScanKey, entryStat, entryHeaderEnd, entryHash, cImps.asSlice());
         },
@@ -2955,7 +2979,7 @@ pub fn discoverWithPackages(
           // Fast path: `VMS5` hit verified against `chosenStat` (zero `open`, `read`, `F_GETPATH`, or lexing!).
           scanHit := false;
           if (useScanCache) {
-            const scanKey := makeVelScanKeyConfigured(chosenAbs.asBytes(), debugInfo, isTestBuild, flags);
+            const scanKey := makeVelScanKeyConfigured(chosenAbs.asBytes(), debugInfo, isTestBuild, flags, os);
             match try persist.tryLoadVelScanWithStat(scanKey, chosenStat) {
               .Some(cachedScan) => {
                 const newId := (u32)modules.len();
@@ -3020,11 +3044,11 @@ pub fn discoverWithPackages(
                       isTestBuild,
                       &mut diags,
                       &mut depImports,
-                      flags
+                      flags, os
                     );
                     const depHash := computeTokensHashExt(depRaw.asBytes(), debugInfo, isTestBuild);
                     if (useScanCache && diags.len() == diagsBefore) {
-                      const scanKey := makeVelScanKeyConfigured(chosenAbs.asBytes(), debugInfo, isTestBuild, flags);
+                      const scanKey := makeVelScanKeyConfigured(chosenAbs.asBytes(), debugInfo, isTestBuild, flags, os);
                       cImps := try cachedFromParsed(a, depImports.asSlice());
                       _ := try persist.storeVelScan(scanKey, chosenStat, depHeaderEnd, depHash, cImps.asSlice());
                     }
@@ -3393,7 +3417,7 @@ pub fn discoverWithOverlays(
 ) -> Result<ModuleGraphResult, AllocError> {
   packages := Graph.empty(a);
   const flags: &[ByteBuf] = { .ptr = nullptr, .len = 0 };
-  return discoverWithPackages(a, entryPath, rootDirOpt, stdlibDirOpt, debugInfo, isTestBuild, persist, overlays, &mut packages, flags);
+  return discoverWithPackages(a, entryPath, rootDirOpt, stdlibDirOpt, debugInfo, isTestBuild, persist, overlays, &mut packages, flags, Target.os);
 }
 
 /// Reachability-only DAG discovery parameterized by `isTestBuild` (`computeTokensHashExt` skips
@@ -3457,16 +3481,17 @@ pub fn discover(
 pub fn discoverWithRunnerPackages(
   a: AllocRef, entryPath: &[u8], runnerPath: &[u8], runnerRootDirOpt: Option<&[u8]>,
   runnerCanonicalOverride: Option<&[u8]>, rootDirOpt: Option<&[u8]>, stdlibDirOpt: Option<&[u8]>,
-  debugInfo: bool, persist: &mut PersistCache, packages: &mut Graph, flags: &[ByteBuf],
+  debugInfo: bool, persist: &mut PersistCache, packages: &mut Graph, flags: &[ByteBuf], os: TargetOs,
 ) -> Result<TestGraphResult, AllocError> {
   const empty: &[SourceOverlay] = { .ptr = nullptr, .len = 0 };
-  projRes := try discoverWithPackages(a, entryPath, rootDirOpt, stdlibDirOpt, debugInfo, true, persist, empty, packages, flags);
+  projRes := try discoverWithPackages(a, entryPath, rootDirOpt, stdlibDirOpt, debugInfo, true, persist, empty, packages, flags, os);
   if (!projRes.ok) {
     return .Ok((TestGraphResult){ .result = projRes, .projModCount = 0 });
   }
+  standard := Graph.empty(a);
   runRes := packages.nodes.len() > 0 && Type.isVariant(&runnerCanonicalOverride, .None)
-  ? (try discoverWithPackages(a, runnerPath, rootDirOpt, stdlibDirOpt, debugInfo, true, persist, empty, packages, flags))
-  : (try discoverWithStdlibMode(a, runnerPath, runnerRootDirOpt, stdlibDirOpt, debugInfo, true, persist));
+  ? (try discoverWithPackages(a, runnerPath, rootDirOpt, stdlibDirOpt, debugInfo, true, persist, empty, packages, flags, os))
+  : (try discoverWithPackages(a, runnerPath, runnerRootDirOpt, stdlibDirOpt, debugInfo, true, persist, empty, &mut standard, flags, os));
   if (!runRes.ok) {
     return .Ok((TestGraphResult){ .result = runRes, .projModCount = 0 });
   }
@@ -3655,7 +3680,7 @@ pub fn discoverWithTestRunner(
   packages := Graph.empty(a);
   const flags: &[ByteBuf] = { .ptr = nullptr, .len = 0 };
   return discoverWithRunnerPackages(a, entryPath, runnerPath, runnerRootDirOpt, runnerCanonicalOverride,
-    rootDirOpt, stdlibDirOpt, debugInfo, persist, &mut packages, flags);
+    rootDirOpt, stdlibDirOpt, debugInfo, persist, &mut packages, flags, Target.os);
 }
 
 // ---------------------------------------------------------------------------
@@ -4052,7 +4077,7 @@ test "lang.module_graph indexes public bindings and collects sorted unique names
   "fn f() -> i32 { return add(L.z(), L.a()) + L.z(); }\n"
   "test \"ignored\" { L.b(); sub(); }\n";
   const flags: &[ByteBuf] = { .ptr = nullptr, .len = 0 };
-  _ := expectOk(scanImportHeader(a, src, "sample.vel", false, &mut diags, &mut imports, flags));
+  _ := expectOk(scanImportHeader(a, src, "sample.vel", false, &mut diags, &mut imports, flags, Target.os));
   expectEqual(diags.len(), (usize)0);
   expectEqual(imports.len(), (usize)3);
   list := imports.asSlice();
@@ -4073,7 +4098,7 @@ test "lang.module_graph evaluates only import guards and keeps static declaratio
   _ := expectOk(flags.push(expectOk(ByteBuf.fromStr(a, "native"))));
   diags := Vec<GraphDiagnostic>.new(a);
   imports := Vec<ParsedImport>.new(a);
-  end := expectOk(scanImportHeader(a, src, "sample.vel", false, &mut diags, &mut imports, flags.asSlice()));
+  end := expectOk(scanImportHeader(a, src, "sample.vel", false, &mut diags, &mut imports, flags.asSlice(), Target.os));
   expectEqual(diags.len(), (usize)0);
   expectEqual(imports.len(), (usize)2);
   expectTrue(imports.asSlice()[0].isPublic);
@@ -4082,10 +4107,23 @@ test "lang.module_graph evaluates only import guards and keeps static declaratio
   expectStrEqual(src[end..src.len], "\nstatic if (Build.cfg(\"native\")) { fn testHost() { call(); } }");
   imports.clear();
   flags.clear();
-  _ := expectOk(scanImportHeader(a, src, "sample.vel", false, &mut diags, &mut imports, flags.asSlice()));
+  _ := expectOk(scanImportHeader(a, src, "sample.vel", false, &mut diags, &mut imports, flags.asSlice(), Target.os));
   expectEqual(imports.len(), (usize)2);
   expectStrEqual(imports.asSlice()[0].targetPath.asStr(), "unavailable");
   expectStrEqual(imports.asSlice()[1].targetPath.asStr(), "portable.os");
-  _ := expectOk(scanImportHeader(a, "static if (Build.cfg(\"off\")) { import a\n", "sample.vel", false, &mut diags, &mut imports, flags.asSlice()));
+  imports.clear();
+  platform: str = "static if (Target.os == TargetOs.Windows) { import win } else { import unix }\n"
+    "static if (Target.os != TargetOs.Windows) { import portable }\n"
+    "static if (Target.os == TargetOs.Windows) { fn windows() {} }";
+  stop := expectOk(scanImportHeader(a, platform, "sample.vel", false, &mut diags, &mut imports, flags.asSlice(), TargetOs.Windows));
+  expectEqual(imports.len(), (usize)1);
+  expectStrEqual(imports.asSlice()[0].targetPath.asStr(), "win");
+  expectStrEqual(platform[stop..platform.len], "\nstatic if (Target.os == TargetOs.Windows) { fn windows() {} }");
+  imports.clear();
+  _ := expectOk(scanImportHeader(a, platform, "sample.vel", false, &mut diags, &mut imports, flags.asSlice(), TargetOs.Linux));
+  expectEqual(imports.len(), (usize)2);
+  expectStrEqual(imports.asSlice()[0].targetPath.asStr(), "unix");
+  expectStrEqual(imports.asSlice()[1].targetPath.asStr(), "portable");
+  _ := expectOk(scanImportHeader(a, "static if (Build.cfg(\"off\")) { import a\n", "sample.vel", false, &mut diags, &mut imports, flags.asSlice(), Target.os));
   expectEqual(diags.len(), (usize)1);
 }
