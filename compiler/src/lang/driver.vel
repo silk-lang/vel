@@ -4802,7 +4802,7 @@ fn runVelCompileCommand(
   // Older cached native units may contain body fragments with stale slice strides.
   if (!useLlvm && target.id() == TargetId.X8664UnknownLinuxGnu) { semanticFlags.appendStr("x86-slice-layout-v2"); }
   if (CU.importScalarOps(&cfg, target)) {
-    semanticFlags.appendStr(wasm ? "scalar-leaves-v1"
+    semanticFlags.appendStr(useLlvm ? "llvm-inline-bodies-v1" : wasm ? "scalar-leaves-v1"
       : target.id() == TargetId.Aarch64AppleDarwin ? "neon-inline-bodies-v1" : "x86-inline-bodies-v3");
   }
   const hash := DC.computeDeclModeHash(mode, targetObj.name(), semanticFlags.finish());

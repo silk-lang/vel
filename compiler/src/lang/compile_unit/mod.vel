@@ -2365,7 +2365,7 @@ fn inlineScalarLeaves<'a>(f: &mut SsaFunction, deps: &DependencyView<'a>) -> Res
 
 pub fn importScalarOps(cfg: &UnitCodegenConfig, target: &CTarget) -> bool {
   return cfg.optLevel == Level.O3 && cfg.enableInline && !cfg.emitDebug && !cfg.emitSeenTable
-    && ((cfg.backend == UnitBackend.Direct && (target.id() == Id.X8664UnknownLinuxGnu || target.id() == Id.Aarch64AppleDarwin))
+    && (((cfg.backend == UnitBackend.Direct || cfg.backend == UnitBackend.Llvm) && (target.id() == Id.X8664UnknownLinuxGnu || target.id() == Id.Aarch64AppleDarwin))
     || (cfg.backend == UnitBackend.Wasm && target.id() == Id.Wasm32UnknownUnknown));
 }
 
@@ -2458,7 +2458,7 @@ fn emitUnitWhole<'a>(
   addrTakenIds := cfg.enableInline || (cfg.icf && !stageSsa)
   ? try collectAddressTakenFunctions(a, bodies, &parsed.typed) : Vec<u32>.new(a);
   const scalarOps := importScalarOps(cfg, target);
-  const nativeOps := scalarOps && cfg.backend == UnitBackend.Direct;
+  const nativeOps := scalarOps && cfg.backend != UnitBackend.Wasm;
   hasImports := false;
   nativeImports := ByteBuf.new(a);
   for (i: usize = 0; scalarOps && i < dependencyCount(deps); i++) {
@@ -2780,7 +2780,20 @@ fn emitUnitWhole<'a>(
           }
         }
       } else if (cfg.enableInline) {
-        _ := try ssa_pipeline.prepare(&mut cand.function, Level.O0, &skipped, false, false);
+        // Each LLVM unit is optimized independently. Expose only explicitly
+        // requested leaves to other units. Use the same bounded, ABI-checked
+        // record format and dependency digest as the native direct backend.
+        const requested := cand.hint == InlineHint.Hint || cand.hint == InlineHint.Always;
+        const share := nativeOps && requested && !cand.internal && !decls[fs.declId].isExportC
+          && cand.function.heldCount() <= 320 && !cand.function.hasIndirectBranch()
+          && eligibleInlineBody(iface, &cand.function);
+        _ := try ssa_pipeline.prepare(&mut cand.function, share ? cfg.optLevel : Level.O0, &skipped, false, false);
+        if (share) {
+          if (cand.function.valueCount() > 255 && cand.function.heldCount() <= 96) {
+            _ := try cand.function.pack();
+          }
+          _ := try WI.recordWithHint(a, &mut iface.inlineBodies, &cand.function, true);
+        }
       }
       li: usize = 0;
       lobjs := info.localObjects.asSlice();
