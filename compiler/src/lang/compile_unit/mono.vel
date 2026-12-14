@@ -4,7 +4,7 @@ import c.ident as Ident
 import c.ident { IdentTable }
 import c.loc { Loc, NO_INSTANCE }
 import lang.body_cache { BodyCacheStore }
-import lang.generics { FunctionHints, GenericRegistry, GenericTemplateKind, MONO_DECL_FLAG, MONO_DECL_MASK }
+import lang.generics { FunctionHints, GenericRegistry, MONO_DECL_FLAG, MONO_DECL_MASK }
 import lang.parser { DeclSession, ParseUnitResult, sameBytes, typeDigest }
 import lang.pragma_state { StdcPragmaState, Visibility }
 import lang.scope { DeclKind, Linkage, ScopeTable }
@@ -13,7 +13,7 @@ import lang.stmt { InternalRefRecord, TypedBody }
 import lang.token_stream { BodyRange }
 import lang.type { TagKind, TypeArena, TypeId, TypeKind }
 import lang.typed_tree {
-  EffectFnSpec, EffectThunkKind, ExprKind, FunctionBodyRecord, LOCAL_MODULE,
+  EffectFnSpec, EffectThunkKind, ExprKind, FunctionBodyRecord, InitKind, LOCAL_MODULE,
   NO_ASM_LABEL, NO_CONST, NO_DECL, NO_EXPR, NO_INIT, SC_STATIC, Span, StmtExprNodeKind, TypedDecl,
 }
 import semantic.content_hash { ContentHash }
@@ -353,7 +353,7 @@ fn noteDropMonoRefsInType(
 }
 
 /// Resolves every `MONO_DECL_FLAG | monoIdx` function reference in newly added file-scope expressions,
-/// newly parsed function bodies, and newly instantiated `GenericDropImpl` entries into real per-unit
+/// newly parsed function bodies, and reachable generic destructors into real per-unit
 /// `Linkage.Internal` decls and worklist bodies, advancing the cursors so prior work is never re-walked.
 pub fn drainMonoRefsInUnit(
   a: AllocRef,
@@ -364,8 +364,7 @@ pub fn drainMonoRefsInUnit(
   unitMonoIdents: &mut Vec<u32>,
   idents: &mut IdentTable,
   drainedFileExprs: &mut usize,
-  drainedBodies: &mut usize,
-  drainedMonoFns: &mut usize) -> Result<bool, AllocError> {
+  drainedBodies: &mut usize) -> Result<bool, AllocError> {
   const fileExCount := parsed.typed.exprs.len();
   ei := *drainedFileExprs;
   while (ei < fileExCount) {
@@ -537,24 +536,11 @@ pub fn drainMonoRefsInUnit(
     bi += 1;
   }
 
-  // Eagerly register every newly instantiated GenericDropImpl mono entry in this unit (`#6` + VEL-G).
-  const monoCount := declSess.generics.monoFns.len();
-  gdi := *drainedMonoFns;
-  while (gdi < monoCount) {
-    const tIdx := (usize)(declSess.generics.monoFns.asSlice()[gdi].templateIdx);
-    if (tIdx < declSess.generics.templates.len()
-      && declSess.generics.templates.asSlice()[tIdx].kind == GenericTemplateKind.GenericDropImpl) {
-      _ := try resolveUnitMonoIdx(a, (u32)gdi,
-        parsed,
-        declSess,
-        unitMonoDeclIds,
-        unitMonoIdents,
-        idents);
-    }
-    gdi += 1;
-  }
-  *drainedMonoFns = monoCount;
-
+  // Importing an interface can instantiate generic destructors for types
+  // exported by an unrelated namespace in the same facade. A cached unit
+  // depends only on the selected items, so emitting those bodies here can
+  // leave references to modules absent from the next target's graph.
+  // Follow the same drop roots as lowerDropGlueFunctions in lower_ssa/synth.
   // Note `InternalRefRecord` edges from each newly parsed body to any `vel_mono__*__Drop__drop__*`
   // functions reachable from its dropped values so `Reconcile` and `BodyCache` preserve internal drop fns.
   const types := &declSess.types;
@@ -602,6 +588,17 @@ pub fn drainMonoRefsInUnit(
       }
     }
     const eLen := bodies.asSlice()[bi].typed.exprs.len();
+    if (!bodies.asSlice()[bi].typed.tryExprs.isEmpty()) {
+      // A returning aggregate may unwind initialized members without a
+      // local drop plan when a subsequent field propagates an error.
+      const inits := bodies.asSlice()[bi].typed.inits.asSlice();
+      for (j: usize = 0; j < inits.len; j++) {
+        const init := inits[j];
+        if (init.kind == InitKind.Aggregate && init.itemsLen > 1 && types.hasDrop(init.ty)) {
+          try noteDropMonoRefsInType(a, init.ty, parsed, declSess, bodies, bi, unitMonoDeclIds, unitMonoIdents, idents, &mut seenDropTags, sp0, 0);
+        }
+      }
+    }
     ei2 := (usize)0;
     while (ei2 < eLen) {
       const ex := bodies.asSlice()[bi].typed.exprs.asSlice()[ei2];
@@ -646,12 +643,25 @@ pub fn drainMonoRefsInUnit(
       }
       mbi += 1;
     }
+    const matches := bodies.asSlice()[bi].typed.matchExprs.asSlice();
+    for (j: usize = 0; j < matches.len; j++) {
+      const ty := matches[j].scrutineeTy;
+      if (!types.isRef(ty) && types.hasDrop(ty)) {
+        try noteDropMonoRefsInType(a, ty, parsed, declSess, bodies, bi, unitMonoDeclIds, unitMonoIdents, idents, &mut seenDropTags, sp0, 0);
+      }
+    }
     const lamLen := bodies.asSlice()[bi].typed.lambdas.len();
     lmi := (usize)0;
     while (lmi < lamLen) {
       const envTy := bodies.asSlice()[bi].typed.lambdas.asSlice()[lmi].envTy;
       if (envTy.isValid() && types.hasDrop(envTy)) {
         try noteDropMonoRefsInType(a, envTy, parsed, declSess, bodies, bi, unitMonoDeclIds, unitMonoIdents, idents, &mut seenDropTags, sp0, 0);
+      }
+      const params := bodies.asSlice()[bi].typed.lambdas.asSlice()[lmi].params.asSlice();
+      for (j: usize = 0; j < params.len; j++) {
+        if (types.hasDrop(params[j].ty)) {
+          try noteDropMonoRefsInType(a, params[j].ty, parsed, declSess, bodies, bi, unitMonoDeclIds, unitMonoIdents, idents, &mut seenDropTags, sp0, 0);
+        }
       }
       lmi += 1;
     }
