@@ -356,7 +356,10 @@ fn validateBodyReads<'a>(reads: &BodyReadSet, env: &BodyReadEnv<'a>) -> bool {
     match env.scope.peekFileTag(r.name) {
       .None => {
         if (r.found) {
-          return false;
+          match env.scope.bodyImportedDigests.get(&r.name) {
+            .Some(digest) => { if (!sameHash(*digest,r.contentDigest)) return false; },
+            .None => { return false; },
+          };
         }
       },
       .Some(value) => {
