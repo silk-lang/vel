@@ -3131,6 +3131,18 @@ fn hasExportNamed(exports: &[ExportedItem], name: &[u8]) -> bool {
   return false;
 }
 
+// Plain enumerators have a secondary unqualified spelling. Reserve the
+// public type name even when its tag or generic template is exported later.
+fn hasLocalPublicType(scope: &ScopeTable, idents: &IdentTable, name: &[u8]) -> bool {
+  if let .Some(id) = idents.lookup(name) {
+    if let .Some(rec) = scope.peekFileOrdinary(id) {
+      return rec.originModuleId == NO_INDEX && rec.isPublic && !rec.isFromCHeader
+        && (rec.kind == DeclKind.Typedef || rec.kind == DeclKind.GenericType);
+    }
+  }
+  return false;
+}
+
 fn hasNameInList(names: &[ByteBuf], name: &[u8]) -> bool {
   i := (usize)0;
   while (i < names.len) {
@@ -4307,7 +4319,7 @@ pub fn buildModuleInterfaceView<'a>(
             ei := (usize)0;
             while (ei < eSpecs.len) {
               const eName := eSpecs[ei].name.asBytes();
-              if (!hasExportNamed(exports.asSlice(), eName)) {
+              if (!hasExportNamed(exports.asSlice(), eName) && !hasLocalPublicType(scope, idents, eName)) {
                 const enumTyIdx := try exportType(a, (TypeId){ .index = st.typeId }, modulePath, types, target, &mut pool, &mut memo);
                 eItem := (ExportedItem){
                   .exportName = try ByteBuf.fromSlice(a, eName),
