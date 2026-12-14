@@ -2518,7 +2518,7 @@ fn encodeStagedUnit(
   prefixed: bool,
   errors: &mut ByteBuf,
 ) -> Result<bool, AllocError> {
-  if (cfg.backend == CU.UnitBackend.Wasm) { return CU.encodeWasmUnit(a, entry, cfg.wasmSimd, unit, filePath, errors); }
+  if (cfg.backend == CU.UnitBackend.Wasm) { return CU.encodeWasmUnit(a, entry, cfg.wasmSimd, cfg.wasmHostImports, unit, filePath, errors); }
   names := Vec<ByteBuf>.new(a);
   try names.push(try ByteBuf.fromSlice(a, filePath));
   sjlj := Vec<bool>.new(a);
@@ -2842,6 +2842,7 @@ owned struct VelWorkerBatchSpec {
   usePersist: bool,
   cacheInterface: bool,
   wasmSimd: bool,
+  wasmHostImports: bool,
   cacheDir: ByteBuf,
   exePath: ByteBuf,
 };
@@ -3016,6 +3017,7 @@ fn runVelWorkerBatchWithLocalAlloc(
   cfg := spec.backend == CU.UnitBackend.Llvm ? UnitCodegenConfig.llvm(level) : UnitCodegenConfig.forLevel(level);
   cfg.backend = spec.backend;
   cfg.wasmSimd = spec.wasmSimd;
+  cfg.wasmHostImports = spec.wasmHostImports;
   cfg.emitDebug = spec.emitDebug;
   cfg.emitSeenTable = spec.emitSeenTable;
   cfg.x86Features = spec.x86Features;
@@ -3444,6 +3446,7 @@ fn compileLevelParallel(
         .hosted = b.hosted,
         .backend = b.cfg.backend,
         .wasmSimd = b.cfg.wasmSimd,
+        .wasmHostImports = b.cfg.wasmHostImports,
         .emitDebug = b.cfg.emitDebug,
         .emitSeenTable = b.cfg.emitSeenTable,
         .x86Features = b.cfg.x86Features,
@@ -4275,7 +4278,9 @@ fn linkModules(
       }
       try fragments.pushBytes(bytes[0..wasmFragmentSize(bytes)]);
     }
-    linked := match WL.link(a, fragments.asBytes(), WL.Options.defaults()) {
+    linkOptions := WL.Options.defaults();
+    linkOptions.hostImports = b.cfg.wasmHostImports;
+    linked := match WL.link(a, fragments.asBytes(), linkOptions) {
       .Ok(result) => result,
       .Err(err) => {
         match err {
@@ -4780,6 +4785,7 @@ fn runVelCompileCommand(
   i = 0;
   while (i < opts.cfgFlags.len()) {
     const flag := opts.cfgFlags.asSlice()[i].asBytes();
+    if (wasm && sameBytes(flag, "wasmHostImports")) cfg.wasmHostImports = true;
     semanticFlags.appendWord((u64)flag.len, 4);
     semanticFlags.append(flag);
     i = i + 1;

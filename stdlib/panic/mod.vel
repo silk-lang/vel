@@ -1,6 +1,33 @@
 // Ambient panic service and default aborting handler (`std.panic`).
-import std.io as io
-import std.os.thread as os_thread
+
+// Panic is below allocation, formatting and OS services in the import graph.
+// A freestanding caller may have neither a file descriptor nor a libc.
+static if (Target.os != TargetOs.Freestanding) {
+  extern fn abort();
+  extern fn write(fd: i32, buf: *const void, count: usize) -> i64;
+  static if (Target.os == TargetOs.Darwin) {
+    extern fn __error() -> *i32;
+  } else {
+    extern fn __errno_location() -> *i32;
+  }
+  fn report(text: str) {
+    offset: usize = 0;
+    while (offset < text.len) {
+      unsafe {
+        n := write(2, (*const void)(text.ptr + offset), text.len - offset);
+        if (n < 0) {
+          static if (Target.os == TargetOs.Darwin) {
+            if (*__error() == 4) continue;
+          } else {
+            if (*__errno_location() == 4) continue;
+          }
+        }
+        if (n <= 0) break;
+        offset += (usize)n;
+      }
+    }
+  }
+}
 
 /// Ambient panic interface. Callable from plain `fn` and `effect fn` without `? Panic`.
 pub ambient interface Panic {
@@ -10,10 +37,13 @@ pub ambient interface Panic {
 
 impl Panic {
   fn die(msg: str) {
-    io.eprint("panic: ");
-    io.eprintln(msg);
-    unsafe {
-      os_thread.abort();
+    static if (Target.os == TargetOs.Freestanding) {
+      unsafe { __builtin_trap(); }
+    } else {
+      report("panic: ");
+      report(msg);
+      report("\n");
+      unsafe { abort(); }
     }
   }
 
