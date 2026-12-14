@@ -168,6 +168,8 @@ pub fn hashU64(v: u64) -> Hash128 {
   return h.finish();
 }
 
+// Structural keys use fields visible to reflection at the call site.
+// Expose every field contributing to identity or use a public key type.
 pub fn hashKey<K>(key: &K) -> u64 {
   static if (Type.same<K, str>()) {
     h := Hasher128.new();
@@ -189,6 +191,9 @@ pub fn hashKey<K>(key: &K) -> u64 {
     }
     return h.finish64();
   } else static if (Type.isStruct<K>()) {
+    static if (Type.fieldCount<K>() == 0 && sizeof(K) != 0) {
+      compileError("std.hash: no visible key fields. Expose the identity fields or use a public key type");
+    }
     h := Hasher128.new();
     static for (f in Type.fields<K>()) {
       h.writeU64(hashKey(&Type.field(key, f)));
@@ -229,6 +234,9 @@ pub fn eqKey<K>(a: &K, b: &K) -> bool {
     }
     return true;
   } else static if (Type.isStruct<K>()) {
+    static if (Type.fieldCount<K>() == 0 && sizeof(K) != 0) {
+      compileError("std.hash: no visible key fields. Expose the identity fields or use a public key type");
+    }
     static for (f in Type.fields<K>()) {
       if (!eqKey(&Type.field(a, f), &Type.field(b, f))) {
         return false;
