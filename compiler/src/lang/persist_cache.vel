@@ -3030,7 +3030,7 @@ pub fn makeVelScanKey(filePath: &[u8], debugInfo: bool) -> Key128 {
   return makeVelScanKeyMode(filePath, debugInfo, false);
 }
 
-/// Pure whole-build no-op cache key for `vel` (`"vel-noop-v4:"` domain tag; zero dir mtimes).
+/// Pure whole-build no-op cache key for `vel` (`"vel-noop-v5:"` domain tag; zero dir mtimes).
 pub fn makeVelNoOpKey(
   actionTag: u32,
   entryAbsPath: &[u8],
@@ -3046,7 +3046,7 @@ pub fn makeVelNoOpKey(
   compilerIdentityHash: ContentHash,
 ) -> Key128 {
   s := ContentHash.stream();
-  ContentHash.append(&mut s, "vel-noop-v4:");
+  ContentHash.append(&mut s, "vel-noop-v5:");
   ContentHash.appendWord(&mut s, (u64)actionTag, 4);
   ContentHash.appendWord(&mut s, (u64)entryAbsPath.len, 4);
   ContentHash.append(&mut s, entryAbsPath);
@@ -3119,7 +3119,7 @@ pub fn makeVelFragKey(
   directImportHashes: &[ContentHash],
 ) -> Key128 {
   s := ContentHash.stream();
-  ContentHash.append(&mut s, "vel-frag-v4:");
+  ContentHash.append(&mut s, "vel-frag-v5:");
   ContentHash.appendWord(&mut s, (u64)modulePath.len, 4);
   ContentHash.append(&mut s, modulePath);
   ContentHash.appendWord(&mut s, (u64)triple.len, 4);
