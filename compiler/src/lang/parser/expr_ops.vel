@@ -4045,9 +4045,13 @@ fn tryParseDynMethodCall(
   parsedArgs := Vec<u32>.new(p.alloc);
   const rpSpan := try appendParenCallArgs(p, &mut parsedArgs, expParams.asSlice(), session, chunkPool, embedPool, idents);
   const callSpan := Span.merge(base.span, rpSpan);
-  const argsStart := (u32)(p.typed.callArgs.len());
   const paLen := parsedArgs.len();
   const epLen := expParams.len();
+  if (paLen != epLen) {
+    try C.emitDiag(p, DiagCode.InterfaceCallArityMismatch, callSpan);
+    return .Ok(.Some(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), callSpan))));
+  }
+  const argsStart := (u32)(p.typed.callArgs.len());
   pai := (usize)0;
   while (pai < paLen) {
     aId := parsedArgs.asSlice()[pai];
