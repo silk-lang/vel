@@ -1382,42 +1382,28 @@ pub fn instantiateGenericType(
   return .Ok(tagTy);
 }
 
+// If the template itself is not visible, recover the imported instance
+// by the same canonical name used at instantiation. A declaration digest
+// alone can conflate equally named private arguments from different modules.
 fn findInstantiatedGenericTagByArgs(
+  a: AllocRef,
   types: &TypeArena,
   tgtOwner: &[u8],
   tgtBase: &[u8],
   subSl: &[TypeId],
-) -> TagId {
+) -> Result<TagId, AllocError> {
+  const name := try Gen.mangleGenericTypeName(a, tgtBase, subSl, types);
   const tc := types.tagCount();
-  ti := (usize)0;
-  while (ti < tc) {
+  for (ti: usize = 0; ti < tc; ti++) {
     const tid := (TagId){ .index = (u32)ti };
     const tr := types.tagRecord(tid);
     if (sameBytes(tr.genericOwnerModule.asBytes(), tgtOwner)
-      && sameBytes(tr.genericTemplateName.asBytes(), tgtBase)) {
-      const gaSl := tr.genericArgTypes.asSlice();
-      if (gaSl.len == subSl.len) {
-        eqAll := true;
-        ak := (usize)0;
-        while (ak < subSl.len) {
-          if (gaSl[ak].index != subSl[ak].index) {
-            const da := typeDigest(types, gaSl[ak]);
-            const db := typeDigest(types, subSl[ak]);
-            if (da.high != db.high || da.low != db.low) {
-              eqAll = false;
-              break;
-            }
-          }
-          ak = ak + (usize)1;
-        }
-        if (eqAll) {
-          return tid;
-        }
-      }
+      && sameBytes(tr.genericTemplateName.asBytes(), tgtBase)
+      && sameBytes(tr.identity.tagName.asBytes(), name.asBytes())) {
+      return .Ok(tid);
     }
-    ti = ti + (usize)1;
   }
-  return TagId.invalid();
+  return .Ok(TagId.invalid());
 }
 
 pub fn resolveGenericImplSelfType(
@@ -1458,7 +1444,7 @@ pub fn resolveGenericImplSelfType(
     if let .Some(tgtTmplIdx) = session.generics.findTemplateByCanonical(tgtOwner.asBytes(), tgtBase.asBytes()) {
       baseTy = try instantiateGenericType(p, tgtTmplIdx, subArgs, sp, session, chunkPool, embedPool, idents);
     } else {
-      const foundTag := findInstantiatedGenericTagByArgs(&session.types, tgtOwner.asBytes(), tgtBase.asBytes(), subArgs.asSlice());
+      const foundTag := try findInstantiatedGenericTagByArgs(p.alloc, &session.types, tgtOwner.asBytes(), tgtBase.asBytes(), subArgs.asSlice());
       if (foundTag.isValid()) {
         baseTy = try session.types.tagType(foundTag);
       }
