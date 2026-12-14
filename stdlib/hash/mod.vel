@@ -182,6 +182,12 @@ pub fn hashKey<K>(key: &K) -> u64 {
       compileError("std.hash.hashKey: tagged enum keys are not supported directly");
     }
     return splitmix64((u64)Type.tagOf(*key));
+  } else static if (Type.isArray<K>()) {
+    h := Hasher128.new();
+    for (i: usize = 0; i < Type.arrayLen<K>(); i++) {
+      h.writeU64(hashKey(&(*key)[i]));
+    }
+    return h.finish64();
   } else static if (Type.isStruct<K>()) {
     h := Hasher128.new();
     static for (f in Type.fields<K>()) {
@@ -217,6 +223,11 @@ pub fn eqKey<K>(a: &K, b: &K) -> bool {
       compileError("std.hash.eqKey: tagged enum keys are not supported directly");
     }
     return Type.tagOf(*a) == Type.tagOf(*b);
+  } else static if (Type.isArray<K>()) {
+    for (i: usize = 0; i < Type.arrayLen<K>(); i++) {
+      if (!eqKey(&(*a)[i], &(*b)[i])) return false;
+    }
+    return true;
   } else static if (Type.isStruct<K>()) {
     static for (f in Type.fields<K>()) {
       if (!eqKey(&Type.field(a, f), &Type.field(b, f))) {
