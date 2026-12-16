@@ -16,6 +16,7 @@ import c.ident as Ident
 import c.loc { Loc as SourceLoc }
 import semantic.content_hash { ContentHash }
 import std.collections.vec { Vec }
+import std.collections.hashmap { HashMap }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 import std.mem.ops { replace, swap }
@@ -101,6 +102,14 @@ pub struct DeclRecord {
   /// `true` when declared with `export` for unmangled C ABI linkage (`V5`).
   pub isExportC: bool,
 };
+
+impl DeclRecord {
+  /// Vel type declarations can take precedence over a local enumerator's
+  /// unqualified spelling. Explicit imports keep their ordinary bindings.
+  pub fn isLocalEnumConst(self: &Self) -> bool {
+    return self.kind == DeclKind.EnumConst && self.originModuleId == NO_INDEX && !self.isFromCHeader;
+  }
+}
 
 /// One tag-namespace (`struct`/`union`/`enum`) record.
 pub struct TagRecord {
@@ -532,6 +541,13 @@ pub owned struct ScopeTable {
   activeTag: Vec<u32>,
   /// Per-`IdentId` file-scope tag binding (`tagId` into `tags`, or `NO_INDEX` if unbound).
   fileTag: Vec<u32>,
+  // File tags have a nominal digest for declaration replay. Body replay
+  // additionally depends on the representation of nested imported fields.
+  pub bodyTagDigests: Vec<ContentHash>,
+  // Imported types can be used without a file-scope tag through aliases,
+  // re-exports and generic helper calls. Cache these by canonical name.
+  pub bodyImportedTags: Vec<u32>,
+  pub bodyImportedDigests: HashMap<u32, ContentHash>,
   /// Stack of active lexical scopes (index 0 is always `ScopeKind.File`).
   frames: Vec<ScopeFrame>,
   /// Undo log for inner-scope ordinary bindings.
@@ -579,6 +595,9 @@ impl ScopeTable {
       .fileOrdinary = Vec<u32>.new(a),
       .activeTag = Vec<u32>.new(a),
       .fileTag = Vec<u32>.new(a),
+      .bodyTagDigests = Vec<ContentHash>.new(a),
+      .bodyImportedTags = Vec<u32>.new(a),
+      .bodyImportedDigests = HashMap<u32, ContentHash>.new(a),
       .frames = frames,
       .ordinaryUndo = Vec<ScopeBindingEntry>.new(a),
       .tagUndo = Vec<ScopeBindingEntry>.new(a),
@@ -1363,6 +1382,12 @@ impl ScopeTable {
       return .None;
     }
     return .Some(self.tags.asSlice()[(usize)slot]);
+  }
+
+  pub fn bodyTagDigest(self: &Self, tag: &TagRecord) -> ContentHash {
+    idx := (usize)tag.tagId;
+    if (idx < self.bodyTagDigests.len()) return self.bodyTagDigests.asSlice()[idx];
+    return tag.contentDigest;
   }
 
   /// Pure non-recording tag lookup by `tagId`.

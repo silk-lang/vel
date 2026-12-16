@@ -337,7 +337,7 @@ fn parseCallArgWithExpected(
   const savedClos := p.hasExpectedClosureSig;
   p.expectedExprTy = expTy;
   p.hasExpectedClosureSig = false;
-  const aId := try parseAssignExpr(p, session, chunkPool, embedPool, idents);
+  const aId := try Parser.parseArgument(p, session, chunkPool, embedPool, idents);
   p.expectedExprTy = savedExp;
   p.hasExpectedClosureSig = savedClos;
   resetExpectedClosureSig(p);
@@ -944,13 +944,20 @@ pub fn tryParsePipeIfaceMethodTarget(
     if let .Some(envIdx) = C.lookupActiveTemplateEnv(p, session, idTok.ident) {
       const topFrame := &p.typeParamFrames.asSlice()[p.typeParamFrames.len() - (usize)1];
       const b := &session.generics.templates.asSlice()[(usize)topFrame.templateIdx].envBindings.asSlice()[envIdx];
-      if (b.kind == TemplateEnvKind.ModuleAlias) {
+      if (b.kind == TemplateEnvKind.Interface) {
+        if ((usize)b.declId >= session.interfaces.interfaces.len()) {
+          TokenStream.restore(&mut p.stream, cp);
+          return .Ok(.None);
+        }
+        foundIface = true;
+        ifaceIdx = b.declId;
+      } else if (b.kind == TemplateEnvKind.ModuleAlias) {
         isAlias = true;
         curModId = b.declId;
       }
     }
   }
-  if (!isAlias) {
+  if (!isAlias && !foundIface) {
     if let .Some(rec) = scopeRecOpt {
       if (rec.kind == DeclKind.Interface) {
         foundIface = true;
@@ -1355,6 +1362,7 @@ fn finishPipeCallableStep(
   const cDec := try session.types.decay(calEx.ty);
   isCallable := false;
   isClosureTarget := false;
+  variadic := false;
   logFnTy := TypeId.invalid();
   callFnTy := TypeId.invalid();
   retTy := session.types.intType();
@@ -1380,6 +1388,7 @@ fn finishPipeCallableStep(
       if (session.types.isFunction(fnTy)) {
         isCallable = true;
         const fNode := session.types.node(fnTy);
+      variadic = fNode.isVariadic;
         retTy = fNode.inner;
         const fps := fNode.params.asSlice();
         fi := (usize)0;
@@ -1410,6 +1419,18 @@ fn finishPipeCallableStep(
   const argsStart := (u32)(p.typed.callArgs.len());
   const aLen := allArgs.len();
   const pLen := paramTys.len();
+  const calleeEx2 := p.typed.getExpr(calleeId);
+  effPipeIdx: Option<usize> = .None;
+  if (calleeEx2.kind == ExprKind.DeclRef && calleeEx2.declKind == DeclKind.Function) {
+    effPipeIdx = DeclSession.findEffectFn(session, calleeEx2.declId);
+  }
+  // Effect services are supplied by the runtime after the user parameters.
+  const hidden := match effPipeIdx { .Some(idx) => session.effectFns.asSlice()[idx].meta.services.len(), .None => (usize)0 };
+  const supplied := aLen + hidden;
+  if (p.velEnabled && (supplied < pLen || (!variadic && supplied > pLen))) {
+    try C.emitDiag(p, DiagCode.CallArityMismatch, fullSpan);
+    return p.typed.addExpr(TT.makeExpr(ExprKind.Error, retTy, fullSpan));
+  }
   ai := (usize)0;
   while (ai < aLen) {
     aId := allArgs.asSlice()[ai];
@@ -1432,11 +1453,6 @@ fn finishPipeCallableStep(
     ccEx := TT.makeExpr(ExprKind.ClosureCall, retTy, fullSpan);
     ccEx.lhs = ccIdx;
     return p.typed.addExpr(ccEx);
-  }
-  const calleeEx2 := p.typed.getExpr(calleeId);
-  effPipeIdx: Option<usize> = .None;
-  if (calleeEx2.kind == ExprKind.DeclRef && calleeEx2.declKind == DeclKind.Function) {
-    effPipeIdx = DeclSession.findEffectFn(session, calleeEx2.declId);
   }
   if let .Some(sIdx) = effPipeIdx {
     return Parser.finishEffectFnCall(p, calleeId, argsStart, (u32)aLen, false, fullSpan, sIdx, session, chunkPool, embedPool, idents);
@@ -1592,7 +1608,13 @@ fn finishConditionalExpr(
     const eSpCur := eInit.span;
     const tIsSlice := Slices.isSliceFatPtrType(&session.types, tTy);
     const eIsSlice := Slices.isSliceFatPtrType(&session.types, eTy);
-    if (tIsSlice && !eIsSlice) {
+    if (!savedExp.isValid() && tInit.kind == ExprKind.StringLit && eInit.kind == ExprKind.StringLit) {
+      const strTy := try C.inferredStringType(p, thenId, session);
+      if (strTy.isValid() && (try C.inferredStringType(p, elseId, session)).isValid()) {
+        thenId = try C.maybeCoerceToSlice(p, thenId, strTy, tSpCur, session);
+        elseId = try C.maybeCoerceToSlice(p, elseId, strTy, eSpCur, session);
+      }
+    } else if (tIsSlice && !eIsSlice) {
       elseId = try C.maybeCoerceToSlice(p, elseId, tTy, eSpCur, session);
     } else if (eIsSlice && !tIsSlice) {
       thenId = try C.maybeCoerceToSlice(p, thenId, eTy, tSpCur, session);
@@ -4018,6 +4040,21 @@ fn finishSliceRangeExpr(
     const strTy := try Slices.materializeSliceType(u8Ty, true, &mut session.types, &p.target);
     curBaseId = try C.maybeCoerceToSlice(p, curBaseId, strTy, base0.span, session);
   }
+  // As with indexing, a checked reference to a fixed array dereferences
+  // implicitly. Use an ordinary deref node to preserve constness and loans.
+  const refTy := session.types.unbrandValue(base0.ty);
+  if (refTy.isValid() && session.types.node(refTy).kind == TypeKind.Ref) {
+    const inner := session.types.node(refTy).inner;
+    if (session.types.node(session.types.unbrandValue(inner)).kind == TypeKind.Array) {
+      const shared := !session.types.node(refTy).refIsMut;
+      const ty := shared ? (try session.types.qualify(inner, Quals.fromBits(QUAL_CONST))) : inner;
+      deref := TT.makeExpr(ExprKind.UnaryOp, ty, base0.span);
+      deref.unaryOp = UnaryOpKind.Deref;
+      deref.lhs = baseId;
+      deref.isLvalue = true;
+      curBaseId = try p.typed.addExpr(deref);
+    }
+  }
   const base := p.typed.getExpr(curBaseId);
   const baseBase := session.types.unqualified(session.types.unbrandValue(session.types.unwrapLifetimeApp(base.ty)));
   resElemTy := TypeId.invalid();
@@ -4280,10 +4317,11 @@ fn parsePostfixCall(
   const basePre := p.typed.getExpr(baseId);
   const bPreDec := try session.types.decay(basePre.ty);
   isClosureCall := false;
+  variadic := false;
   logFnTy := TypeId.invalid();
   callFnTy := TypeId.invalid();
   paramTys := Vec<TypeId>.new(p.alloc);
-  retTy := session.types.intType();
+  retTy := TypeId.invalid();
   calleeIsUnsafe := false;
   if (Closures.isClosureFatPtrType(&session.types, bPreDec)) {
     isClosureCall = true;
@@ -4304,6 +4342,7 @@ fn parsePostfixCall(
     const fnTy := session.types.unbrandValue(session.types.node(session.types.unbrandValue(bPreDec)).inner);
     if (session.types.isFunction(fnTy)) {
       const fNode := session.types.node(fnTy);
+      variadic = fNode.isVariadic;
       calleeIsUnsafe = fNode.isUnsafe;
       if (p.velEnabled) {
         const fps := fNode.params.asSlice();
@@ -4324,9 +4363,27 @@ fn parsePostfixCall(
   const rpSpan := try appendParenCallArgs(p, &mut parsedArgs, paramTys.asSlice(), session, chunkPool, embedPool, idents);
   const base := p.typed.getExpr(baseId);
   const fullSpan := Span.merge(base.span, rpSpan);
+  if (!retTy.isValid()) {
+    if (base.kind != ExprKind.Error) {
+      try C.emitDiag(p, DiagCode.NotCallable, base.span);
+    }
+    return p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullSpan));
+  }
   const argsStart := (u32)(p.typed.callArgs.len());
   const paLen := parsedArgs.len();
   const pLen := paramTys.len();
+  const baseNow := p.typed.getExpr(baseId);
+  effIdx: Option<usize> = .None;
+  if (p.velEnabled && baseNow.kind == ExprKind.DeclRef && baseNow.declKind == DeclKind.Function) {
+    effIdx = DeclSession.findEffectFn(session, baseNow.declId);
+  }
+  // Effect services are supplied by the runtime after the user parameters.
+  const hidden := match effIdx { .Some(idx) => session.effectFns.asSlice()[idx].meta.services.len(), .None => (usize)0 };
+  const supplied := paLen + hidden;
+  if (p.velEnabled && (supplied < pLen || (!variadic && supplied > pLen))) {
+    try C.emitDiag(p, DiagCode.CallArityMismatch, fullSpan);
+    return p.typed.addExpr(TT.makeExpr(ExprKind.Error, retTy, fullSpan));
+  }
   pai := (usize)0;
   while (pai < paLen) {
     aId := parsedArgs.asSlice()[pai];
@@ -4350,11 +4407,6 @@ fn parsePostfixCall(
     ex := TT.makeExpr(ExprKind.ClosureCall, retTy, fullSpan);
     ex.lhs = ccIdx;
     return p.typed.addExpr(ex);
-  }
-  const baseNow := p.typed.getExpr(baseId);
-  effIdx: Option<usize> = .None;
-  if (p.velEnabled && baseNow.kind == ExprKind.DeclRef && baseNow.declKind == DeclKind.Function) {
-    effIdx = DeclSession.findEffectFn(session, baseNow.declId);
   }
   if let .Some(sIdx) = effIdx {
     return Parser.finishEffectFnCall(p, baseId, argsStart, argCount, directHere, fullSpan, sIdx, session, chunkPool, embedPool, idents);
@@ -4463,9 +4515,13 @@ fn tryParseDynMethodCall(
   parsedArgs := Vec<u32>.new(p.alloc);
   const rpSpan := try appendParenCallArgs(p, &mut parsedArgs, expParams.asSlice(), session, chunkPool, embedPool, idents);
   const callSpan := Span.merge(base.span, rpSpan);
-  const argsStart := (u32)(p.typed.callArgs.len());
   const paLen := parsedArgs.len();
   const epLen := expParams.len();
+  if (paLen != epLen) {
+    try C.emitDiag(p, DiagCode.InterfaceCallArityMismatch, callSpan);
+    return .Ok(.Some(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), callSpan))));
+  }
+  const argsStart := (u32)(p.typed.callArgs.len());
   pai := (usize)0;
   while (pai < paLen) {
     aId := parsedArgs.asSlice()[pai];
@@ -5854,7 +5910,7 @@ fn parseStmtExprReturn(
     p.expectedExprTy = savedExpRet;
     if (p.velEnabled && encRetCur.isValid() && !session.types.isVoid(encRetCur)) {
       const retSp := p.typed.getExpr(retExpr).span;
-      retExpr = try C.coerceAndCheckVelTarget(p, retExpr, encRetCur, retSp, session);
+      retExpr = try C.coerceAndCheckVelReturn(p, retExpr, encRetCur, retSp, session);
     } else if (inLambda && !encRetCur.isValid()) {
       const rEx := p.typed.getExpr(retExpr);
       if (rEx.kind != ExprKind.Error) {
@@ -6039,8 +6095,7 @@ fn parseStmtExprDeclInit(
   specTy: TypeId,
   declTy: TypeId,
   isAutoInf: bool,
-  isVelConst: bool,
-  velHadColon: bool,
+  isVelVar: bool,
   session: &mut DeclSession,
   chunkPool: &ChunkPool,
   embedPool: &EmbedPool,
@@ -6054,19 +6109,18 @@ fn parseStmtExprDeclInit(
     p.expectedExprTy = TypeId.invalid();
     p.hasExpectedClosureSig = false;
     eId := try parseAssignExpr(p, session, chunkPool, embedPool, idents);
-    if (isVelConst && !velHadColon) {
-      const rawEx := p.typed.getExpr(eId);
-      if (rawEx.kind == ExprKind.StringLit) {
-        const u8Ty := session.types.scalar(ScalarKind.UnsignedChar);
-        const strTy := try Slices.materializeSliceType(u8Ty, true, &mut session.types, &p.target);
-        eId = try C.coerceAndCheckVelTarget(p, eId, strTy, rawEx.span, session);
+    if (isVelVar) {
+      const strTy := try C.inferredStringType(p, eId, session);
+      if (strTy.isValid()) {
+        const span := p.typed.getExpr(eId).span;
+        eId = try C.coerceAndCheckVelTarget(p, eId, strTy, span, session);
       }
     }
     const ex := p.typed.getExpr(eId);
     initIsAddr = ex.isAddressConst;
     if (ex.kind != ExprKind.Error) {
       const exUnb := session.types.unbrandValue(ex.ty);
-      const keepArr := isVelConst && !velHadColon && !ex.isAddressConst && exUnb.isValid() && session.types.node(exUnb).kind == TypeKind.Array;
+      const keepArr := isVelVar && ex.kind != ExprKind.StringLit && exUnb.isValid() && session.types.node(exUnb).kind == TypeKind.Array;
       inf := ex.ty;
       if (!keepArr) {
         const decTy := try session.types.decay(ex.ty);
@@ -6108,14 +6162,12 @@ pub fn parseStmtExprDecl(
   velName := Ident.NONE;
   velNameSpan := specs.span;
   velTy := specs.ty;
-  velHadColon := true;
   if (isVelVar) {
     _ := replace(&mut specs, try Parser.parseVelModifierPrefix(p, session, chunkPool, embedPool, idents));
     const nameTok := try C.next(p, chunkPool, embedPool, idents);
     velName = nameTok.ident;
     velNameSpan = Span.fromToken(nameTok);
     if (optIsSome(try C.eatPunct(p, Tok.TK_COLON, chunkPool, embedPool, idents))) {
-      velHadColon = true;
       if (isPunct(try C.peek(p, chunkPool, embedPool, idents), Tok.TK_EQ)) {
         specs.storageClass = (specs.storageClass | SC_AUTO);
         specs.hasExplicitType = false;
@@ -6130,7 +6182,6 @@ pub fn parseStmtExprDecl(
         specs.hasExplicitType = true;
       }
     } else {
-      velHadColon = false;
       specs.storageClass = (specs.storageClass | SC_AUTO);
       specs.hasExplicitType = false;
     }
@@ -6155,7 +6206,7 @@ pub fn parseStmtExprDecl(
     initConstValIdx := NO_CONST;
     initIsAddr := false;
     if (optIsSome(try C.eatPunct(p, Tok.TK_EQ, chunkPool, embedPool, idents))) {
-      const initRes := try parseStmtExprDeclInit(p, specs.ty, finalTy, isAutoInf, isVelConst, velHadColon, session, chunkPool, embedPool, idents);
+      const initRes := try parseStmtExprDeclInit(p, specs.ty, finalTy, isAutoInf, isVelVar, session, chunkPool, embedPool, idents);
       finalTy = initRes.finalTy;
       initId = initRes.initId;
       initConstValIdx = initRes.initConstValIdx;
@@ -6183,7 +6234,7 @@ pub fn parseStmtExprDecl(
         initId != NO_INIT
       );
       if (!isTypedef && isVelConst && p.inConstFnBody == 0 && initConstValIdx != NO_CONST && !initIsAddr) {
-        try C.recordConstexprVal(p, decl.name, initConstValIdx);
+        try C.recordLocalConstexprVal(p, decl.name, localTagId, initConstValIdx);
       }
       if (!isTypedef) {
         ln := makeStmtExprNode(StmtExprNodeKind.LocalDecl, decl.nameSpan);
@@ -6368,7 +6419,7 @@ fn parseStmtExprStaticFor(
     const declNodeIdx := (u32)(p.typed.stmtExprNodes.len());
     const localId := (0x80000000 | declNodeIdx);
     _ := try ScopeTable.declareOrdinary(&mut p.scope, hdr.bindIdent, DeclKind.Object, Linkage.None, bindTy.index, localId, bindDig, hdr.bindSpan.toLoc(), false, true);
-    try C.recordConstexprVal(p, hdr.bindIdent, elemCvIdx);
+    try C.recordLocalConstexprVal(p, hdr.bindIdent, localId, elemCvIdx);
     dn := makeStmtExprNode(StmtExprNodeKind.LocalDecl, hdr.bindSpan);
     dn.localDeclId = localId;
     dn.localName = hdr.bindIdent;

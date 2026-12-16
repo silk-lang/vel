@@ -333,9 +333,10 @@ fn effectiveIsCopy(types: &TypeArena, ty: TypeId, strictUnsafe: bool) -> bool {
   return effectiveIsCopyRec(types, ty, strictUnsafe, 0);
 }
 
-/// Returns `true` iff `ty` carries checked references, lifetimes, ownership/Drop semantics, or
-/// (when `strictUnsafe == true`) slices/closures/effects requiring borrow checking.
-pub fn typeNeedsBorrowCheck(types: &TypeArena, ty: TypeId, strictUnsafe: bool, depth: u32) -> bool {
+// An owned value needs move and drop checks even when it carries no loans.
+// In origin-only mode look through ownership to the actual payload, keeping
+// the conservative answer for opaque or deeply nested types.
+fn needsTracking(types: &TypeArena, ty: TypeId, strictUnsafe: bool, depth: u32, originOnly: bool) -> bool {
   if (!ty.isValid() || ty.index < SCALAR_COUNT || depth > 8) {
     return false;
   }
@@ -364,7 +365,7 @@ pub fn typeNeedsBorrowCheck(types: &TypeArena, ty: TypeId, strictUnsafe: bool, d
   if (!cur.isValid() || cur.index < SCALAR_COUNT) {
     return false;
   }
-  if (steps == 16 && (types.hasDrop(ty) || !effectiveIsCopy(types, ty, strictUnsafe))) {
+  if (steps == 16 && (originOnly || types.hasDrop(ty) || !effectiveIsCopy(types, ty, strictUnsafe))) {
     return true;
   }
   n := types.node(cur);
@@ -377,16 +378,17 @@ pub fn typeNeedsBorrowCheck(types: &TypeArena, ty: TypeId, strictUnsafe: bool, d
     },
     TypeKind.Array => {
       if (depth >= 8) {
-        return types.hasDrop(cur) || !effectiveIsCopy(types, cur, strictUnsafe);
+        return originOnly || types.hasDrop(cur) || !effectiveIsCopy(types, cur, strictUnsafe);
       }
-      return typeNeedsBorrowCheck(types, n.inner, strictUnsafe, depth + 1);
+      return needsTracking(types, n.inner, strictUnsafe, depth + 1, originOnly);
     },
     TypeKind.Tag => {
       if (!n.tag.isValid()) {
         return false;
       }
       tr := types.tagRecord(n.tag);
-      if (tr.isOwned || tr.hasOwnDropImpl || tr.lifetimeParamCount > 0) {
+      if (originOnly && !tr.isComplete) return true;
+      if (tr.lifetimeParamCount > 0 || (!originOnly && (tr.isOwned || tr.hasOwnDropImpl))) {
         return true;
       }
       if (tr.isDynFatPtr) {
@@ -402,23 +404,23 @@ pub fn typeNeedsBorrowCheck(types: &TypeArena, ty: TypeId, strictUnsafe: bool, d
         return true;
       }
       if (tr.isSliceFatPtr) {
-        return strictUnsafe || typeNeedsBorrowCheck(types, tr.sliceElemTy, strictUnsafe, depth + 1);
+        return strictUnsafe || needsTracking(types, tr.sliceElemTy, strictUnsafe, depth + 1, originOnly);
       }
       if (tr.kind == TagKind.Enum && !tr.isTaggedEnum) {
         return false;
       }
-      if (tr.copyDropState == 2 && tr.hasDropCached) {
+      if (!originOnly && tr.copyDropState == 2 && tr.hasDropCached) {
         return true;
       }
       if (depth >= 8) {
-        return types.hasDrop(cur) || !effectiveIsCopy(types, cur, strictUnsafe);
+        return originOnly || types.hasDrop(cur) || !effectiveIsCopy(types, cur, strictUnsafe);
       }
       if (tr.isTaggedEnum) {
         vars := tr.variants.asSlice();
         vi: usize = 0;
         while (vi < vars.len) {
           v := &vars[vi];
-          if (v.payloadTy.isValid() && typeNeedsBorrowCheck(types, v.payloadTy, strictUnsafe, depth + 1)) {
+          if (v.payloadTy.isValid() && needsTracking(types, v.payloadTy, strictUnsafe, depth + 1, originOnly)) {
             return true;
           }
           vi = vi + 1;
@@ -429,7 +431,7 @@ pub fn typeNeedsBorrowCheck(types: &TypeArena, ty: TypeId, strictUnsafe: bool, d
       fi: usize = 0;
       while (fi < fields.len) {
         f := &fields[fi];
-        if (f.ty.index >= SCALAR_COUNT && typeNeedsBorrowCheck(types, f.ty, strictUnsafe, depth + 1)) {
+        if (f.ty.index >= SCALAR_COUNT && needsTracking(types, f.ty, strictUnsafe, depth + 1, originOnly)) {
           return true;
         }
         fi = fi + 1;
@@ -440,6 +442,12 @@ pub fn typeNeedsBorrowCheck(types: &TypeArena, ty: TypeId, strictUnsafe: bool, d
       return false;
     },
   }
+}
+
+/// Returns `true` iff `ty` carries checked references, lifetimes, ownership/Drop semantics, or
+/// (when `strictUnsafe == true`) slices/closures/effects requiring borrow checking.
+pub fn typeNeedsBorrowCheck(types: &TypeArena, ty: TypeId, strictUnsafe: bool, depth: u32) -> bool {
+  return needsTracking(types, ty, strictUnsafe, depth, false);
 }
 
 /// Returns `true` iff `ty` is a shared checked reference (`&T`), `const` slice (`&[T]`/`[]const T`/
@@ -1098,6 +1106,7 @@ impl BodyCfgLowerer {
     ownDrp := tagHasOwnDrop(types, ty);
     nf := structFieldCount(types, ty);
     pid := try self.cfg.addLocalEx(false, isCpy, hasDrp, ownDrp, canHold, nf);
+    self.cfg.places.asMutSlice()[(usize)pid].stmtDeclId = declId;
     try self.synthLocals.push((SynthLocalMap){ .declId = declId, .placeId = pid });
     return .Ok(pid);
   }
@@ -1400,6 +1409,17 @@ impl BodyCfgLowerer {
       ExprKind.Subscript => {
         return self.lowerPlaceSubscriptTracked(exprId, body, types, evaluated);
       },
+      ExprKind.Call | ExprKind.ClosureCall | ExprKind.DynCall | ExprKind.EffectRun | ExprKind.AmbientCall => {
+        // Array results have caller-owned temporary storage even when their
+        // elements carry no loans. Slicing/indexing borrows that storage.
+        const ty := stripTypeWrappers(types, ex.ty);
+        if (!ty.isValid() || types.node(ty).kind != TypeKind.Array) { return .Ok(NO_PLACE); }
+        const result := try self.lowerExpr(exprId, body, types);
+        if (result != NO_PLACE || self.terminated) { return .Ok(result); }
+        const tmp := try self.makeTempPlace(false);
+        _ := try self.cfg.emitInit(self.curBlock, tmp, ex.span);
+        return .Ok(tmp);
+      },
       ExprKind.BrandWrap => {
         return self.lowerPlaceExprTracked(ex.lhs, body, types, evaluated);
       },
@@ -1672,6 +1692,9 @@ impl BodyCfgLowerer {
     ex := &body.typed.exprs.asSlice()[(usize)exprId];
     resHoldsLoan := typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0);
     resIsCopy := effectiveIsCopy(types, ex.ty, self.strictUnsafe);
+    if (types.isArithmetic(ex.ty)) {
+      _ := try self.planTemporaryReceiver(ex.lhs, ex.ty, body, types);
+    }
     evaluated := false;
     p := try self.lowerPlaceExprTracked(exprId, body, types, &mut evaluated);
     if (p != NO_PLACE) {
@@ -1791,6 +1814,9 @@ impl BodyCfgLowerer {
         return .Ok(NO_PLACE);
       },
       UnaryOpKind.Deref => {
+        if (types.isArithmetic(ex.ty)) {
+          _ := try self.planTemporaryReceiver(ex.lhs, ex.ty, body, types);
+        }
         p := try self.lowerPlaceExpr(exprId, body, types);
         if (p != NO_PLACE) {
           if (!effectiveIsCopy(types, ex.ty, self.strictUnsafe)) {
@@ -2058,7 +2084,16 @@ impl BodyCfgLowerer {
     _ := try self.lowerExpr(ex.rhs, body, types);
     if (ptrP != NO_PLACE && typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0)) {
       tmp := try self.makeTempPlace(true);
-      _ := try self.cfg.emitAssignOrigin(self.curBlock, tmp, ptrP, ex.span);
+      // Array-to-slice conversion is a borrow, just like array[..].
+      // AssignOrigin alone loses the local lifetime for scalar elements.
+      const base := &body.typed.exprs.asSlice()[(usize)ex.lhs];
+      const ty := stripTypeWrappers(types, base.ty);
+      if (ty.isValid() && types.node(ty).kind == TypeKind.Array) {
+        const kind := isCheckedMutRefLike(types, ex.ty) ? LoanKind.Mut : LoanKind.Shared;
+        _ := try self.cfg.emitBorrow(self.curBlock, tmp, ptrP, kind, ex.span);
+      } else {
+        _ := try self.cfg.emitAssignOrigin(self.curBlock, tmp, ptrP, ex.span);
+      }
       return .Ok(tmp);
     }
     return .Ok(NO_PLACE);
@@ -2067,18 +2102,20 @@ impl BodyCfgLowerer {
   fn lowerExprSliceRange(
     self: &mut Self,
     exprId: u32,
+    shared: bool,
     body: &TypedBody,
     types: &TypeArena,
   ) -> Result<u32, AllocError> {
     ex := &body.typed.exprs.asSlice()[(usize)exprId];
     resHoldsLoan := typeNeedsBorrowCheck(types, ex.ty, self.strictUnsafe, 0);
-    baseTy := body.typed.exprs.asSlice()[(usize)ex.lhs].ty;
+    const base := &body.typed.exprs.asSlice()[(usize)ex.lhs];
+    const baseTy := base.ty;
+    const wantMut := !shared && isCheckedMutRefLike(types, ex.ty);
     baseLval := try self.lowerPlaceExpr(ex.lhs, body, types);
     baseRes: u32 = NO_PLACE;
     if (baseLval != NO_PLACE) {
       if (resHoldsLoan) {
         tmp := try self.makeTempPlace(true);
-        wantMut := isCheckedMutRefLike(types, ex.ty);
         if (isAnyCheckedRefOrSliceOrDyn(types, baseTy) || isRawPointerType(types, baseTy)) {
           _ := try self.cfg.emitReborrow(self.curBlock, tmp, baseLval, wantMut, ex.span);
         } else {
@@ -2090,7 +2127,12 @@ impl BodyCfgLowerer {
         _ := try self.cfg.emitRead(self.curBlock, baseLval, ex.span);
       }
     } else {
-      p := try self.lowerExpr(ex.lhs, body, types);
+      // Converting an array range to &[T] wraps the range in another
+      // SliceRange. Only the final view is observable. Propagate a shared
+      // borrow through fresh ranges, stopping at any independent value.
+      p := base.kind == ExprKind.SliceRange
+        ? (try self.lowerExprSliceRange(ex.lhs, !wantMut, body, types))
+        : (try self.lowerExpr(ex.lhs, body, types));
       if (p != NO_PLACE && resHoldsLoan) {
         tmp := try self.makeTempPlace(true);
         _ := try self.cfg.emitAssignOrigin(self.curBlock, tmp, p, ex.span);
@@ -2242,6 +2284,69 @@ impl BodyCfgLowerer {
     return .Ok(NO_PLACE);
   }
 
+  // Method syntax borrows a receiver in argument zero. Follow reference-
+  // returning calls such as owner.clone().get().load() back to the borrowed
+  // result of clone(). A chain ending in a reference or another value that
+  // can carry loans may keep its receiver alive past the call.
+  fn planTemporaryReceiver(
+    self: &mut Self,
+    receiver: u32,
+    resultTy: TypeId,
+    body: &TypedBody,
+    types: &TypeArena,
+  ) -> Result<bool, AllocError> {
+    exprs := body.typed.exprs.asSlice();
+    args := body.typed.callArgs.asSlice();
+    id := receiver;
+    while (id != NO_EXPR) {
+      ex := &exprs[(usize)id];
+      // Auto-borrow may insert a reference qualification conversion
+      // between the temporary and the method that borrows it.
+      if (ex.kind == ExprKind.Cast && types.isRef(ex.ty) && ex.lhs != NO_EXPR && types.isRef(exprs[(usize)ex.lhs].ty)) {
+        id = ex.lhs;
+        continue;
+      }
+      // A projected field may itself be the receiver of the consuming
+      // call. Follow the borrow through that projection back to its owner.
+      if (ex.kind == ExprKind.MemberAccess ||
+          (ex.kind == ExprKind.UnaryOp && ex.unaryOp == UnaryOpKind.Deref)) {
+        id = ex.lhs;
+        continue;
+      }
+      if (ex.kind == ExprKind.Call && ex.extra > 0 && types.isRef(ex.ty)) {
+        // An intermediate call that can store a loan outside the chain
+        // needs a longer lifetime than the final receiver use.
+        fnTy := stripTypeWrappers(types, exprs[(usize)ex.lhs].ty);
+        if (!fnTy.isValid() || types.node(fnTy).kind != TypeKind.Function
+          || types.node(fnTy).borrowSig.storeEdgeCount != 0) break;
+        id = args[(usize)ex.rhs];
+        continue;
+      }
+      if (
+        ex.kind == ExprKind.UnaryOp
+        && (ex.unaryOp == UnaryOpKind.BorrowShared || ex.unaryOp == UnaryOpKind.BorrowMut)
+        && ex.lhs != NO_EXPR
+      ) {
+        base := &exprs[(usize)ex.lhs];
+        if (base.kind == ExprKind.MemberAccess || (base.kind == ExprKind.UnaryOp && base.unaryOp == UnaryOpKind.Deref)) {
+          id = ex.lhs;
+          continue;
+        }
+        if (
+          base.kind == ExprKind.Call && types.hasDrop(base.ty)
+          // An owned result such as an Arc clone can be independent.
+          // Only a result capable of carrying a loan extends the borrow.
+          && !types.isPointer(resultTy) && !needsTracking(types, resultTy, true, 0, true)
+        ) {
+          // NO_STMT denotes a temporary scoped to this call chain.
+          _ := try self.cfg.recordTempDrop(NO_STMT, ex.lhs);
+        }
+      }
+      break;
+    }
+    return .Ok(true);
+  }
+
   fn lowerExprCall(
     self: &mut Self,
     exprId: u32,
@@ -2264,6 +2369,12 @@ impl BodyCfgLowerer {
     while (ai < ex.extra) {
       aExprId := callArgs[(usize)(ex.rhs + ai)];
       aEx := &body.typed.exprs.asSlice()[(usize)aExprId];
+      if (
+        ai == 0 && hasFnParams && (aEx.kind == ExprKind.UnaryOp || aEx.kind == ExprKind.Call)
+        && types.isRef(aEx.ty) && types.node(calleeFnTy).borrowSig.storeEdgeCount == 0
+      ) {
+        _ := try self.planTemporaryReceiver(aExprId, ex.ty, body, types);
+      }
       handled := false;
       paramTy := TypeId.invalid();
       if (hasFnParams) {
@@ -2880,7 +2991,7 @@ impl BodyCfgLowerer {
         return self.lowerExprSlicePack(exprId, body, types);
       },
       ExprKind.SliceRange => {
-        return self.lowerExprSliceRange(exprId, body, types);
+        return self.lowerExprSliceRange(exprId, false, body, types);
       },
       ExprKind.DynPack => {
         return self.lowerExprDynPack(exprId, body, types);
@@ -3771,7 +3882,10 @@ pub fn buildCfgFromTypedBody(
     }
     if (ld.isParam) {
       _ := try lowerer.cfg.emitInit(lowerer.curBlock, pid, ld.span);
-      if (canHold && ld.paramIndex < 64) {
+      // Moving a by-value handle into an owned enum variant does not
+      // borrow the parameter for the lifetime of a different variant.
+      if (canHold && ld.paramIndex < 64 && (isCpy || lowerer.cfg.allowedReturnParamMask == ~(u64)0
+        || needsTracking(types, ld.ty, true, 0, true))) {
         _ := try lowerer.cfg.emitParamOrigin(lowerer.curBlock, pid, (u16)ld.paramIndex, ld.span);
       }
       if (hasDrp) {

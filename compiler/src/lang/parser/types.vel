@@ -845,7 +845,7 @@ pub owned struct Parser {
   /// Prefix of the session's file constants visible when entering this body.
   pub fileConstexprCount: usize,
   /// Parser-local bindings shadow the file prefix, most recent first.
-  pub declConstexprNames: Vec<u32>,
+  pub declConstexprKeys: Vec<u64>,
   pub declConstexprVals: Vec<u32>,
   pub declFuncSpecsNames: Vec<u32>,
   pub declIsKrFunc: Vec<bool>,
@@ -1013,6 +1013,11 @@ pub fn hashTypeInto(stream: &mut HashStream, arena: &TypeArena, ty: TypeId, dept
     TypeKind.Tag => {
       ContentHash.appendByte(stream, 3);
       const rec := arena.tagRecord(n.tag);
+      const owner := rec.identity.ownerModule.asBytes();
+      if (owner.len > 0) {
+        ContentHash.appendWord(stream, (u64)owner.len, 4);
+        ContentHash.append(stream, owner);
+      }
       ContentHash.append(stream, rec.identity.tagName.asBytes());
       ContentHash.appendByte(stream, (rec.isComplete) ? (u8)1 : (u8)0);
       ContentHash.appendWord(stream, (u64)rec.packAlign, 4);
@@ -1925,6 +1930,16 @@ impl Parser {
   pub fn extractStaticForElems(self: &mut Self, iterExprId: u32, session: &mut DeclSession, idents: &IdentTable) -> Result<StaticForElems, AllocError> {
     const f := getHooks(self).extractStaticForElems;
     return f(self, iterExprId, session, idents);
+  }
+
+  /// Inside a parenthesized argument list a struct literal cannot start the
+  /// enclosing match arm or if-let body. Restore that restriction on exit.
+  pub fn parseArgument(self: &mut Self, session: &mut DeclSession, chunkPool: &ChunkPool, embedPool: &EmbedPool, idents: &IdentTable) -> Result<u32, AllocError> {
+    const saved := self.noStructLit;
+    self.noStructLit = false;
+    const result := self.parseAssignExpr(session, chunkPool, embedPool, idents);
+    self.noStructLit = saved;
+    return result;
   }
 
   pub fn parseAssignExpr(self: &mut Self, session: &mut DeclSession, chunkPool: &ChunkPool, embedPool: &EmbedPool, idents: &IdentTable) -> Result<u32, AllocError> {

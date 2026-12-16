@@ -30,7 +30,7 @@ import lang.borrow_check.cfg {
   mwZero,
   wordsForCount,
 }
-import lang.stmt { DropPlan, OverwriteDropEntry, OverwriteDropKind, TempDropEntry }
+import lang.stmt { DropProjection, DropPlan, OverwriteDropEntry, OverwriteDropKind, TempDropEntry }
 import lang.typed_tree { NO_DECL, NO_EXPR, Span }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
@@ -117,6 +117,8 @@ fn initDropPlanForCfg(a: AllocRef, cfg: &BorrowCfg) -> Result<DropPlan, AllocErr
     .localNeedsFlag = needsFlag,
     .overwriteDrops = Vec<OverwriteDropEntry>.new(a),
     .partialFieldMasks = partialMasks,
+    .projections = Vec<DropProjection>.new(a),
+    .partialStmtLocals = Vec<u32>.new(a),
     .tempDropExprs = temps,
   }
   );
@@ -375,6 +377,49 @@ fn transferInitSingleWrite(
   return .Ok(true);
 }
 
+// Record only the prefixes which must be dropped field by field. A sibling
+// with no partial moves still uses its existing whole-value drop glue.
+fn recordProjection(places: &[PlaceNode], place: u32, decl: u32, plan: &mut DropPlan) -> Result<u32, AllocError> {
+  const node := places[(usize)place];
+  if (node.projKind == ProjKind.Root) return .Ok(NO_PLACE);
+  const parent := try recordProjection(places, node.parent, decl, plan);
+  for (i: usize = 0; i < plan.projections.len(); i++) {
+    const p := plan.projections.asSlice()[i];
+    if (p.decl == decl && p.parent == parent && p.field == node.fieldIdx) return .Ok((u32)i);
+  }
+  const idx := (u32)plan.projections.len();
+  try plan.projections.push((DropProjection){ .decl = decl, .parent = parent, .field = node.fieldIdx });
+  return .Ok(idx);
+}
+
+// A zero partial mask selects whole-object destruction. Moving the only
+// projected field must still select dynamic field flags, even when there
+// are no other live projections. Fields never mentioned in the body also
+// need destruction, so let codegen filter the mask by the actual types.
+fn recordFieldMove(places: &[PlaceNode], field: PlaceNode, plan: &mut DropPlan) -> Result<bool, AllocError> {
+  if (field.projKind != ProjKind.Field || field.derefCount != 0 || !field.hasDrop) return .Ok(false);
+  root := (usize)field.rootLocal;
+  if (places[root].hasOwnDrop) return .Ok(false);
+  if (field.depth > 1) {
+    ancestor := field.parent;
+    while (ancestor != field.rootLocal) {
+      const node := places[(usize)ancestor];
+      if (node.projKind != ProjKind.Field || node.hasOwnDrop) return .Ok(false);
+      ancestor = node.parent;
+    }
+    const id := places[root].stmtDeclId;
+    _ := try recordProjection(places, field.parent, id == NO_DECL ? field.rootLocal : id, plan);
+  }
+  // Bindings are interleaved with projections. Their place ids are not
+  // indices into the declared-local drop plan used by SSA lowering.
+  if (places[root].stmtDeclId != NO_DECL) {
+    try plan.partialStmtLocals.push(places[root].stmtDeclId);
+  } else if (root < plan.partialFieldMasks.len()) {
+    plan.partialFieldMasks.asMutSlice()[root] = ~0ULL;
+  }
+  return .Ok(true);
+}
+
 fn transferInitSingleMove(
   st: &mut InitState64,
   places: &[PlaceNode],
@@ -391,6 +436,7 @@ fn transferInitSingleMove(
   if (op.srcPlace != NO_PLACE) {
     su := (usize)op.srcPlace;
     if (recordDiags && !places[su].isCopy) {
+      try recordFieldMove(places, places[su], dropPlan);
       if (places[su].derefCount > 0) {
         try findings.push(
           makeFinding(
@@ -1142,6 +1188,7 @@ fn transferInitMultiMove(
   if (op.srcPlace != NO_PLACE) {
     su := (usize)op.srcPlace;
     if (recordDiags && !places[su].isCopy) {
+      try recordFieldMove(places, places[su], dropPlan);
       if (places[su].derefCount > 0) {
         try findings.push(
           makeFinding(

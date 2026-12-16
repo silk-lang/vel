@@ -299,6 +299,13 @@ pub struct TempDropEntry {
   pub exprId: u32,
 };
 
+/// A struct prefix of a nested move. Parents precede children in the plan.
+pub struct DropProjection {
+  pub decl: u32,
+  pub parent: u32,
+  pub field: u32,
+};
+
 /// Elaborated drop plan populated by `BorrowCheck` and consumed by `LowerSsa` (`#6` §3.3, `#17`).
 pub owned struct DropPlan {
   pub hasAnyDrops: bool,
@@ -306,6 +313,10 @@ pub owned struct DropPlan {
   pub localNeedsFlag: Vec<bool>,
   pub overwriteDrops: Vec<OverwriteDropEntry>,
   pub partialFieldMasks: Vec<u64>,
+  /// Struct prefixes that need their own field masks after a nested move.
+  pub projections: Vec<DropProjection>,
+  /// Synthesized declaration ids whose payloads need per-field drop flags.
+  pub partialStmtLocals: Vec<u32>,
   pub tempDropExprs: Vec<TempDropEntry>,
 };
 
@@ -317,6 +328,8 @@ impl DropPlan {
       .localNeedsFlag = Vec<bool>.new(a),
       .overwriteDrops = Vec<OverwriteDropEntry>.new(a),
       .partialFieldMasks = Vec<u64>.new(a),
+      .projections = Vec<DropProjection>.new(a),
+      .partialStmtLocals = Vec<u32>.new(a),
       .tempDropExprs = Vec<TempDropEntry>.new(a),
     };
   }
@@ -936,7 +949,6 @@ impl BodyChecker {
     specs: &DeclSpecResult,
     decl: DeclaratorResult,
     isVelVar: bool,
-    velHadColon: bool,
     outStmts: &mut Vec<u32>,
     session: &mut DeclSession,
     chunkPool: &ChunkPool,
@@ -1016,20 +1028,17 @@ impl BodyChecker {
         self.parser.hasExpectedClosureSig = false;
         eId := try self.parser.parseAssignExpr(session, chunkPool, embedPool, idents);
         _ := try BodyChecker.drainParserDiags(self);
-        if (isVelConst && !velHadColon) {
-          const rawEx := self.parser.typed.getExpr(eId);
-          if (rawEx.kind == ExprKind.StringLit) {
-            const u8Ty := session.types.scalar(ScalarKind.UnsignedChar);
-            const strTy := try Slices.materializeSliceType(u8Ty, true, &mut session.types, &self.parser.target);
-            eId = try P.coerceAndCheckVelTarget(&mut self.parser, eId, strTy, rawEx.span, session);
+        if (isVelVar) {
+          const strTy := try P.inferredStringType(&self.parser, eId, session);
+          if (strTy.isValid()) {
+            const span := self.parser.typed.getExpr(eId).span;
+            eId = try P.coerceAndCheckVelTarget(&mut self.parser, eId, strTy, span, session);
             _ := try BodyChecker.drainParserDiags(self);
           }
         }
         const ex := self.parser.typed.getExpr(eId);
         const exUnb := session.types.unbrandValue(ex.ty);
-        const keepArr := isVelConst
-          && !velHadColon
-          && !ex.isAddressConst
+        const keepArr := isVelVar && ex.kind != ExprKind.StringLit
           && exUnb.isValid()
           && session.types.node(exUnb).kind == TypeKind.Array;
         const infTy := keepArr ? ex.ty : (try session.types.decay(session.types.lvalueConvert(ex.ty)));
@@ -1266,7 +1275,7 @@ impl BodyChecker {
           _ := try P.recordDeclAlignas(&mut self.parser, decl.name, specs.alignasBytes);
         }
         if (isConstexpr && constValIdx != NO_CONST) {
-          _ := try P.recordConstexprVal(&mut self.parser, decl.name, constValIdx);
+          _ := try P.recordLocalConstexprVal(&mut self.parser, decl.name, localIdx, constValIdx);
         }
         // Static locals are initialized once statically in `LowerData`, not at runtime.
         if (!isStatic) {
@@ -1289,7 +1298,6 @@ impl BodyChecker {
     velName: u32,
     velNameSpan: Span,
     velTy: TypeId,
-    velHadColon: bool,
     outStmts: &mut Vec<u32>,
     session: &mut DeclSession,
     chunkPool: &ChunkPool,
@@ -1317,7 +1325,6 @@ impl BodyChecker {
           specs,
           decl,
           true,
-          velHadColon,
           outStmts,
           session,
           chunkPool,
@@ -1343,7 +1350,6 @@ impl BodyChecker {
           specs,
           decl,
           false,
-          velHadColon,
           outStmts,
           session,
           chunkPool,
@@ -1440,9 +1446,7 @@ impl BodyChecker {
       const velNameSpan := P.spanFromRef(&self.parser.stream.peekTok);
       self.parser.stream.hasPeek = false;
       velTy := specs.ty;
-      velHadColon := true;
       if (try P.eatPunctBool(&mut self.parser, Tok.TK_COLON, chunkPool, embedPool, idents)) {
-        velHadColon = true;
         if (P.isPunctRef(try P.peekRef(&mut self.parser, chunkPool, embedPool, idents), Tok.TK_EQ)) {
           specs.storageClass = specs.storageClass | SC_AUTO;
           specs.hasExplicitType = false;
@@ -1453,7 +1457,6 @@ impl BodyChecker {
           specs.hasExplicitType = true;
         }
       } else {
-        velHadColon = false;
         specs.storageClass = specs.storageClass | SC_AUTO;
         specs.hasExplicitType = false;
       }
@@ -1466,7 +1469,6 @@ impl BodyChecker {
         velName,
         velNameSpan,
         velTy,
-        velHadColon,
         outStmts,
         session,
         chunkPool,
@@ -1522,7 +1524,6 @@ impl BodyChecker {
       Ident.NONE,
       specs.span,
       specs.ty,
-      true,
       outStmts,
       session,
       chunkPool,
@@ -1808,7 +1809,7 @@ impl BodyChecker {
         false,
         true
       );
-      _ := try P.recordConstexprVal(&mut self.parser, hdr.bindIdent, elemCvIdx);
+      _ := try P.recordLocalConstexprVal(&mut self.parser, hdr.bindIdent, localIdx, elemCvIdx);
       declStmt := makeStmt(StmtKind.Decl, hdr.bindSpan, vd);
       declStmt.localDeclIdx = localIdx;
       const declStId := try BodyChecker.addStmt(self, declStmt);
@@ -2621,7 +2622,7 @@ impl BodyChecker {
     self.parser.expectedClosureRetTy = TypeId.invalid();
     if (self.parser.velEnabled && !isVoidRet) {
       const retSp := self.parser.typed.getExpr(retExpr).span;
-      retExpr = try P.coerceAndCheckVelTarget(&mut self.parser, retExpr, logicalRetTy, retSp, session);
+      retExpr = try P.coerceAndCheckVelReturn(&mut self.parser, retExpr, logicalRetTy, retSp, session);
     }
     const semi := try P.expectPunct(&mut self.parser, Tok.TK_SEMI, chunkPool, embedPool, idents);
     _ := try BodyChecker.drainParserDiags(self);
@@ -3016,7 +3017,13 @@ fn configureBodyParser(
   parser.trackLegacy = parser.warnLegacy || parser.denyLegacy || parser.recordMigrate;
   parser.velModuleId = session.velModuleId;
   parser.velModulePath.clear();
-  try parser.velModulePath.pushBytes(session.velModulePath.asBytes());
+  // Generic bodies use their definition's lexical scope when checking
+  // member visibility, even when instantiated by another module.
+  if (body.monoTemplateIdx != NO_MONO_TEMPLATE) {
+    try parser.velModulePath.pushBytes(session.generics.templates.asSlice()[body.monoTemplateIdx].definingModule.asBytes());
+  } else {
+    try parser.velModulePath.pushBytes(session.velModulePath.asBytes());
+  }
   parser.velOptLevel = session.velOptLevel;
   parser.velDebugInfo = session.velDebugInfo;
   parser.velIsTestBuild = session.velIsTestBuild;

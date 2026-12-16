@@ -80,6 +80,16 @@ import std.collections.vec { Vec }
 import std.mem.layout { AllocError }
 import std.mem.ops { replace }
 
+// An array payload is a value. Decaying it here loses both the bounds
+// and the storage backing a match arm's local binding.
+fn matchArmType(session: &mut DeclSession, ty: TypeId, kind: ExprKind) -> Result<TypeId, AllocError> {
+  const base := session.types.unbrandValue(ty);
+  if (base.isValid() && kind != ExprKind.StringLit && session.types.node(base).kind == TypeKind.Array) {
+    return .Ok(ty);
+  }
+  return session.types.decay(ty);
+}
+
 // Forward declarations for intra-module calls
 pub fn tryFinishAssociatedInherentMethod(
   p: &mut Parser,
@@ -1168,7 +1178,7 @@ pub fn parseMatchArmBlock(
   resTy := session.types.voidType();
   if (lastWasBareExpr && lastExprId != NO_EXPR) {
     const ex := p.typed.getExpr(lastExprId);
-    const dTy := try session.types.decay(ex.ty);
+    const dTy := try matchArmType(session, ex.ty, ex.kind);
     resTy = session.types.lvalueConvert(dTy);
   }
   return .Ok((MatchArmBlockResult){
@@ -2305,7 +2315,7 @@ pub fn parseMatchExpr(
       p.expectedExprTy = TypeId.invalid();
       p.hasExpectedClosureSig = false;
       const bEx := p.typed.getExpr(bodyId);
-      const dTy := try session.types.decay(bEx.ty);
+      const dTy := try matchArmType(session, bEx.ty, bEx.kind);
       bodyTy = session.types.lvalueConvert(dTy);
       if (bEx.kind == ExprKind.BuiltinCall
         && (bEx.builtinKind == BuiltinKind.Unreachable || bEx.builtinKind == BuiltinKind.Trap)) {
@@ -2357,9 +2367,18 @@ pub fn parseMatchExpr(
   // when no outer `expectedExprTy` was active.
   if (p.velEnabled) {
     sliceTargetTy := TypeId.invalid();
+    onlyLiterals := !savedMatchExp.isValid();
+    literalTy := TypeId.invalid();
     si := (usize)0;
     while (si < arms.len()) {
       const a := arms.asSlice()[si];
+      if (!a.diverges && onlyLiterals) {
+        if (a.hasBlockBody || a.bodyId == NO_EXPR) { onlyLiterals = false; }
+        else {
+          literalTy = try C.inferredStringType(p, a.bodyId, session);
+          onlyLiterals = literalTy.isValid();
+        }
+      }
       if (!a.diverges && Slices.isSliceFatPtrType(&session.types, a.bodyTy)) {
         if (!sliceTargetTy.isValid() || (!Slices.sliceIsConst(&session.types, sliceTargetTy) && Slices.sliceIsConst(&session.types, a.bodyTy))) {
           sliceTargetTy = a.bodyTy;
@@ -2367,6 +2386,7 @@ pub fn parseMatchExpr(
       }
       si = si + (usize)1;
     }
+    if (onlyLiterals) { sliceTargetTy = literalTy; }
     if (sliceTargetTy.isValid()) {
       ci := (usize)0;
       while (ci < arms.len()) {
@@ -2994,7 +3014,7 @@ pub fn parseEffectBlock(
   bodyExprId := NO_EXPR;
   if (blkRes.hasTailExpr && blkRes.tailExprId != NO_EXPR && !session.types.isVoid(resTy)) {
     const tSp := p.typed.getExpr(blkRes.tailExprId).span;
-    bodyExprId = try C.coerceAndCheckVelTarget(p, blkRes.tailExprId, resTy, tSp, session);
+    bodyExprId = try C.coerceAndCheckVelReturn(p, blkRes.tailExprId, resTy, tSp, session);
     if (blkRes.tailNodeId != ~(u32)0) {
       nodesMut := p.typed.stmtExprNodes.asMutSlice();
       nodesMut[(usize)blkRes.tailNodeId].exprId = bodyExprId;
@@ -3133,6 +3153,10 @@ pub fn buildServiceCall(
 ) -> Result<u32, AllocError> {
   const irec := &session.interfaces.interfaces.asSlice()[(usize)ifaceIdx];
   const mspec := &irec.methods.asSlice()[(usize)mIdx];
+  if (allArgs.len != mspec.paramTypes.len()) {
+    try C.emitDiag(p, DiagCode.InterfaceCallArityMismatch, fullSpan);
+    return p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullSpan));
+  }
   const reqConst := mspec.receiverIsConst;
   const retTy := mspec.retTy;
   const paramTys := try copyTypeIds(p.alloc, mspec.paramTypes.asSlice());
@@ -3190,6 +3214,10 @@ pub fn tryServiceCall(
   if (isAmbient) {
     const irec2 := &session.interfaces.interfaces.asSlice()[iu];
     const mspec := &irec2.methods.asSlice()[(usize)mIdx];
+    if (allArgs.len != mspec.paramTypes.len()) {
+      try C.emitDiag(p, DiagCode.InterfaceCallArityMismatch, fullSpan);
+      return .Ok(.Some(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullSpan))));
+    }
     const reqConst := mspec.receiverIsConst;
     const retTy := mspec.retTy;
     const paramTys := try copyTypeIds(p.alloc, mspec.paramTypes.asSlice());

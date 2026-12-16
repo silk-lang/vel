@@ -114,6 +114,42 @@ target, reaching the same package by two aliases shares one definition. Reaching
 source roots with the same package name is an error. Both the module graph and the graph of
 reached packages must be acyclic. See [the module invariants](invariants.md) (`M1`–`M6`).
 
+### Optional imports
+
+A file can select imports before dependency resolution. In the import header, wrap
+one or more imports in a guard using a literal flag name or the target OS.
+
+```vel
+import std.io
+static if (!Build.cfg("withoutDatabase")) {
+  import database { Connection }
+}
+static if (Build.cfg("embedded")) {
+  pub import assets { manifest }
+}
+static if (Target.os == TargetOs.Windows) {
+  import filesystem.windows as fs
+} else {
+  import filesystem.posix as fs
+}
+```
+
+Use the same guard at declaration or statement sites that refer to these names.
+Pass flags with `--cfg` or the target's `cfgs` list. A disabled block contributes no
+import edges, exported names or package dependencies to a plan. The manifest
+alias remains reserved. The scan cache includes the selected flags and target OS.
+
+The header scanner recognizes `Build.cfg("name")`, `!Build.cfg("name")` and
+`Target.os` compared with a literal `TargetOs` variant using `==` or `!=`.
+For a cross-build the comparison uses the requested target. Use a braced
+`else` to select a fallback import. Both arms can bind the same alias. Each group
+contains only newline-separated imports, including public, test and C imports.
+Nested guards and general expressions belong in declarations after the import header.
+
+In a project configuration callback, `project.hasCfg("name")` queries the
+command-line flags. Use it to choose matching host libraries. Flags supplied
+by an individual target apply only when compiling that target.
+
 ## From task to compiler
 
 1. **Bootstrap.** Compile only the root `tasks.vel` for the host, with its local helpers and `std`.

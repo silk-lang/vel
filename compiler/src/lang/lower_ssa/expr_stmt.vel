@@ -256,50 +256,36 @@ fn emitOverwriteFlagDrop(
         }
       }
     } else if (ex.kind == ExprKind.MemberAccess && !ex.isArrow && ex.lhs != NO_EXPR) {
+      if let .Some(bit) = ctx.memberBit(innerId, body, types, idents) {
+        return ctx.emitMemberDrop(bit, lv.addr, lv.ty, types);
+      }
       const baseId := unwrapMoveAndBrandExpr(body, ex.lhs);
       if (baseId != NO_EXPR) {
         const baseEx := body.typed.getExpr(baseId);
-        if (baseEx.kind == ExprKind.DeclRef && baseEx.declScopeDepth > 0 && baseEx.declId != NO_DECL
-          && (baseEx.declId & 0x80000000U) == 0 && !ctx.inClosureScope()) {
-          const lid := (usize)baseEx.declId;
-          if (lid < ctx.localDropFlags.len() && lid < ctx.localPartialMasks.len()) {
-            const flagAddr := ctx.localDropFlags.asSlice()[lid];
-            const pMask := ctx.localPartialMasks.asSlice()[lid];
-            if (flagAddr != none()) {
-              if (pMask != 0) {
-                const fi := resolveMemberFieldIndex(types, baseEx.ty, ex.symIdent, ex.fieldIndex, idents);
-                if (fi < 64) {
-                  const cur := try ctx.f.load(Kind.integer(64), flagAddr, 0, 8);
-                  const bitC := try ctx.f.integer(64, 1ULL << (u64)fi);
-                  const masked := try ctx.f.binary(Binary.And, cur, bitC);
-                  const z64 := try ctx.f.integer(64, 0);
-                  const isLive := try ctx.f.compare(Predicate.Ne, masked, z64);
-                  const doBlk := try ctx.f.newBlock();
-                  const skipBlk := try ctx.f.newBlock();
-                  try ctx.f.branchExpecting(isLive, doBlk, skipBlk, expectTrue);
-                  ctx.f.startBlock(doBlk);
-                  try ctx.emitCallDropGlue(lv.addr, lv.ty, types);
-                  try ctx.f.jump(skipBlk);
-                  ctx.f.startBlock(skipBlk);
-                  return .Ok(true);
-                }
-              } else {
-                const flag := try ctx.f.load(Kind.integer(8), flagAddr, 0, 1);
-                const z8 := try ctx.f.integer(8, 0);
-                const isLive := try ctx.f.compare(Predicate.Ne, flag, z8);
-                const doBlk := try ctx.f.newBlock();
-                const skipBlk := try ctx.f.newBlock();
-                try ctx.f.branchExpecting(isLive, doBlk, skipBlk, expectTrue);
-                ctx.f.startBlock(doBlk);
-                try ctx.emitCallDropGlue(lv.addr, lv.ty, types);
-                try ctx.f.jump(skipBlk);
-                ctx.f.startBlock(skipBlk);
-                return .Ok(true);
-              }
+        if (baseEx.kind == ExprKind.DeclRef && baseEx.declScopeDepth > 0 && baseEx.declId != NO_DECL) {
+          if ((baseEx.declId & 0x80000000U) == 0 && !ctx.inClosureScope()) {
+            const lid := (usize)baseEx.declId;
+            if (lid < ctx.localDropFlags.len() && ctx.localDropFlags.asSlice()[lid] != none()) {
+              const wholeFlag := ctx.localDropFlags.asSlice()[lid];
+              const flag := try ctx.f.load(Kind.integer(8), wholeFlag, 0, 1);
+              const z8 := try ctx.f.integer(8, 0);
+              const isLive := try ctx.f.compare(Predicate.Ne, flag, z8);
+              const doBlk := try ctx.f.newBlock();
+              const skipBlk := try ctx.f.newBlock();
+              try ctx.f.branchExpecting(isLive, doBlk, skipBlk, expectTrue);
+              ctx.f.startBlock(doBlk);
+              try ctx.emitCallDropGlue(lv.addr, lv.ty, types);
+              try ctx.f.jump(skipBlk);
+              ctx.f.startBlock(skipBlk);
+              return .Ok(true);
             }
           }
         }
       }
+      // A nested field that was never moved has no child mask. Its
+      // overwrite owns just this field. Applying a root mask to a field
+      // address would use the wrong layout and disarm sibling drops.
+      return ctx.emitCallDropGlue(lv.addr, lv.ty, types);
     }
   }
   if (entryLocalId != NO_DECL) {
@@ -956,6 +942,7 @@ fn lowerExprCore(
       return .Ok(loaded);
     },
     ExprKind.Subscript | ExprKind.MemberAccess => {
+      const tempStart := ctx.tempDrops.len();
       const lv := try lowerLValue(ctx, exprId, body, unitDecls, session, embedPool, idents);
       if (session.types.node(uqTy).kind == TypeKind.Array) {
         return .Ok(lv.addr);
@@ -963,6 +950,9 @@ fn lowerExprCore(
       const loaded := try Num.loadLValue(ctx, lv, &session.types);
       if (ctx.hasActiveDrops && ex.kind == ExprKind.MemberAccess && !ex.isArrow && !session.types.isCopy(ex.ty)) {
         try ctx.clearDropFlagOnMoveExpr(exprId, body, &session.types, idents);
+      }
+      if (ctx.tempDrops.len() > tempStart && session.types.isArithmetic(ex.ty)) {
+        try ctx.emitTempDropsSince(tempStart, &session.types);
       }
       return .Ok(loaded);
     },
@@ -994,7 +984,15 @@ fn lowerExprCore(
       return lowerConditional(ctx, ex, body, unitDecls, session, embedPool, idents);
     },
     ExprKind.Call => {
-      return Calls.lowerCall(ctx, ex, body, unitDecls, session, embedPool, idents);
+      const tempStart := ctx.tempDrops.len();
+      const result := try Calls.lowerCall(ctx, ex, body, unitDecls, session, embedPool, idents);
+      // A checked reference may feed the next method in a chain. Release
+      // borrowed receivers only after that chain consumes the reference,
+      // inside the current branch for conditional and short-circuit calls.
+      if (ctx.tempDrops.len() > tempStart && !session.types.isRef(ex.ty)) {
+        try ctx.emitTempDropsSince(tempStart, &session.types);
+      }
+      return .Ok(result);
     },
     ExprKind.VaStart => {
       const vaAddr := try Calls.lowerVaListAddr(ctx, ex.lhs, body, unitDecls, session, embedPool, idents);
@@ -1369,6 +1367,7 @@ fn lowerUnaryOp(
       return .Ok(v);
     },
     UnaryOpKind.Deref => {
+      const tempStart := ctx.tempDrops.len();
       const ptr := try lowerExpr(ctx, ex.lhs, body, unitDecls, session, embedPool, idents);
       if (ctx.analyzable && !session.types.isFunction(ex.ty)) {
         const nullP := try ctx.f.null();
@@ -1378,7 +1377,11 @@ fn lowerUnaryOp(
       if (isAggregateType(&session.types, ex.ty) || session.types.isFunction(ex.ty)) {
         return .Ok(ptr);
       }
-      return Num.loadLValue(ctx, plainLValue(ptr, ex.ty, isVolatileType(&session.types, ex.ty)), &session.types);
+      const value := try Num.loadLValue(ctx, plainLValue(ptr, ex.ty, isVolatileType(&session.types, ex.ty)), &session.types);
+      if (ctx.tempDrops.len() > tempStart && session.types.isArithmetic(ex.ty)) {
+        try ctx.emitTempDropsSince(tempStart, &session.types);
+      }
+      return .Ok(value);
     },
     UnaryOpKind.ComplexReal | UnaryOpKind.ComplexImag => {
       return lowerUnaryComplex(ctx, ex, body, unitDecls, session, embedPool, idents);
@@ -2241,17 +2244,7 @@ fn lowerStmtExprLocalDeclNode(
   }
   if (ctx.hasActiveDrops) {
     if (session.types.hasDrop(nd.localTy) && ctx.f.isOpen()) {
-      const flagSlot := try ctx.f.slotOf(1, 1);
-      const initFlag := try ctx.f.integer(8, (nd.localInitId != NO_INIT) ? 1ULL : 0ULL);
-      try ctx.f.store(initFlag, flagSlot, 0, 1);
-      try ctx.dropEntries.push((DropEntry){
-        .addr = slot,
-        .ty = nd.localTy,
-        .localId = NO_DECL,
-        .flagAddr = flagSlot,
-        .partialMask = 0,
-        .stmtLocalId = nd.localDeclId,
-      });
+      try ctx.registerStmtDrop(nd.localDeclId, slot, nd.localTy, nd.localInitId != NO_INIT, body, &session.types);
     }
     try ctx.emitTempDropsSince(tempStart, &session.types);
   }
@@ -2736,17 +2729,7 @@ fn lowerMatchArm(
     if (!scrutIsRef && ctx.hasActiveDrops && !session.types.isCopy(b.ty)) {
       movedScrutinee = true;
       if (session.types.hasDrop(b.ty)) {
-        const bFlag := try ctx.f.slotOf(1, 1);
-        const one8 := try ctx.f.integer(8, 1);
-        try ctx.f.store(one8, bFlag, 0, 1);
-        try ctx.dropEntries.push((DropEntry){
-          .addr = bSlot,
-          .ty = b.ty,
-          .localId = NO_DECL,
-          .flagAddr = bFlag,
-          .partialMask = 0,
-          .stmtLocalId = b.localDeclId,
-        });
+        try ctx.registerStmtDrop(b.localDeclId, bSlot, b.ty, true, body, &session.types);
       }
     }
     bi = bi + (usize)1;

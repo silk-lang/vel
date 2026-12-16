@@ -96,6 +96,7 @@ const MAGIC_VEL_NOOP: u32 = 0x504E4D56; // "VMNP"
 const MAGIC_VEL_SCAN: u32 = 0x36534D56; // "VMS6" (Phase 1 modern Vel syntax / type keyword)
 /// Verified whole-build batch-`stat` no-op hit for `vel` (`M1`, `M3`, `P3`, `D1`).
 pub owned struct VelNoOpHit {
+  pub packageTable: ByteBuf,
   pub moduleCount: u32,
   pub stderrBytes: ByteBuf,
 };
@@ -2601,11 +2602,13 @@ impl PersistCache {
       i = i + 1;
     }
     const stderrBytes := readBytesView(src, &mut r);
+    const packageTable := readBytesView(src, &mut r);
     if (!r.ok || r.pos != src.len) {
       return .Ok(.None);
     }
     return .Ok(.Some((VelNoOpHit){
       .moduleCount = moduleCount,
+      .packageTable = try ByteBuf.fromSlice(a, packageTable),
       .stderrBytes = try ByteBuf.fromSlice(a, stderrBytes),
     }));
   }
@@ -2713,10 +2716,12 @@ impl PersistCache {
     linkDigest: ContentHash,
     outputPath: &[u8],
     presentPaths: &[ByteBuf],
+    inputStats: &[StatBatchEntry],
     absentPaths: &[ByteBuf],
     stderrBytes: &[u8],
+    packageTable: &[u8],
   ) -> Result<bool, AllocError> {
-    if (!self.isEnabled() || outputPath.len == 0) {
+    if (!self.isEnabled() || outputPath.len == 0 || inputStats.len != presentPaths.len) {
       return .Ok(true);
     }
     a := self._alloc;
@@ -2736,7 +2741,9 @@ impl PersistCache {
     while (i < presentPaths.len) {
       const path := presentPaths[i].asBytes();
       if (path.len > 0) {
-        const inputStat := try batch.stat(path);
+        // Preserve the timestamp observed before reading. Re-statting at
+        // link time could attribute old code to a newer on-disk input.
+        const inputStat := inputStats[i];
         if (!inputStat.exists) {
           return .Ok(true);
         }
@@ -2755,6 +2762,7 @@ impl PersistCache {
       i = i + 1;
     }
     _ := try pushBytes(&mut enc, stderrBytes);
+    _ := try pushBytes(&mut enc, packageTable);
 
     stored := false;
     match &mut self.disk {
@@ -2778,26 +2786,37 @@ impl PersistCache {
   }
 }
 
-/// Pure stat-memoized scan cache key for one `.vel` file (`"vmsc-key-v2:"`), parameterized by
-/// `isTestBuild` because non-test builds skip top-level `test "..." { ... }` blocks during token
-/// hashing.
-pub fn makeVelScanKeyMode(filePath: &[u8], debugInfo: bool, isTestBuild: bool) -> Key128 {
+/// The scan stores enabled edges. Mix in the canonical flag list before lookup.
+pub fn makeVelScanKeyConfigured(filePath: &[u8], debugInfo: bool, isTestBuild: bool, flags: &[ByteBuf], os: TargetOs) -> Key128 {
   s := ContentHash.stream();
-  ContentHash.append(&mut s, "vmsc-key-v2:");
+  ContentHash.append(&mut s, "vmsc-key-v6:");
+  ContentHash.appendByte(&mut s, (u8)os);
   ContentHash.appendWord(&mut s, (u64)filePath.len, 4);
   ContentHash.append(&mut s, filePath);
   ContentHash.appendByte(&mut s, debugInfo ? (u8)1 : (u8)0);
   ContentHash.appendByte(&mut s, isTestBuild ? (u8)1 : (u8)0);
+  for (i: usize = 0; i < flags.len; i++) {
+    ContentHash.appendWord(&mut s, (u64)flags[i].len(), 4);
+    ContentHash.append(&mut s, flags[i].asBytes());
+  }
   const h := ContentHash.finish(s);
   return (Key128){ .high = h.high, .low = h.low };
 }
 
-/// Pure stat-memoized scan cache key for one `.vel` file (`"vmsc-key-v2:"`).
+/// Pure stat-memoized scan cache key for one `.vel` file (`"vmsc-key-v6:"`), parameterized by
+/// `isTestBuild` because non-test builds skip top-level `test "..." { ... }` blocks during token
+/// hashing.
+pub fn makeVelScanKeyMode(filePath: &[u8], debugInfo: bool, isTestBuild: bool) -> Key128 {
+  const empty: &[ByteBuf] = { .ptr = nullptr, .len = 0 };
+  return makeVelScanKeyConfigured(filePath, debugInfo, isTestBuild, empty, Target.os);
+}
+
+/// Pure stat-memoized scan cache key for one `.vel` file (`"vmsc-key-v6:"`).
 pub fn makeVelScanKey(filePath: &[u8], debugInfo: bool) -> Key128 {
   return makeVelScanKeyMode(filePath, debugInfo, false);
 }
 
-/// Pure whole-build no-op cache key for `vel` (`"vel-noop-v4:"` domain tag; zero dir mtimes).
+/// Pure whole-build no-op cache key for `vel` (`"vel-noop-v9:"` domain tag; zero dir mtimes).
 pub fn makeVelNoOpKey(
   actionTag: u32,
   entryAbsPath: &[u8],
@@ -2813,7 +2832,7 @@ pub fn makeVelNoOpKey(
   compilerIdentityHash: ContentHash,
 ) -> Key128 {
   s := ContentHash.stream();
-  ContentHash.append(&mut s, "vel-noop-v4:");
+  ContentHash.append(&mut s, "vel-noop-v9:");
   ContentHash.appendWord(&mut s, (u64)actionTag, 4);
   ContentHash.appendWord(&mut s, (u64)entryAbsPath.len, 4);
   ContentHash.append(&mut s, entryAbsPath);
@@ -2850,7 +2869,7 @@ pub fn makeVelIfaceKey(
   directImportHashes: &[ContentHash],
 ) -> Key128 {
   s := ContentHash.stream();
-  ContentHash.append(&mut s, "vmif-key-v1:");
+  ContentHash.append(&mut s, "vmif-key-v2:");
   ContentHash.appendWord(&mut s, (u64)modulePath.len, 4);
   ContentHash.append(&mut s, modulePath);
   ContentHash.appendWord(&mut s, (u64)triple.len, 4);
@@ -2886,7 +2905,7 @@ pub fn makeVelFragKey(
   directImportHashes: &[ContentHash],
 ) -> Key128 {
   s := ContentHash.stream();
-  ContentHash.append(&mut s, "vel-frag-v4:");
+  ContentHash.append(&mut s, "vel-frag-v9:");
   ContentHash.appendWord(&mut s, (u64)modulePath.len, 4);
   ContentHash.append(&mut s, modulePath);
   ContentHash.appendWord(&mut s, (u64)triple.len, 4);
@@ -3074,8 +3093,9 @@ test "lang.persist_cache VMF3 (owned + zero-copy view), VMS4 scan, and VMNP no-o
       linkDigest,
       outFile.asBytes(),
       presentPaths.asSlice(),
+      srcStats.asSlice(),
       absentPaths.asSlice(),
-      "noop-warn\n"
+      "noop-warn\n", ""
       ));
     expectEqual<u64>(pc.counters.noopStores, 1);
 
@@ -3166,6 +3186,18 @@ test "lang.persist_cache VMF3 (owned + zero-copy view), VMS4 scan, and VMNP no-o
     const mutatedStats := expectOk<Vec<StatBatchEntry>, FsError>(fs.statBatch(a, srcStSlice));
     expectNone<CachedVelScan>(expectOk(pc2.tryLoadVelScanWithStat(scanKey, mutatedStats.asSlice()[0])));
     expectNone<VelNoOpHit>(expectOk(pc2.tryVelNoOpHit(noopKey)));
+
+    // A build that began before the edit can finish linking afterwards.
+    // Its bytes still describe the earlier source, even on a new key.
+    lateKey := Key128.hash("late-noop");
+    files := Vec<ByteBuf>.new(a);
+    _ := expectOk(files.push(expectOk(srcFile.clone(a))));
+    none := Vec<ByteBuf>.new(a);
+    _ := expectOk(pc2.recordVelNoOp(
+      lateKey, 1, linkDigest, outFile.asBytes(), files.asSlice(), srcStats.asSlice(), none.asSlice(), "", ""
+    ));
+    _ := expectOk(pc2.flush());
+    expectNone<VelNoOpHit>(expectOk(pc2.tryVelNoOpHit(lateKey)));
   }
 }
 

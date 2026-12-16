@@ -64,6 +64,7 @@ import lang.typed_tree {
   EffectThunkKind,
   EffectThunkRecord,
   ExprKind,
+  InitKind,
   LambdaCapture,
   LambdaRecord,
   MatchBinding,
@@ -150,6 +151,20 @@ pub struct ResultWire {
   pub valid: bool,
 };
 
+/// An independently tracked, partially moved struct inside another struct.
+/// The parent bit guards the whole subtree, including the unmentioned fields.
+pub struct ChildMask {
+  pub parent: u64,
+  pub field: u32,
+  pub flag: u64,
+  pub projection: u32,
+};
+
+pub struct FieldBit {
+  pub flag: u64,
+  pub field: u32,
+};
+
 /// One live value registered on `SsaLowerer.dropEntries` for deterministic LIFO drop (`#6` §3.3).
 pub struct DropEntry {
   pub addr: u64,
@@ -164,6 +179,8 @@ pub struct DropEntry {
   pub partialMask: u64,
   /// `stmtExprLocalId` (for `StmtExprNodeKind.LocalDecl` / `MatchBinding`), or `NO_DECL`.
   pub stmtLocalId: u32,
+  /// A completed member belongs to its enclosing initializer until it commits.
+  pub initializing: bool,
 };
 
 /// Resolved `Allocator.alloc` / `Allocator.free` dispatch metadata for `Closure.alloc` /
@@ -264,6 +281,7 @@ pub owned struct SsaLowerer {
   /// Dynamic drop flag slot address per `body.localDecls` index (`none()` if static or no drop).
   pub localDropFlags: Vec<u64>,
   /// Partial-field drop mask per `body.localDecls` index (`0` = whole-object drop).
+  pub childMasks: Vec<ChildMask>,
   pub localPartialMasks: Vec<u64>,
   /// Active lexical-scope drop entries in declaration order (unwound LIFO).
   pub dropEntries: Vec<DropEntry>,
@@ -326,7 +344,8 @@ pub fn targetSizeAlign(a: AllocRef, types: &TypeArena, ty: TypeId, target: &CTar
   match try Layout.typeLayout(a, types, ty, target) {
     .Some(value) => {
       return .Ok((SizeAlign){
-        .size = (value.size == 0) ? 1ULL : value.size,
+        // A zero-sized object can live at an aligned, non-dereferenceable address.
+        .size = value.size,
         .align = (value.alignment == 0) ? 1ULL : (u64)value.alignment,
       });
     },
@@ -1254,6 +1273,15 @@ pub fn isInlineEffectEnv(
 /// Fast O(small) check for whether `body` has any non-escaping closure/effect env or `stmtExpr`/`match`
 /// local that requires `Drop`, even if `body.dropPlan.hasAnyDrops` was `false`.
 pub fn bodyHasExtraDrops(body: &TypedBody, types: &TypeArena) -> bool {
+  // A directly returned aggregate may need cleanup despite having no
+  // local variable that owns it. A later member can propagate an error.
+  if (!body.typed.tryExprs.isEmpty()) {
+    const initializers := body.typed.inits.asSlice();
+    for (j: usize = 0; j < initializers.len; j++) {
+      const init := initializers[j];
+      if (init.kind == InitKind.Aggregate && init.itemsLen > 1 && types.hasDrop(init.ty)) return true;
+    }
+  }
   const lams := body.typed.lambdas.asSlice();
   i: usize = 0;
   while (i < lams.len) {
@@ -2070,6 +2098,108 @@ impl SsaLowerer {
     return .Ok(true);
   }
 
+  pub fn registerChildMasks(self: &mut Self, decl: u32, flag: u64, body: &TypedBody) -> Result<bool, AllocError> {
+    const paths := body.dropPlan.projections.asSlice();
+    const start := self.childMasks.len();
+    for (i: usize = 0; i < paths.len; i++) {
+      const path := paths[i];
+      if (path.decl != decl) continue;
+      parent := flag;
+      if (path.parent != ~(u32)0) {
+        for (j := start; j < self.childMasks.len(); j++) {
+          const mask := self.childMasks.asSlice()[j];
+          if (mask.projection == path.parent) { parent = mask.flag; break; }
+        }
+      }
+      const slot := try self.f.slotOf(8, 8);
+      const all := try self.f.integer(64, ~0ULL);
+      try self.f.store(all, slot, 0, 8);
+      try self.childMasks.push((ChildMask){ .parent = parent, .field = path.field, .flag = slot, .projection = (u32)i });
+    }
+    return .Ok(true);
+  }
+
+  fn childFlag(self: &Self, parent: u64, field: u32) -> u64 {
+    for (i: usize = 0; i < self.childMasks.len(); i++) {
+      const mask := self.childMasks.asSlice()[i];
+      if (mask.parent == parent && mask.field == field) return mask.flag;
+    }
+    return none();
+  }
+
+  // Replacing a whole value revives every previously moved descendant.
+  fn reviveChildren(self: &mut Self, parent: u64) -> Result<bool, AllocError> {
+    for (i: usize = 0; i < self.childMasks.len(); i++) {
+      const mask := self.childMasks.asSlice()[i];
+      if (mask.parent != parent) continue;
+      const all := try self.f.integer(64, ~0ULL);
+      try self.f.store(all, mask.flag, 0, 8);
+      try self.reviveChildren(mask.flag);
+    }
+    return .Ok(true);
+  }
+
+  pub fn memberBit(self: &Self, expr: u32, body: &TypedBody, types: &TypeArena, idents: &IdentTable) -> Option<FieldBit> {
+    const ex := body.typed.getExpr(expr);
+    if (ex.kind != ExprKind.MemberAccess || ex.isArrow || ex.lhs == NO_EXPR) return .None;
+    const base := unwrapMoveAndBrandExpr(body, ex.lhs);
+    if (base == NO_EXPR) return .None;
+    const obj := body.typed.getExpr(base);
+    flag := none();
+    if (obj.kind == ExprKind.DeclRef && obj.declScopeDepth > 0 && obj.declId != NO_DECL) {
+      flag = self.partialFlag(obj.declId);
+    } else if (obj.kind == ExprKind.MemberAccess && self.childMasks.len() != 0) {
+      if let .Some(parent) = self.memberBit(base, body, types, idents) {
+        flag = self.childFlag(parent.flag, parent.field);
+      }
+    }
+    if (flag == none()) return .None;
+    const fi := resolveMemberFieldIndex(types, obj.ty, ex.symIdent, ex.fieldIndex, idents);
+    if (fi >= 64) return .None;
+    return .Some((FieldBit){ .flag = flag, .field = fi });
+  }
+
+  fn updateMember(self: &mut Self, bit: FieldBit, live: bool) -> Result<bool, AllocError> {
+    const cur := try self.f.load(Kind.integer(64), bit.flag, 0, 8);
+    const mask := 1ULL << (u64)bit.field;
+    const value := try self.f.integer(64, live ? mask : ~mask);
+    const next := try self.f.binary(live ? Binary.Or : Binary.And, cur, value);
+    try self.f.store(next, bit.flag, 0, 8);
+    if (live) {
+      const child := self.childFlag(bit.flag, bit.field);
+      if (child != none()) {
+        const all := try self.f.integer(64, ~0ULL);
+        try self.f.store(all, child, 0, 8);
+        try self.reviveChildren(child);
+      }
+    }
+    return .Ok(true);
+  }
+
+  pub fn emitMemberDrop(self: &mut Self, bit: FieldBit, addr: u64, ty: TypeId, types: &TypeArena) -> Result<bool, AllocError> {
+    const cur := try self.f.load(Kind.integer(64), bit.flag, 0, 8);
+    const mask := try self.f.integer(64, 1ULL << (u64)bit.field);
+    const masked := try self.f.binary(Binary.And, cur, mask);
+    const zero := try self.f.integer(64, 0);
+    const live := try self.f.compare(Predicate.Ne, masked, zero);
+    const doBlk := try self.f.newBlock();
+    const skipBlk := try self.f.newBlock();
+    try self.f.branchExpecting(live, doBlk, skipBlk, expectTrue);
+    self.f.startBlock(doBlk);
+    const child := self.childFlag(bit.flag, bit.field);
+    if (child == none()) {
+      try self.emitCallDropGlue(addr, ty, types);
+    } else {
+      try self.emitDropEntry((DropEntry){
+        .addr = addr, .ty = ty, .localId = NO_DECL, .flagAddr = child,
+        .partialMask = ~0ULL, .stmtLocalId = NO_DECL,
+      }, types);
+    }
+    try self.f.jump(skipBlk);
+    self.f.startBlock(skipBlk);
+    return .Ok(true);
+  }
+
   /// Emits drop code for one `DropEntry` (handling whole-object static drop, 1-byte `u8` dynamic
   /// drop flag, and partial-field `u64` mask drops on non-`impl Drop` structs, `#6` §3.3).
   pub fn emitDropEntry(self: &mut Self, entry: DropEntry, types: &TypeArena) -> Result<bool, AllocError> {
@@ -2094,18 +2224,8 @@ impl SsaLowerer {
                   ? entry.addr
                     : try self.f.offset(entry.addr, flays[fi].byteOffset);
                   if (entry.flagAddr != none()) {
-                    const curMask := try self.f.load(Kind.integer(64), entry.flagAddr, 0, 8);
-                    const bitC := try self.f.integer(64, bit);
-                    const masked := try self.f.binary(Binary.And, curMask, bitC);
-                    const z64 := try self.f.integer(64, 0);
-                    const isLive := try self.f.compare(Predicate.Ne, masked, z64);
-                    const doBlk := try self.f.newBlock();
-                    const skipBlk := try self.f.newBlock();
-                    try self.f.branchExpecting(isLive, doBlk, skipBlk, expectTrue);
-                    self.f.startBlock(doBlk);
-                    try self.emitCallDropGlue(fAddr, fields[fi].ty, types);
-                    try self.f.jump(skipBlk);
-                    self.f.startBlock(skipBlk);
+                    const field := (FieldBit){ .flag = entry.flagAddr, .field = (u32)fi };
+                    try self.emitMemberDrop(field, fAddr, fields[fi].ty, types);
                   } else {
                     try self.emitCallDropGlue(fAddr, fields[fi].ty, types);
                   }
@@ -2245,6 +2365,7 @@ impl SsaLowerer {
     }
     const pMask: u64 = (lid < self.localPartialMasks.len()) ? self.localPartialMasks.asSlice()[lid] : 0ULL;
     if (pMask != 0) {
+      try self.reviveChildren(flagAddr);
       const fullMask := allDropFieldsMask(types, ty);
       const v := try self.f.integer(64, fullMask);
       try self.f.store(v, flagAddr, 0, 8);
@@ -2275,7 +2396,27 @@ impl SsaLowerer {
     return .Ok(true);
   }
 
-  /// Updates the dynamic `u8` drop flag of a `stmtExprLocal` or `MatchBinding` local in `dropEntries`.
+  /// Bindings with a partial move need the same field mask as ordinary locals.
+  pub fn registerStmtDrop(
+    self: &mut Self, decl: u32, addr: u64, ty: TypeId, live: bool, body: &TypedBody, types: &TypeArena,
+  ) -> Result<bool, AllocError> {
+    mask: u64 = 0;
+    for (i: usize = 0; i < body.dropPlan.partialStmtLocals.len(); i++) {
+      if (body.dropPlan.partialStmtLocals.asSlice()[i] == decl) {
+        mask = allDropFieldsMask(types, ty);
+        break;
+      }
+    }
+    const flag := (mask != 0) ? try self.f.slotOf(8, 8) : try self.f.slotOf(1, 1);
+    try self.dropEntries.push((DropEntry){
+      .addr = addr, .ty = ty, .localId = NO_DECL, .flagAddr = flag,
+      .partialMask = mask, .stmtLocalId = decl,
+    });
+    if (mask != 0) try self.registerChildMasks(decl, flag, body);
+    return self.setStmtLocalDropFlag(decl, live);
+  }
+
+  /// Updates the dynamic drop flag of a statement local or match binding.
   pub fn setStmtLocalDropFlag(self: &mut Self, stmtDeclId: u32, live: bool) -> Result<bool, AllocError> {
     if (!self.hasActiveDrops || !self.f.isOpen() || stmtDeclId == NO_DECL) {
       return .Ok(true);
@@ -2285,12 +2426,36 @@ impl SsaLowerer {
       i = i - (usize)1;
       const ent := self.dropEntries.asSlice()[i];
       if (ent.stmtLocalId == stmtDeclId && ent.flagAddr != none()) {
-        const v := try self.f.integer(8, live ? 1ULL : 0ULL);
-        try self.f.store(v, ent.flagAddr, 0, 1);
+        if (ent.partialMask != 0) {
+          if (live) try self.reviveChildren(ent.flagAddr);
+          const v := try self.f.integer(64, live ? ent.partialMask : 0ULL);
+          try self.f.store(v, ent.flagAddr, 0, 8);
+        } else {
+          const v := try self.f.integer(8, live ? 1ULL : 0ULL);
+          try self.f.store(v, ent.flagAddr, 0, 1);
+        }
         return .Ok(true);
       }
     }
     return .Ok(true);
+  }
+
+  /// Look up the dynamic flag for either a declared local or a pattern binding.
+  pub fn partialFlag(self: &Self, decl: u32) -> u64 {
+    if ((decl & 0x80000000U) != 0 || self.inClosureScope()) {
+      i := self.dropEntries.len();
+      while (i > 0) {
+        i--;
+        const ent := self.dropEntries.asSlice()[i];
+        if (ent.stmtLocalId == decl) return ent.partialMask != 0 ? ent.flagAddr : none();
+      }
+    } else {
+      const lid := (usize)decl;
+      if (lid < self.localPartialMasks.len() && self.localPartialMasks.asSlice()[lid] != 0) {
+        return self.localDropFlags.asSlice()[lid];
+      }
+    }
+    return none();
   }
 
   /// Clears the dynamic drop flag (or single field bit for partial-move structs) when a non-`Copy`
@@ -2341,26 +2506,8 @@ impl SsaLowerer {
       return .Ok(true);
     }
     if (ex.kind == ExprKind.MemberAccess && !ex.isArrow && ex.lhs != NO_EXPR && !types.isCopy(ex.ty)) {
-      const baseId := unwrapMoveAndBrandExpr(body, ex.lhs);
-      if (baseId != NO_EXPR) {
-        const baseEx := body.typed.getExpr(baseId);
-        if (baseEx.kind == ExprKind.DeclRef && baseEx.declScopeDepth > 0 && baseEx.declId != NO_DECL
-          && (baseEx.declId & 0x80000000U) == 0 && !self.inClosureScope()) {
-          const lid := (usize)baseEx.declId;
-          if (lid < self.localDropFlags.len() && lid < self.localPartialMasks.len()) {
-            const flagAddr := self.localDropFlags.asSlice()[lid];
-            const pMask := self.localPartialMasks.asSlice()[lid];
-            if (flagAddr != none() && pMask != 0) {
-              const fi := resolveMemberFieldIndex(types, baseEx.ty, ex.symIdent, ex.fieldIndex, idents);
-              if (fi < 64) {
-                const cur := try self.f.load(Kind.integer(64), flagAddr, 0, 8);
-                const clearC := try self.f.integer(64, ~(1ULL << (u64)fi));
-                const next := try self.f.binary(Binary.And, cur, clearC);
-                try self.f.store(next, flagAddr, 0, 8);
-              }
-            }
-          }
-        }
+      if let .Some(bit) = self.memberBit(innerId, body, types, idents) {
+        return self.updateMember(bit, false);
       }
     }
     return .Ok(true);
@@ -2392,26 +2539,8 @@ impl SsaLowerer {
       return .Ok(true);
     }
     if (ex.kind == ExprKind.MemberAccess && !ex.isArrow && ex.lhs != NO_EXPR) {
-      const baseId := unwrapMoveAndBrandExpr(body, ex.lhs);
-      if (baseId != NO_EXPR) {
-        const baseEx := body.typed.getExpr(baseId);
-        if (baseEx.kind == ExprKind.DeclRef && baseEx.declScopeDepth > 0 && baseEx.declId != NO_DECL
-          && (baseEx.declId & 0x80000000U) == 0 && !self.inClosureScope()) {
-          const lid := (usize)baseEx.declId;
-          if (lid < self.localDropFlags.len() && lid < self.localPartialMasks.len()) {
-            const flagAddr := self.localDropFlags.asSlice()[lid];
-            const pMask := self.localPartialMasks.asSlice()[lid];
-            if (flagAddr != none() && pMask != 0) {
-              const fi := resolveMemberFieldIndex(types, baseEx.ty, ex.symIdent, ex.fieldIndex, idents);
-              if (fi < 64) {
-                const cur := try self.f.load(Kind.integer(64), flagAddr, 0, 8);
-                const setC := try self.f.integer(64, 1ULL << (u64)fi);
-                const next := try self.f.binary(Binary.Or, cur, setC);
-                try self.f.store(next, flagAddr, 0, 8);
-              }
-            }
-          }
-        }
+      if let .Some(bit) = self.memberBit(innerId, body, types, idents) {
+        return self.updateMember(bit, true);
       }
     }
     return .Ok(true);

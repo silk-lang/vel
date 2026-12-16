@@ -225,6 +225,9 @@ test "ModuleCases frontend visibility and closed namespaces" {
   expectTrue(hasSymbol(top.importedSymbols.asSlice(), fooB.asStr()));
   expectTrue(top.unmangledMain);
 
+  collision := checkModule(a, "collision", 5, true, "pub fn A(p: &A.Point) {}\n", &topImports, false);
+  expectTrue(containsCode(collision.fileCodes.asSlice(), DiagCode.ImportNameCollision));
+
   neg := checkModule(a, "neg3", 12, false, "int bad_uses(void) {\n  A.Point p = { .secret = 1 };\n  int a = p.secret;\n  unsigned long off = __builtin_offsetof(A.Point, secret);\n  int b = A.helper(1);\n  int c = M.dep.hidden_fn();\n  int d = A;\n  int e = A.Point;\n  return a + b + c + d + e + (int)off;\n}\n", &topImports, false);
   expectTrue(containsCode(neg.bodyCodes.asSlice(), DiagCode.PrivateFieldAccess));
   expectTrue(containsCode(neg.bodyCodes.asSlice(), DiagCode.PrivateMemberAccess));
@@ -288,6 +291,11 @@ test "ModuleCases pipeAndInterfaces orphan implementation" {
   expectTrue(containsCode(orphan.fileCodes.asSlice(), DiagCode.OrphanInterfaceImpl));
 }
 
+test "static if error recovery advances past a malformed return type" {
+  reject(testAlloc(), "static if (true) { fn f() -> Missing<ns.Value> {} }\n",
+    DiagCode.ExpectedToken, "invalid type in selected branch should diagnose and return");
+}
+
 test "ModuleCases modernScalarTypes diagnostics" {
   a := testAlloc();
   reject(a, "u0 x = 0;\n", DiagCode.BitIntInvalidWidth, "S2: reject u0");
@@ -307,11 +315,35 @@ test "ModuleCases modernScalarTypes diagnostics" {
 
 test "ModuleCases modernDeclAndFnSyntax diagnostics" {
   a := testAlloc();
+  reject(a, "extern fn f() -> [2]u8;\n", DiagCode.FunctionReturnInvalidType, "S4: reject C ABI array results");
+  reject(a, "fn f() -> [_]i32 { x: [2]i32 = {}; return x; }\n", DiagCode.FunctionReturnInvalidType, "S4: array results require fixed bounds");
+  reject(a, "fn f() -> [64]u8 { x: [4]u8 = {}; return x; }\n", DiagCode.ReturnTypeIncompatible, "S4: reject short array result before decay");
+  reject(a, "fn f() -> [2]u8 { x: [2]u16 = {}; return x; }\n", DiagCode.ReturnTypeIncompatible, "S4: reject incompatible result elements");
   reject(a, "fn f() -> i32 { const n := 5; n = 6; return n; }\n", DiagCode.AssignToConst, "S4: reject assignment to inferred const");
   reject(a, "fn f(p: *const u8) { unsafe { *p = 1; } }\n", DiagCode.AssignToConst, "S4: reject write through *const u8");
   reject(a, "fn f(x: u8) { const p: *u8 = unsafe { (*u8)&mut x }; p = 0; }\n", DiagCode.AssignToConst, "S4: reject reassigning const *u8");
   reject(a, "fn u8() -> i32 { return 0; }\n", DiagCode.UnexpectedToken, "S4: reject function named u8");
   reject(a, "fn fn() -> i32 { return 0; }\n", DiagCode.UnexpectedToken, "S4: reject function named fn");
+}
+
+test "ModuleCases enum constructors in positional aggregate slots" {
+  a := testAlloc();
+  empty := noImports(a);
+  _ := checkModule(
+    a, "variants", 1, false,
+    "enum Axis : u8 { X, Y }\n"
+    "enum Value { Unit(i32, Axis), Empty }\n"
+    "struct Pair { axis: Axis, value: Value }\n"
+    "fn build() {\n"
+    "  axes: [2]Axis = { .X, .Y };\n"
+    "  values: [2]Value = { .Unit(3, .X), .Empty };\n"
+    "  positional: Pair = { .Y, .Unit(9, .X) };\n"
+    "  designated: Pair = { .value = .Unit(1, .Y), .axis = .X };\n"
+    "}\n",
+    &empty, true
+  );
+  reject(a, "enum E { A(i32), B }\nfn bad() { xs: [1]E = { .Missing }; }\n",
+    DiagCode.UnknownEnumVariant, "diagnose the variant without falling back to brace elision");
 }
 
 test "ModuleCases taggedEnumsAndMatch diagnostics" {
@@ -343,6 +375,8 @@ test "ModuleCases genericsAndMonoCache diagnostics" {
   reject(a, "struct Fwd<T>;\n", DiagCode.GenericNotAllowedHere, "S6: reject generic forward declaration");
   reject(a, "fn outer() -> i32 {\n  fn inner<T>(x: T) -> T { return x; }\n  return 0;\n}\n", DiagCode.GenericNotAllowedHere, "S6: reject block-local generic fn");
   reject(a, "struct Priv { v: i32; };\npub fn leak<T>(x: T) -> i32 {\n  p: Priv = { 1 };\n  return p.v;\n}\n", DiagCode.PrivateSymbolInPublicGeneric, "S6: reject private symbol in public generic");
+  reject(a, "const BIAS: i32 = 2;\npub fn f<T>(x: T, n: i32) -> i32 { return n > 0 ? n + BIAS : 0; }\n",
+    DiagCode.PrivateSymbolInPublicGeneric, "S6: conditional arms still require public bindings");
   reject(a, "struct Loop<T> { next: Loop<T>; };\nfn f() -> i32 { x: Loop<i32>; return 0; }\n", DiagCode.MemberIncompleteType, "S6: reject by-value self-recursive generic struct");
 }
 
@@ -361,7 +395,15 @@ test "ModuleCases preludeOptionResultAndTry diagnostics" {
 
 test "ModuleCases pipeAndInterfaces diagnostics" {
   a := testAlloc();
+  reject(a, "fn f(s: str) -> bool { return s.len() > 0; }\n", DiagCode.NotCallable, "C0221 reject calling a scalar field before SSA lowering");
+  reject(a, "fn pick(a: i32, b: i32) -> i32 { return b; }\nfn f() -> i32 { return pick(1); }\n", DiagCode.CallArityMismatch, "V0096 reject missing fixed arguments");
+  reject(a, "fn id(a: i32) -> i32 { return a; }\nfn f() -> i32 { return 1 |> id(2); }\n", DiagCode.CallArityMismatch, "V0096 count the piped argument");
+  reject(a, "struct S {}\nimpl S { fn get(self: &Self, n: i32) -> i32 { return n; } }\nfn f(s: &S) -> i32 { return s.get(); }\n", DiagCode.CallArityMismatch, "V0096 count the inherent receiver once");
   reject(a, "fn f() -> i32 { x: i32 = 1; return x |> 42; }\n", DiagCode.InvalidPipeTarget, "S8: V0033 reject non-callable pipe target");
+  reject(a, "interface I { fn m(self: &Self, x: i32); }\nfn f(v: &dyn I) { I.m(v); }\n", DiagCode.InterfaceCallArityMismatch, "S8: V0095 qualified call missing a non-receiver argument");
+  reject(a, "interface I { fn m(self: &Self); }\nfn f(v: &dyn I) { v |> I.m(1); }\n", DiagCode.InterfaceCallArityMismatch, "S8: V0095 pipe receiver is already supplied");
+  reject(a, "interface I { fn m(self: &Self, x: i32); }\nfn f(v: &dyn I) { v.m(); }\n", DiagCode.InterfaceCallArityMismatch, "S8: V0095 dynamic method call missing an argument");
+  reject(a, "interface I { fn m(self: &Self); }\nstruct S { x: i32 }\nimpl I for S { fn m(self: &Self) {} }\nfn f(v: &S) { v.m(1); }\n", DiagCode.InterfaceCallArityMismatch, "S8: V0095 concrete method call with extra argument");
   reject(a, "interface Bad { fn m(x: i32) -> i32; }\n", DiagCode.InvalidInterfaceReceiver, "S8: V0034 reject interface method without &Self/&mut Self receiver");
   reject(a, "struct S { x: i32; };\nimpl Missing for S { }\n", DiagCode.UnknownInterface, "S8: V0035 reject unknown interface in impl");
   reject(a, "fn f<T: Missing>(x: T) -> T { return x; }\n", DiagCode.UnknownInterface, "S8: V0035 reject unknown interface in generic bound");
@@ -383,6 +425,8 @@ test "ModuleCases pipeAndInterfaces diagnostics" {
 
 test "ModuleCases closuresAndCombinators diagnostics" {
   a := testAlloc();
+  reject(a, "struct Child { value: i32 }\nstruct Parent { a: i32, b: i32 }\nfn parent(p: &mut Parent) -> i32 { return p.b; }\nfn run(op: *fn(&mut Child) -> i32) {}\nfn test() { run(parent); }\n", DiagCode.IncompatiblePointerConversion, "Reject a callback requiring a different mutable parameter type");
+  reject(a, "fn run(op: *fn(i32) -> i32) {}\nfn test(op: *fn(i32) -> f64) { run(op); }\n", DiagCode.IncompatiblePointerConversion, "Reject a function pointer with the wrong return type");
   reject(a, "fn f() -> i32 {\n  g := |x| x + 1;\n  return 0;\n}\n", DiagCode.ClosureParamTypeRequired, "S9: V0042 reject unannotated lambda with no expected type");
   reject(a, "fn f() -> i32 {\n  g: fn(i32, i32) -> i32 = |x| x;\n  return 0;\n}\n", DiagCode.ClosureArityMismatch, "S9: V0043 reject closure parameter arity mismatch");
   reject(a, "fn f() -> i32 {\n  n: i32 = 1;\n  g: *fn(i32) -> i32 = |x| x + n;\n  return 0;\n}\n", DiagCode.CapturingClosureToFnPtr, "S9: V0044 reject capturing closure to plain *fn pointer");
@@ -395,6 +439,8 @@ test "ModuleCases closuresAndCombinators diagnostics" {
 
 test "ModuleCases effectsAndServices diagnostics" {
   a := testAlloc();
+  reject(a, "ambient interface Log { fn put(self: &mut Self, n: i32); }\nimpl Log { fn put(n: i32) {} }\nfn f() { Log.put(); }\n", DiagCode.InterfaceCallArityMismatch, "S10: V0095 ambient call missing an argument");
+  reject(a, "interface Store { fn get(self: &mut Self, n: i32) -> i32; }\neffect fn f() -> i32 ? Store { return Store.get(1, 2); }\n", DiagCode.InterfaceCallArityMismatch, "S10: V0095 explicit service supplies its own receiver");
   reject(a, "ambient interface L {\n  fn m(self: &mut Self);\n}\n", DiagCode.AmbientMissingDefaultImpl, "S10: V0047 reject ambient interface without impl Iface { ... }");
   reject(a, "interface I {\n  fn m(self: &mut Self);\n}\nimpl I {\n  fn m() {}\n}\n", DiagCode.DefaultImplRequiresAmbient, "S10: V0048 reject impl Iface { ... } on non-ambient interface");
   reject(a, "ambient interface L {\n  fn m(self: &mut Self);\n}\nimpl L {\n  fn m() {}\n}\nimpl L {\n  fn m() {}\n}\n", DiagCode.DuplicateAmbientDefaultImpl, "S10: V0049 reject duplicate impl Iface { ... }");
@@ -437,6 +483,9 @@ test "ModuleCases borrowCheckCore diagnostics" {
   reject(a, "fn f() -> i32 { x: i32; return x; }\n", DiagCode.UseBeforeInit, "V0069: reject read of uninitialized local");
   reject(a, "owned struct T { v: i32, }\nfn f() -> i32 { a: T = { 1 }; b := a; return a.v + b.v; }\n", DiagCode.UseAfterMove, "V0070: reject use after move of owned struct");
   reject(a, "owned struct T { v: i32, }\nstruct P { a: T, b: T, }\nfn f() -> i32 { p: P = { { 1 }, { 2 } }; x := p.a; return p.a.v + x.v; }\n", DiagCode.UseAfterMove, "V0070: reject use after partial move");
+  empty := noImports(a);
+  _ := checkModule(a, "shared_ranges", 1, false, "fn f() -> usize { data: [4]u8 = {}; bins: [2]&[u8] = {}; bins[0] = data; bins[1] = data[1..][..2]; return bins[0].len + bins[1].len; }\n", &empty, true);
+  reject(a, "fn f() -> usize { data: [4]u8 = {}; view: &[u8] = data; part: &mut [u8] = data[1..][..2]; part[0] = 1; return view.len; }\n", DiagCode.BorrowConflict, "V0071: nested mutable ranges still require exclusive access");
   reject(a, "fn f() -> i32 { x: i32 = 1; r1: &i32 = &x; r2: &mut i32 = &mut x; *r2 = 2; return *r1; }\n", DiagCode.BorrowConflict, "V0071: reject simultaneous &x and &mut x");
   reject(a, "fn f() -> i32 { x: i32 = 1; y: i32 = 2; arr: [2]&mut i32 = { &mut x, &mut y }; i: usize = 0; while (i < 2) { arr[i] = &mut x; i += 1; } return *arr[0] + *arr[1]; }\n", DiagCode.BorrowConflict, "V0071: reject loop back-edge self-conflicting &mut borrow");
   reject(a, "fn f() -> i32 { n: i32 = 0; g: mut fn(i32) -> i32 = |d| { n += d; return n; }; return g(g(1)); }\n", DiagCode.BorrowConflict, "V0071: reject mut fn double-call aliasing g(g(1))");
@@ -444,10 +493,19 @@ test "ModuleCases borrowCheckCore diagnostics" {
   reject(a, "struct G<'a> { p: &'a mut i32, }\nimpl<'a> Drop for G<'a> { fn drop(self: &mut Self) { *self.p += 1; } }\nfn f() -> i32 { x: i32 = 1; g: G = { &mut x }; return x; }\n", DiagCode.BorrowConflict, "V0071: reject reading target while Drop guard holds &mut borrow");
   reject(a, "struct SlotMap { keys: [2]i32, vals: [2]i32, len: usize, }\ninterface MapOps { fn getMut(self: &mut Self, k: i32) -> Option<&mut i32>; fn insert(self: &mut Self, k: i32, v: i32) -> &mut i32; }\nimpl MapOps for SlotMap { fn getMut(self: &mut Self, k: i32) -> Option<&mut i32> { if (self.keys[0] == k) return Option<&mut i32>.Some(&mut self.vals[0]); return Option<&mut i32>.None; } fn insert(self: &mut Self, k: i32, v: i32) -> &mut i32 { self.keys[1] = k; self.vals[1] = v; return &mut self.vals[1]; } }\nfn f() -> i32 { m: SlotMap = { { 1, 0 }, { 10, 0 }, 1 }; v := match m.getMut(1) { .Some(p) => p, .None => { return 1; } }; q := m.insert(2, 20); return *v + *q; }\n", DiagCode.BorrowConflict, "V0071: reject Polonius SlotMap.getMut conflict across insert");
   reject(a, "struct FakeArena { x: u64, }\nfn getSl<'b>(a: &'b mut FakeArena) -> &'b mut [u64] { empty: &'b mut [u64] = { .ptr = nullptr, .len = 0 }; return empty; }\nfn f() -> i32 { ar: FakeArena = { 1 }; sl := getSl(&mut ar); ar.x = 0; return (i32)sl.len; }\n", DiagCode.BorrowConflict, "V0071: reject mutating owner while borrowed slice .len is read later");
+  _ := checkModule(a, "owned_alternative", 1, false, "owned struct File { fd: i32 }\nimpl Drop for File { fn drop(self: &mut Self) {} }\nenum Handle<'a> { Ref(&'a File), Owned(File) }\nfn retain(f: File) -> Handle<'static> { return .Owned(f); }\n", &empty, true);
+  reject(a, "owned struct View<'a> { ptr: &'a i32 }\nimpl<'a> Drop for View<'a> { fn drop(self: &mut Self) {} }\nfn widen<'a>(v: View<'a>) -> View<'static> { return v; }\n", DiagCode.LifetimeMismatch, "V0075: an owned parameter can still contain a borrowed field");
+  _ := checkModule(a, "static_view", 1, false, "struct View<'a> { format: usize, data: str<'a>, }\nfn shorten<'a>(anchor: str<'a>, v: View<'static>) -> View<'a> { return v; }\n", &empty, true);
+  reject(a, "struct View<'a> { data: str<'a>, }\nfn shorten<'a>(anchor: str<'a>, v: View<'static>) -> View<'a> { return v; }\nfn bad<'a>(anchor: str<'a>) -> View<'a> { local: [1]u8 = { 1 }; v: View<'static> = { local[..] }; return shorten(anchor, v); }\n", DiagCode.BorrowEscapesScope, "V0072: shortening a static view retains the caller's local loan");
+  reject(a, "struct View<'a> { data: str<'a>, }\nfn widen<'a>(v: View<'a>) -> View<'static> { return v; }\n", DiagCode.LifetimeMismatch, "V0075: shortening cannot be reversed");
+  reject(a, "struct Slot<'a> { data: &'a mut &'a i32, }\nfn bad<'a>(anchor: str<'a>, v: Slot<'static>) -> Slot<'a> { return v; }\n", DiagCode.LifetimeMismatch, "V0075: a mutable slot containing a reference is invariant");
+  reject(a, "fn pass(x: &'static i32) -> &'static i32 { return x; }\nfn bad() -> &'static i32 { x: i32 = 8; return pass(&x); }\n", DiagCode.BorrowEscapesScope, "V0072: forwarding a static reference retains call-site origin");
   reject(a, "fn bad(y: &i32) -> &i32 { x: i32 = 1; return &x; }\n", DiagCode.BorrowEscapesScope, "V0072: reject returning &local");
   reject(a, "fn store<'a>(out: &mut &'a i32) { x: i32 = 5; *out = &x; }\n", DiagCode.BorrowEscapesScope, "V0072: reject storing &local through out-param");
   reject(a, "fn f() -> i32 { a: i32 = 1; r: &i32 = &a; { b: i32 = 2; r = &b; } return *r; }\n", DiagCode.BorrowEscapesScope, "V0072: reject inner-block borrow escaping to outer ref");
   reject(a, "fn badSlice(y: &i32) -> []const i32 { arr: [2]i32 = { 1, 2 }; return arr[0..2]; }\n", DiagCode.BorrowEscapesScope, "V0072: reject returning slice of local array");
+  reject(a, "fn arr() -> [2]i32 { x: [2]i32 = {}; return x; }\nfn bad(y: &i32) -> []const i32 { return arr(); }\n", DiagCode.BorrowEscapesScope, "V0072: reject implicit slice of temporary array");
+  reject(a, "fn arr() -> [2]i32 { x: [2]i32 = {}; return x; }\nfn bad(y: &i32) -> &i32 { return &arr()[0]; }\n", DiagCode.BorrowEscapesScope, "V0072: reject borrowed element of temporary array");
   reject(a, "struct Wrap<'a> { p: &'a i32, }\nfn bad<'a>(x: &'a i32) -> Wrap<'a> { loc: i32 = 1; w: Wrap<'a> = { &loc }; return w; }\n", DiagCode.BorrowEscapesScope, "V0072: reject returning &local wrapped in struct");
   reject(a, "fn bad(x: &mut i32) -> Option<&mut i32> { loc: i32 = 5; return Option<&mut i32>.Some(&mut loc); }\n", DiagCode.BorrowEscapesScope, "V0072: reject returning &mut local wrapped in Option.Some");
   reject(a, "struct Bad { r: &i32, }\n", DiagCode.MissingLifetimeSpecifier, "V0073: reject bare &T in struct field");
@@ -475,9 +533,17 @@ test "ModuleCases borrowCheckCore diagnostics" {
   reject(a, "unsafe fn danger() -> i32 { return 1; }\nfn f() -> i32 { return danger(); }\n", DiagCode.UnsafeOperationRequired, "V0083: reject calling unsafe fn outside unsafe");
   reject(a, "extern fn ext_fn() -> i32;\nfn f() -> i32 { return ext_fn(); }\n", DiagCode.UnsafeOperationRequired, "V0083: reject calling extern fn outside unsafe");
   reject(a, "owned struct T { v: i32, }\nfn f() -> i32 { t: T = {}; return t.v; }\n", DiagCode.UnsafeOperationRequired, "V0083: reject C23 {} on !isZeroable owned struct outside unsafe");
+  reject(a, "struct Frame<'a> { width: usize, host: Option<&'a i32> }\nfn f() { frame: Frame = {12}; }\n", DiagCode.UnsafeOperationRequired, "V0083: implicit field zero cannot form Some(null)");
+  reject(a, "fn f(x: &i32) { refs: [2]&i32 = { x }; }\n", DiagCode.UnsafeOperationRequired, "V0083: partial array leaves a null checked reference");
   reject(a, "fn f(s: []u8, p: *u8) { s.ptr = p; }\n", DiagCode.UnsafeOperationRequired, "V0083: reject writing slice .ptr outside unsafe");
   reject(a, "struct D { v: i32, }\nimpl Drop for D { fn drop(self: &mut Self) {} }\nenum E { A(D), B }\nfn f() { e := E.B; Type.initVariant(&mut e, .A); }\n", DiagCode.UnsafeOperationRequired, "V0083: reject Type.initVariant on hasDrop enum outside unsafe");
   reject(a, "struct D { v: i32, }\nimpl Drop for D { fn drop(self: &mut Self) {} }\nfn f(p: *D) { Mem.dropInPlace<D>(p); }\n", DiagCode.UnsafeOperationRequired, "V0083: reject Mem.dropInPlace outside unsafe");
+  reject(a, "extern fn fill(dst:*u8); fn store(ok:bool) { unsafe { fill(ok); } }\n",
+    DiagCode.IncompatiblePointerConversion, "C0110: a status flag cannot supply a buffer address to an extern call");
+  reject(a, "fn count(s:&[u32])->usize { return s.len; } fn read(p:*u32)->usize { return count(p); }\n",
+    DiagCode.IncompatiblePointerConversion, "C0110: raw pointers do not supply a slice length");
+  reject(a, "enum E { A(u32), B } fn id(x:u32)->u32 { return x; } fn read(e:&E)->u32 { return match e { .A(v)=>id(v), .B=>0 }; }\n",
+    DiagCode.InvalidRefOperation, "V0084: borrowed enum payload cannot flow into an integer argument");
   reject(a, "fn f(r: &i32) -> &i32 { return r + 1; }\n", DiagCode.InvalidRefOperation, "V0084: reject arithmetic on checked &i32");
   reject(a, "fn f() { r: &i32 = nullptr; }\n", DiagCode.InvalidRefOperation, "V0084: reject nullptr assigned to checked &i32");
   reject(a, "fn f() -> i32 { r := (&i32)0x1000; return *r; }\n", DiagCode.InvalidRefOperation, "V0084: reject int-to-ref cast");

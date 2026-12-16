@@ -3,13 +3,15 @@
 //! (`M1`–`M4`, `I1`–`I2`, `I4`–`I5`, `P4`, `P7`, `D1`).
 import c.disk_cache { RetentionPolicy }
 import lang.config as Config
+import lang.packages as Packages
+import lang.packages { Graph }
 import lang.diag { DiagCode }
 import lang.persist_cache {
   CachedScanImport,
   CachedScanImportItem,
   CachedVelScan,
   PersistCache,
-  makeVelScanKeyMode,
+  makeVelScanKeyConfigured,
 }
 import semantic.content_hash { ContentHash }
 import semantic.intern_index { InternIndex, NO_ENTRY }
@@ -64,6 +66,7 @@ pub owned struct ModuleNode {
   pub canonicalPath: ByteBuf,
   pub filePath: ByteBuf,
   pub isEntry: bool,
+  pub sourceStat: StatBatchEntry,
   pub rawSource: ByteBuf,
   pub blankedSource: ByteBuf,
   pub headerEndOffset: usize,
@@ -1234,6 +1237,7 @@ fn collectNamespaceMemberUses(
 
   p := headerEndOffset;
   prevWasDotOrArrow := false;
+  closedParen := false;
   braceDepth: usize = 0;
   parenDepth: usize = 0;
   bracketDepth: usize = 0;
@@ -1267,6 +1271,8 @@ fn collectNamespaceMemberUses(
       }
       continue;
     }
+    const afterParen := closedParen;
+    closedParen = b == 41;
     const prefLen := mgLiteralPrefixLen(src, p);
     if ((b >= 48 && b <= 57)
       || (b == 46 && p + 1 < src.len && src[p + 1] >= 48 && src[p + 1] <= 57)) {
@@ -1395,7 +1401,10 @@ fn collectNamespaceMemberUses(
     }
     if (b == 45 && p + 1 < src.len && src[p + 1] == 62) {
       p = p + 2;
-      prevWasDotOrArrow = true;
+      // A function or callback return type can be the only local use of
+      // a re-export. Preserve it after ')' even across whitespace and
+      // comments. A plain pointer field such as ptr->field stays ignored.
+      prevWasDotOrArrow = !afterParen;
       prevWasPubOrExport = false;
       continue;
     }
@@ -1511,6 +1520,72 @@ fn collectNamespaceMemberUses(
   return .Ok(true);
 }
 
+fn guardPunct(src: &[u8], cur: &mut Cursor, c: u8) -> bool {
+  skipTrivia(src, cur, false);
+  if (cur.pos >= src.len || src[cur.pos] != c) return false;
+  _ := advanceByte(src, cur);
+  return true;
+}
+
+fn guardWord(src: &[u8], cur: &mut Cursor, word: str) -> bool {
+  skipTrivia(src, cur, false);
+  return sameBytes(readIdentSpan(src, cur), word);
+}
+
+// Only recognize a guard when its first statement is an import. Other static
+// declarations belong to the parser, including ones using the same condition.
+fn importGuard(src: &[u8], cur: &mut Cursor, flags: &[ByteBuf], os: TargetOs) -> Option<bool> {
+  c := snapCursor(cur);
+  if (!guardWord(src, &mut c, "if") || !guardPunct(src, &mut c, 40)) return .None;
+  negate := guardPunct(src, &mut c, 33);
+  skipTrivia(src, &mut c, false);
+  owner := readIdentSpan(src, &mut c);
+  if (!guardPunct(src, &mut c, 46)) return .None;
+  active := false;
+  if (sameBytes(owner, "Build")) {
+    if (!guardWord(src, &mut c, "cfg") || !guardPunct(src, &mut c, 40)
+      || !guardPunct(src, &mut c, 34)) return .None;
+    start := c.pos;
+    while (c.pos < src.len && src[c.pos] != 34) {
+      if (src[c.pos] == 92 || src[c.pos] == 10) return .None;
+      _ := advanceByte(src, &mut c);
+    }
+    flag := src[start..c.pos];
+    if (!guardPunct(src, &mut c, 34) || !guardPunct(src, &mut c, 41)) return .None;
+    for (i: usize = 0; i < flags.len; i++) {
+      if (sameBytes(flags[i].asBytes(), flag)) { active = true; break; }
+    }
+  } else if (sameBytes(owner, "Target") && !negate) {
+    // The dependency graph is resolved before parsing declarations. Accept
+    // only a comparison to a literal OS variant, using the requested target.
+    if (!guardWord(src, &mut c, "os")) return .None;
+    skipTrivia(src, &mut c, false);
+    if (c.pos+1 >= src.len || src[c.pos+1] != 61) return .None;
+    if (src[c.pos] != 61 && src[c.pos] != 33) return .None;
+    negate = src[c.pos] == 33;
+    _ := advanceByte(src, &mut c);
+    _ := advanceByte(src, &mut c);
+    if (!guardWord(src, &mut c, "TargetOs") || !guardPunct(src, &mut c, 46)) return .None;
+    skipTrivia(src, &mut c, false);
+    name := readIdentSpan(src, &mut c);
+    if (sameBytes(name, "Linux")) active = os == TargetOs.Linux;
+    else if (sameBytes(name, "Darwin")) active = os == TargetOs.Darwin;
+    else if (sameBytes(name, "Windows")) active = os == TargetOs.Windows;
+    else if (sameBytes(name, "Wasi")) active = os == TargetOs.Wasi;
+    else if (sameBytes(name, "Freestanding")) active = os == TargetOs.Freestanding;
+    else return .None;
+  } else return .None;
+  if (!guardPunct(src, &mut c, 41) || !guardPunct(src, &mut c, 123)) return .None;
+  first := snapCursor(&c);
+  skipTrivia(src, &mut first, false);
+  prefix := readIdentSpan(src, &mut first);
+  if (sameBytes(prefix, "pub") || sameBytes(prefix, "test")) {
+    if (!guardWord(src, &mut first, "import")) return .None;
+  } else if (!sameBytes(prefix, "import")) return .None;
+  *cur = c;
+  return .Some(active != negate);
+}
+
 /// Scans the contiguous top-of-file import block (`[pub | test] import ...`) without parsing bodies (`I1`).
 /// Appends parsed statements to `outImports` and returns `headerEndOffset`.
 fn scanImportHeader(
@@ -1520,12 +1595,33 @@ fn scanImportHeader(
   isTestBuild: bool,
   diags: &mut Vec<GraphDiagnostic>,
   outImports: &mut Vec<ParsedImport>,
+  flags: &[ByteBuf], os: TargetOs,
 ) -> Result<usize, AllocError> {
   cur: Cursor = { .pos = 0, .line = 1, .col = 1 };
   headerEnd: usize = 0;
-
+  guarded := false;
+  alternate := false;
+  enabled := true;
   while (true) {
     skipTrivia(src, &mut cur, false);
+    if (guarded && cur.pos < src.len && src[cur.pos] == 125) {
+      _ := advanceByte(src, &mut cur);
+      headerEnd = cur.pos;
+      // Look ahead without consuming the next declaration or its trivia.
+      if (!alternate) {
+        next := snapCursor(&cur);
+        if (guardWord(src, &mut next, "else") && guardPunct(src, &mut next, 123)) {
+          cur = next;
+          alternate = true;
+          enabled = !enabled;
+          continue;
+        }
+      }
+      alternate = false;
+      enabled = true;
+      guarded = false;
+      continue;
+    }
     if (cur.pos >= src.len) {
       break;
     }
@@ -1536,6 +1632,13 @@ fn scanImportHeader(
       break;
     }
 
+    if (!guarded && sameBytes(firstWord, "static")) {
+      if let .Some(active) = importGuard(src, &mut cur, flags, os) {
+        guarded = true;
+        enabled = active;
+        continue;
+      }
+    }
     isPublic := false;
     isTestOnly := false;
     if (sameBytes(firstWord, "pub")) {
@@ -1848,7 +1951,7 @@ fn scanImportHeader(
       _ := advanceByte(src, &mut cur);
       skipTrivia(src, &mut cur, true);
     }
-    if (cur.pos < src.len && src[cur.pos] != 10) {
+    if (cur.pos < src.len && src[cur.pos] != 10 && !(guarded && src[cur.pos] == 125)) {
       if (src[cur.pos] == 59) {
         _ := try addDiag(
           a,
@@ -1885,7 +1988,7 @@ fn scanImportHeader(
       .None => hasBraceList ? Option<ByteBuf>.None : Option<ByteBuf>.Some(lastSeg),
     };
 
-    if (!isTestOnly || isTestBuild) {
+    if (enabled && (!isTestOnly || isTestBuild)) {
       _ := try outImports.push((ParsedImport){
         .targetPath = modPath,
         .aliasName = boundAlias,
@@ -1904,6 +2007,10 @@ fn scanImportHeader(
     headerEnd = cur.pos;
   }
 
+  if (guarded) {
+    _ := try addDiag(a, diags, DiagCode.InvalidModulePath, filePath, cur.line, cur.col,
+      try ByteBuf.fromStr(a, "expected another import or '}' in conditional import block"));
+  }
   _ := try collectNamespaceMemberUses(a, src, headerEnd, isTestBuild, outImports);
   return .Ok(headerEnd);
 }
@@ -2479,15 +2586,9 @@ fn propagateDemandFromStmt(
   return .Ok(changed);
 }
 
-pub fn discoverWithOverlays(
-  a: AllocRef,
-  entryPath: &[u8],
-  rootDirOpt: Option<&[u8]>,
-  stdlibDirOpt: Option<&[u8]>,
-  debugInfo: bool,
-  isTestBuild: bool,
-  persist: &mut PersistCache,
-  overlays: &[SourceOverlay],
+pub fn discoverWithPackages(
+  a: AllocRef, entryPath: &[u8], rootDirOpt: Option<&[u8]>, stdlibDirOpt: Option<&[u8]>,
+  debugInfo: bool, isTestBuild: bool, persist: &mut PersistCache, overlays: &[SourceOverlay], packages: &mut Graph, flags: &[ByteBuf], os: TargetOs,
 ) -> Result<ModuleGraphResult, AllocError> {
   rootDir := match rootDirOpt {
     .Some(value) => try ByteBuf.fromSlice(a, value),
@@ -2545,11 +2646,15 @@ pub fn discoverWithOverlays(
     entryCanonical = try canonicalPathForEntry(a, rootDir.asBytes(), entryPath);
   }
 
+  if (packages.nodes.len() > 0) {
+    scoped := try Packages.qualify(a, packages.nodes.asSlice()[0].name.asStr(), entryCanonical.asStr());
+    entryCanonical = scoped;
+  }
   entryLoaded := false;
   if (useScanCache) {
     match entryStatOpt {
       .Some(entryStat) => {
-        const eScanKey := makeVelScanKeyMode(entryPath, debugInfo, isTestBuild);
+        const eScanKey := makeVelScanKeyConfigured(entryPath, debugInfo, isTestBuild, flags, os);
         match try persist.tryLoadVelScanWithStat(eScanKey, entryStat) {
           .Some(cachedScan) => {
             parsed := try parsedFromCached(a, cachedScan.imports.asSlice());
@@ -2559,6 +2664,7 @@ pub fn discoverWithOverlays(
               .canonicalPath = try ByteBuf.fromSlice(a, entryCanonical.asBytes()),
               .filePath = try ByteBuf.fromSlice(a, entryPath),
               .isEntry = true,
+              .sourceStat = entryStat,
               .rawSource = ByteBuf.new(a),
               .blankedSource = ByteBuf.new(a),
               .headerEndOffset = cachedScan.headerEndOffset,
@@ -2604,12 +2710,12 @@ pub fn discoverWithOverlays(
     };
     const diagsBefore := diags.len();
     entryImports := Vec<ParsedImport>.new(a);
-    const entryHeaderEnd := try scanImportHeader(a, entryRaw.asBytes(), entryPath, isTestBuild, &mut diags, &mut entryImports);
+    const entryHeaderEnd := try scanImportHeader(a, entryRaw.asBytes(), entryPath, isTestBuild, &mut diags, &mut entryImports, flags, os);
     const entryHash := computeTokensHashExt(entryRaw.asBytes(), debugInfo, isTestBuild);
     if (useScanCache && diags.len() == diagsBefore) {
       match entryStatOpt {
         .Some(entryStat) => {
-          const eScanKey := makeVelScanKeyMode(entryPath, debugInfo, isTestBuild);
+          const eScanKey := makeVelScanKeyConfigured(entryPath, debugInfo, isTestBuild, flags, os);
           cImps := try cachedFromParsed(a, entryImports.asSlice());
           _ := try persist.storeVelScan(eScanKey, entryStat, entryHeaderEnd, entryHash, cImps.asSlice());
         },
@@ -2622,6 +2728,7 @@ pub fn discoverWithOverlays(
       .canonicalPath = entryCanonical,
       .filePath = try ByteBuf.fromSlice(a, entryPath),
       .isEntry = true,
+      .sourceStat = match entryStatOpt { .Some(st) => st, .None => (StatBatchEntry){} },
       .rawSource = entryRaw,
       .blankedSource = ByteBuf.new(a),
       .headerEndOffset = entryHeaderEnd,
@@ -2687,6 +2794,23 @@ pub fn discoverWithOverlays(
         if (isCImp) {
           si = si + 1;
           continue;
+        }
+        facade := false;
+        base := rootDir.asStr();
+        if (packages.nodes.len() > 0 && !isStdModulePath(parsedPerModule.asSlice()[fIdx].asSlice()[si].targetPath.asBytes())) {
+          stmt := &mut parsedPerModule.asMutSlice()[fIdx].asMutSlice()[si];
+          importer := &modules.asSlice()[fIdx];
+          message := ByteBuf.new(a);
+          scoped := ByteBuf.new(a);
+          if (!(try packages.resolve(a, importer.canonicalPath.asStr(), stmt.targetPath.asStr(), &mut scoped, &mut message))) {
+            try addDiag(a, &mut diags, DiagCode.ModuleNotFound, importer.filePath.asBytes(), stmt.line, stmt.col, message);
+            stmtActive.asMutSlice()[fIdx].asMutSlice()[si] = false;
+            si++;
+            continue;
+          }
+          facade = !sameBytes(Packages.owner(importer.canonicalPath.asStr()), Packages.owner(scoped.asStr()));
+          base = packages.nodes.asSlice()[packages.index(Packages.owner(scoped.asStr()))].source.asStr();
+          stmt.targetPath = scoped;
         }
         const targetPath := parsedPerModule.asSlice()[fIdx].asSlice()[si].targetPath.asBytes();
         const knownMod := match findModuleByPath(modules.asSlice(), targetPath) {
@@ -2771,15 +2895,15 @@ pub fn discoverWithOverlays(
               });
             }
           } else {
-            stem := try modulePathToRelStem(a, targetPath);
+            stem := try modulePathToRelStem(a, Packages.localPath((str)targetPath));
             fileRel := try ByteBuf.fromSlice(a, stem.asBytes());
             _ := try fileRel.pushStr(Config.SOURCE_EXT);
-            fileCand := try joinPath(a, rootDir.asBytes(), fileRel.asBytes());
+            fileCand := try joinPath(a, base, fileRel.asBytes());
 
             modRel := try ByteBuf.fromSlice(a, stem.asBytes());
             _ := try modRel.push(47);
             _ := try modRel.pushStr(Config.MOD_FILENAME);
-            modCand := try joinPath(a, rootDir.asBytes(), modRel.asBytes());
+            modCand := facade ? ByteBuf.new(a) : (try joinPath(a, base, modRel.asBytes()));
 
             fileStatIdx := ~(usize)0;
             if (fileCand.len() > 0) {
@@ -2861,7 +2985,7 @@ pub fn discoverWithOverlays(
           // Fast path: `VMS5` hit verified against `chosenStat` (zero `open`, `read`, `F_GETPATH`, or lexing!).
           scanHit := false;
           if (useScanCache) {
-            const scanKey := makeVelScanKeyMode(chosenAbs.asBytes(), debugInfo, isTestBuild);
+            const scanKey := makeVelScanKeyConfigured(chosenAbs.asBytes(), debugInfo, isTestBuild, flags, os);
             match try persist.tryLoadVelScanWithStat(scanKey, chosenStat) {
               .Some(cachedScan) => {
                 const newId := (u32)modules.len();
@@ -2872,6 +2996,7 @@ pub fn discoverWithOverlays(
                   .canonicalPath = try ByteBuf.fromSlice(a, chosenModPath.asBytes()),
                   .filePath = try ByteBuf.fromSlice(a, chosenAbs.asBytes()),
                   .isEntry = false,
+                  .sourceStat = chosenStat,
                   .rawSource = ByteBuf.new(a),
                   .blankedSource = ByteBuf.new(a),
                   .headerEndOffset = cachedScan.headerEndOffset,
@@ -2924,11 +3049,12 @@ pub fn discoverWithOverlays(
                       chosenAbs.asBytes(),
                       isTestBuild,
                       &mut diags,
-                      &mut depImports
+                      &mut depImports,
+                      flags, os
                     );
                     const depHash := computeTokensHashExt(depRaw.asBytes(), debugInfo, isTestBuild);
                     if (useScanCache && diags.len() == diagsBefore) {
-                      const scanKey := makeVelScanKeyMode(chosenAbs.asBytes(), debugInfo, isTestBuild);
+                      const scanKey := makeVelScanKeyConfigured(chosenAbs.asBytes(), debugInfo, isTestBuild, flags, os);
                       cImps := try cachedFromParsed(a, depImports.asSlice());
                       _ := try persist.storeVelScan(scanKey, chosenStat, depHeaderEnd, depHash, cImps.asSlice());
                     }
@@ -2938,6 +3064,7 @@ pub fn discoverWithOverlays(
                       .canonicalPath = chosenModPath,
                       .filePath = chosenAbs,
                       .isEntry = false,
+                      .sourceStat = chosenStat,
                       .rawSource = depRaw,
                       .blankedSource = ByteBuf.new(a),
                       .headerEndOffset = depHeaderEnd,
@@ -3119,8 +3246,10 @@ pub fn discoverWithOverlays(
                 _ := try msg.pushBytes(stmtTargetPath.asBytes());
                 _ := try msg.pushStr("' not found (expected '");
                 _ := try msg.pushBytes(cand.diagFilePath.asBytes());
-                _ := try msg.pushStr("' or '");
-                _ := try msg.pushBytes(cand.diagActualPath.asBytes());
+                if (cand.diagActualPath.len() > 0) {
+                  _ := try msg.pushStr("' or '");
+                  _ := try msg.pushBytes(cand.diagActualPath.asBytes());
+                }
                 _ := try msg.pushStr("')");
                 _ := try addDiag(a, &mut diags, DiagCode.ModuleNotFound, curFilePath.asBytes(), stmtLine, stmtCol, msg);
               },
@@ -3282,6 +3411,21 @@ pub fn discoverWithOverlays(
   });
 }
 
+pub fn discoverWithOverlays(
+  a: AllocRef,
+  entryPath: &[u8],
+  rootDirOpt: Option<&[u8]>,
+  stdlibDirOpt: Option<&[u8]>,
+  debugInfo: bool,
+  isTestBuild: bool,
+  persist: &mut PersistCache,
+  overlays: &[SourceOverlay],
+) -> Result<ModuleGraphResult, AllocError> {
+  packages := Graph.empty(a);
+  const flags: &[ByteBuf] = { .ptr = nullptr, .len = 0 };
+  return discoverWithPackages(a, entryPath, rootDirOpt, stdlibDirOpt, debugInfo, isTestBuild, persist, overlays, &mut packages, flags, Target.os);
+}
+
 /// Reachability-only DAG discovery parameterized by `isTestBuild` (`computeTokensHashExt` skips
 /// top-level `test "..." [! ...] { ... }` blocks when `!isTestBuild`).
 pub fn discoverWithStdlibMode(
@@ -3340,22 +3484,20 @@ pub fn discover(
 /// Shared modules (including `std.*`) are deduplicated into a single `ModuleNode`. The runner
 /// entry module is the SOLE `isEntry = true` module (owning unmangled `main`); `entryPath` has
 /// `isEntry = false` so any `main` in the user's module is mangled harmlessly.
-pub fn discoverWithTestRunner(
-  a: AllocRef,
-  entryPath: &[u8],
-  runnerPath: &[u8],
-  runnerRootDirOpt: Option<&[u8]>,
-  runnerCanonicalOverride: Option<&[u8]>,
-  rootDirOpt: Option<&[u8]>,
-  stdlibDirOpt: Option<&[u8]>,
-  debugInfo: bool,
-  persist: &mut PersistCache,
+pub fn discoverWithRunnerPackages(
+  a: AllocRef, entryPath: &[u8], runnerPath: &[u8], runnerRootDirOpt: Option<&[u8]>,
+  runnerCanonicalOverride: Option<&[u8]>, rootDirOpt: Option<&[u8]>, stdlibDirOpt: Option<&[u8]>,
+  debugInfo: bool, persist: &mut PersistCache, packages: &mut Graph, flags: &[ByteBuf], os: TargetOs,
 ) -> Result<TestGraphResult, AllocError> {
-  projRes := try discoverWithStdlibMode(a, entryPath, rootDirOpt, stdlibDirOpt, debugInfo, true, persist);
+  const empty: &[SourceOverlay] = { .ptr = nullptr, .len = 0 };
+  projRes := try discoverWithPackages(a, entryPath, rootDirOpt, stdlibDirOpt, debugInfo, true, persist, empty, packages, flags, os);
   if (!projRes.ok) {
     return .Ok((TestGraphResult){ .result = projRes, .projModCount = 0 });
   }
-  runRes := try discoverWithStdlibMode(a, runnerPath, runnerRootDirOpt, stdlibDirOpt, debugInfo, true, persist);
+  standard := Graph.empty(a);
+  runRes := packages.nodes.len() > 0 && Type.isVariant(&runnerCanonicalOverride, .None)
+  ? (try discoverWithPackages(a, runnerPath, rootDirOpt, stdlibDirOpt, debugInfo, true, persist, empty, packages, flags, os))
+  : (try discoverWithPackages(a, runnerPath, runnerRootDirOpt, stdlibDirOpt, debugInfo, true, persist, empty, &mut standard, flags, os));
   if (!runRes.ok) {
     return .Ok((TestGraphResult){ .result = runRes, .projModCount = 0 });
   }
@@ -3528,6 +3670,23 @@ pub fn discoverWithTestRunner(
     },
     .projModCount = projModCount,
   });
+}
+
+pub fn discoverWithTestRunner(
+  a: AllocRef,
+  entryPath: &[u8],
+  runnerPath: &[u8],
+  runnerRootDirOpt: Option<&[u8]>,
+  runnerCanonicalOverride: Option<&[u8]>,
+  rootDirOpt: Option<&[u8]>,
+  stdlibDirOpt: Option<&[u8]>,
+  debugInfo: bool,
+  persist: &mut PersistCache,
+) -> Result<TestGraphResult, AllocError> {
+  packages := Graph.empty(a);
+  const flags: &[ByteBuf] = { .ptr = nullptr, .len = 0 };
+  return discoverWithRunnerPackages(a, entryPath, runnerPath, runnerRootDirOpt, runnerCanonicalOverride,
+    rootDirOpt, stdlibDirOpt, debugInfo, persist, &mut packages, flags, Target.os);
 }
 
 // ---------------------------------------------------------------------------
@@ -3921,11 +4080,15 @@ test "lang.module_graph indexes public bindings and collects sorted unique names
   src: str = "import lib as L\n"
   "pub import math { plus as add }\n"
   "pub import unused { minus as sub }\n"
-  "fn f() -> i32 { return add(L.z(), L.a()) + L.z(); }\n"
+  "pub import events { Status }\n"
+  "import events { Context }\n"
+  "fn status(c: *Context) /* result */ -> Status { return .Ok; }\n"
+  "fn f(c: *Context) -> i32 { return add(L.z(), L.a()) + L.z() + c->sub; }\n"
   "test \"ignored\" { L.b(); sub(); }\n";
-  _ := expectOk(scanImportHeader(a, src, "sample.vel", false, &mut diags, &mut imports));
+  const flags: &[ByteBuf] = { .ptr = nullptr, .len = 0 };
+  _ := expectOk(scanImportHeader(a, src, "sample.vel", false, &mut diags, &mut imports, flags, Target.os));
   expectEqual(diags.len(), (usize)0);
-  expectEqual(imports.len(), (usize)3);
+  expectEqual(imports.len(), (usize)5);
   list := imports.asSlice();
   used := list[0].usedNamespaceMembers.asSlice();
   expectEqual(used.len, (usize)2);
@@ -3933,6 +4096,46 @@ test "lang.module_graph indexes public bindings and collects sorted unique names
   expectStrEqual(used[1].asStr(), "z");
   expectTrue(list[1].locallyUsed);
   expectFalse(list[2].locallyUsed);
+  expectTrue(list[3].locallyUsed);
+}
+
+test "lang.module_graph evaluates only import guards and keeps static declarations" {
+  a := testAlloc();
+  src: str = "static if (!Build.cfg(\"native\")) { import unavailable }\n"
+    "static if (Build.cfg(\"native\")) {\n pub import native.os { call }\n import c <errno.h>\n} /* fallback */ else { import portable.os as os }\n"
+    "static if (Build.cfg(\"native\")) { fn testHost() { call(); } }";
+  flags := Vec<ByteBuf>.new(a);
+  _ := expectOk(flags.push(expectOk(ByteBuf.fromStr(a, "native"))));
+  diags := Vec<GraphDiagnostic>.new(a);
+  imports := Vec<ParsedImport>.new(a);
+  end := expectOk(scanImportHeader(a, src, "sample.vel", false, &mut diags, &mut imports, flags.asSlice(), Target.os));
+  expectEqual(diags.len(), (usize)0);
+  expectEqual(imports.len(), (usize)2);
+  expectTrue(imports.asSlice()[0].isPublic);
+  expectStrEqual(imports.asSlice()[0].targetPath.asStr(), "native.os");
+  expectTrue(imports.asSlice()[1].isCImport);
+  expectStrEqual(src[end..src.len], "\nstatic if (Build.cfg(\"native\")) { fn testHost() { call(); } }");
+  imports.clear();
+  flags.clear();
+  _ := expectOk(scanImportHeader(a, src, "sample.vel", false, &mut diags, &mut imports, flags.asSlice(), Target.os));
+  expectEqual(imports.len(), (usize)2);
+  expectStrEqual(imports.asSlice()[0].targetPath.asStr(), "unavailable");
+  expectStrEqual(imports.asSlice()[1].targetPath.asStr(), "portable.os");
+  imports.clear();
+  platform: str = "static if (Target.os == TargetOs.Windows) { import win } else { import unix }\n"
+    "static if (Target.os != TargetOs.Windows) { import portable }\n"
+    "static if (Target.os == TargetOs.Windows) { fn windows() {} }";
+  stop := expectOk(scanImportHeader(a, platform, "sample.vel", false, &mut diags, &mut imports, flags.asSlice(), TargetOs.Windows));
+  expectEqual(imports.len(), (usize)1);
+  expectStrEqual(imports.asSlice()[0].targetPath.asStr(), "win");
+  expectStrEqual(platform[stop..platform.len], "\nstatic if (Target.os == TargetOs.Windows) { fn windows() {} }");
+  imports.clear();
+  _ := expectOk(scanImportHeader(a, platform, "sample.vel", false, &mut diags, &mut imports, flags.asSlice(), TargetOs.Linux));
+  expectEqual(imports.len(), (usize)2);
+  expectStrEqual(imports.asSlice()[0].targetPath.asStr(), "unix");
+  expectStrEqual(imports.asSlice()[1].targetPath.asStr(), "portable");
+  _ := expectOk(scanImportHeader(a, "static if (Build.cfg(\"off\")) { import a\n", "sample.vel", false, &mut diags, &mut imports, flags.asSlice(), Target.os));
+  expectEqual(diags.len(), (usize)1);
 }
 
 test "lang.module_graph allows type path segments and aliases alongside Vel type declarations and literals" {

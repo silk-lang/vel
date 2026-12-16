@@ -101,7 +101,7 @@ pub enum WarnGroup {
   LegacyVel,
 };
 
-/// Stable C diagnostic catalog codes (`C0001`–`C0220`).
+/// Stable C diagnostic catalog codes (`C0001`–`C0221`).
 ///
 /// Covers all M2 translation-phase, lexical, limit, and preprocessor diagnostics
 /// (`C0001`–`C0065`), M3 declaration/type/conversion/constant-expression/initializer/attribute
@@ -743,6 +743,12 @@ pub enum DiagCode {
   UnknownIntrinsic,
   /// V0097: invalid `@bitcast<T>(expr)` type or size mismatch (`VEL-L`).
   InvalidBitcast,
+  /// V0095: interface call argument count differs from the declared method signature.
+  InterfaceCallArityMismatch,
+  /// V0096: a function call does not supply the declared arguments.
+  CallArityMismatch,
+  /// C0221: called expression must designate a function (CV-8, 6.5.2.2p1).
+  NotCallable,
 };
 
 /// Action encoded by a `#pragma GCC diagnostic` directive.
@@ -1428,12 +1434,15 @@ impl DiagCode {
       DiagCode.LegacyVelSyntax => 315,
       DiagCode.UnknownIntrinsic => 316,
       DiagCode.InvalidBitcast => 317,
+      DiagCode.NotCallable => 320,
+      DiagCode.InterfaceCallArityMismatch => 318,
+      DiagCode.CallArityMismatch => 319,
     };
   }
 
   /// Total number of cataloged diagnostic codes (`1..=317`).
   pub fn catalogCount() -> u32 {
-    return 317;
+    return 320;
   }
 
   /// Looks up a [`DiagCode`] by its numeric ordinal (`1..=160`).
@@ -1756,6 +1765,9 @@ impl DiagCode {
       315 => .Some(DiagCode.LegacyVelSyntax),
       316 => .Some(DiagCode.UnknownIntrinsic),
       317 => .Some(DiagCode.InvalidBitcast),
+      320 => .Some(DiagCode.NotCallable),
+      318 => .Some(DiagCode.InterfaceCallArityMismatch),
+      319 => .Some(DiagCode.CallArityMismatch),
       _ => .None,
     };
   }
@@ -1776,18 +1788,20 @@ impl DiagCode {
       i = i + (usize)1;
     }
     if (text[0] == 86) {
-      if (ord < 1 || ord > 97) {
+      if (ord < 1 || ord > 99) {
         return .None;
       }
       return DiagCode.fromOrdinal(220 + ord);
     }
+    // Keep existing Vel ordinals stable as the shared C catalog grows.
+    if (ord == 221) { return .Some(DiagCode.NotCallable); }
     if (ord < 1 || ord > 220) {
       return .None;
     }
     return DiagCode.fromOrdinal(ord);
   }
 
-  /// Stable catalog code spelling (`C0001`..`C0160`).
+  /// Stable catalog code spelling (`C0001`..`C0221`).
   pub fn spelling(self: Self) -> str<'static> {
     match self {
       DiagCode.InvalidUtf8 => { return "C0001"; },
@@ -2010,6 +2024,7 @@ impl DiagCode {
       DiagCode.ObsolescentDecimalDig => { return "C0218"; },
       DiagCode.ObsolescentNoreturn => { return "C0219"; },
       DiagCode.ObsolescentAsctimeOrCtime => { return "C0220"; },
+      DiagCode.NotCallable => { return "C0221"; },
       DiagCode.InvalidModulePath => { return "V0001"; },
       DiagCode.ModuleNotFound => { return "V0002"; },
       DiagCode.AmbiguousModuleFile => { return "V0003"; },
@@ -2107,6 +2122,8 @@ impl DiagCode {
       DiagCode.LegacyVelSyntax => { return "V0095"; },
       DiagCode.UnknownIntrinsic => { return "V0096"; },
       DiagCode.InvalidBitcast => { return "V0097"; },
+      DiagCode.InterfaceCallArityMismatch => { return "V0098"; },
+      DiagCode.CallArityMismatch => { return "V0099"; },
     };
   }
 
@@ -2459,6 +2476,7 @@ impl DiagCode {
       DiagCode.ObsolescentDecimalDig => { return "'DECIMAL_DIG' is obsolescent; prefer 'LDBL_DECIMAL_DIG' or 'FLT_DECIMAL_DIG'"; },
       DiagCode.ObsolescentNoreturn => { return "'_Noreturn' and <stdnoreturn.h> are obsolescent in C23; prefer '[[noreturn]]'"; },
       DiagCode.ObsolescentAsctimeOrCtime => { return "'asctime' and 'ctime' are obsolescent in C23; prefer 'strftime'"; },
+      DiagCode.NotCallable => { return "called expression is not a function or function pointer"; },
       DiagCode.InvalidModulePath => { return "invalid canonical module path"; },
       DiagCode.ModuleNotFound => { return "imported module file was not found"; },
       DiagCode.AmbiguousModuleFile => { return "ambiguous module: both file and directory entry exist"; },
@@ -2560,6 +2578,8 @@ impl DiagCode {
       },
       DiagCode.DuplicateTestName => { return "duplicate `test` name in the same module"; },
       DiagCode.TestRunnerMissing => { return "test runner file not found"; },
+      DiagCode.InterfaceCallArityMismatch => { return "wrong number of arguments to interface method"; },
+      DiagCode.CallArityMismatch => { return "wrong number of arguments to function"; },
       DiagCode.EffectBlockErrorConflict => {
         return "inferred inline `effect { ... }` mixes incompatible error types; annotate an explicit `! E`";
       },
@@ -2756,6 +2776,7 @@ impl DiagCode {
       DiagCode.ObsolescentDecimalDig => { return "7.33.8p1"; },
       DiagCode.ObsolescentNoreturn => { return "7.33.15p1"; },
       DiagCode.ObsolescentAsctimeOrCtime => { return "7.33.16p1"; },
+      DiagCode.NotCallable => { return "6.5.2.2p1"; },
       _ => { return ""; },
     };
   }
@@ -2983,6 +3004,7 @@ impl DiagCode {
       DiagCode.ObsolescentDecimalDig => { return "LEG-12"; },
       DiagCode.ObsolescentNoreturn => { return "LEG-12"; },
       DiagCode.ObsolescentAsctimeOrCtime => { return "LEG-12"; },
+      DiagCode.NotCallable => { return "CV-8"; },
       DiagCode.InvalidModulePath => { return "MOD-M2"; },
       DiagCode.ModuleNotFound => { return "MOD-M3"; },
       DiagCode.AmbiguousModuleFile => { return "MOD-M3"; },
@@ -3080,6 +3102,8 @@ impl DiagCode {
       DiagCode.LegacyVelSyntax => { return "VEL-L"; },
       DiagCode.UnknownIntrinsic => { return "VEL-L"; },
       DiagCode.InvalidBitcast => { return "VEL-L"; },
+      DiagCode.InterfaceCallArityMismatch => { return "VEL-S8"; },
+      DiagCode.CallArityMismatch => { return "VEL-S1"; },
     };
   }
 }
@@ -3808,7 +3832,7 @@ test "Vel DiagCode catalog V0001..V0097, WarningPolicy replay, formatting, and o
     .Some(_) => { expectTrue(false); },
     .None => {},
   };
-  match DiagCode.parse("C0221") {
+  match DiagCode.parse("C0222") {
     .Some(_) => { expectTrue(false); },
     .None => {},
   };

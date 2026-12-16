@@ -212,6 +212,7 @@ pub fn captureVelGenericMethodTemplate(
   p: &mut Parser,
   isPub: bool,
   isInline: bool,
+  hints: Gen.FunctionHints,
   isUnsafe: bool,
   unsafeMarkerTok: CToken,
   isEffect: bool,
@@ -506,7 +507,7 @@ fn parseAndCoerceParenMethodArgs(
         const savedClos := p.hasExpectedClosureSig;
         p.expectedExprTy = (argPos < ptLen) ? (paramTys[argPos]) : (TypeId.invalid());
         p.hasExpectedClosureSig = false;
-        const aId := try Parser.parseAssignExpr(p, session, chunkPool, embedPool, idents);
+        const aId := try Parser.parseArgument(p, session, chunkPool, embedPool, idents);
         p.expectedExprTy = savedExp;
         p.hasExpectedClosureSig = savedClos;
         _ := replace(&mut p.expectedClosureParamTys, Vec<TypeId>.new(p.alloc));
@@ -1073,7 +1074,7 @@ pub fn finishConcreteImplMethodCall(
       const savedClos := p.hasExpectedClosureSig;
       p.expectedExprTy = (argPos < expExtraParams.len()) ? (expExtraParams.asSlice()[argPos]) : (TypeId.invalid());
       p.hasExpectedClosureSig = false;
-      const aId := try Parser.parseAssignExpr(p, session, chunkPool, embedPool, idents);
+      const aId := try Parser.parseArgument(p, session, chunkPool, embedPool, idents);
       p.expectedExprTy = savedExp;
       p.hasExpectedClosureSig = savedClos;
       _ := replace(&mut p.expectedClosureParamTys, Vec<TypeId>.new(p.alloc));
@@ -1088,10 +1089,14 @@ pub fn finishConcreteImplMethodCall(
   const rp := try C.expectPunct(p, Tok.TK_RPAREN, chunkPool, embedPool, idents);
   const fullSpan := Span.merge(base.span, Span.fromToken(rp));
 
-  const argsStart := (u32)(p.typed.callArgs.len());
-  try p.typed.callArgs.push(recvExprId);
   const paLen := parsedArgs.len();
   const epLen := expExtraParams.len();
+  if (paLen != epLen) {
+    try C.emitDiag(p, DiagCode.InterfaceCallArityMismatch, fullSpan);
+    return p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullSpan));
+  }
+  const argsStart := (u32)(p.typed.callArgs.len());
+  try p.typed.callArgs.push(recvExprId);
   pai := (usize)0;
   while (pai < paLen) {
     aId := parsedArgs.asSlice()[pai];
@@ -1316,6 +1321,12 @@ pub fn dispatchQualifiedInterfaceCall(
   && sameBytes(iName.asBytes(), "Drop");
   const vtTagId := irec.vtableTagId;
   const mspec := &irec.methods.asSlice()[(usize)mIdx];
+  // Service calls have already been resolved. Both qualified calls and
+  // pipes pass the explicit receiver as argument zero.
+  if (allArgs.len - 1 != mspec.paramTypes.len()) {
+    try C.emitDiag(p, DiagCode.InterfaceCallArityMismatch, fullSpan);
+    return p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullSpan));
+  }
   const reqConst := mspec.receiverIsConst;
   const reqRef := mspec.receiverIsRef;
   const reqMask := mspec.receiverFieldMask;
@@ -1415,7 +1426,7 @@ pub fn finishQualifiedInterfaceCall(
   parsedArgs := Vec<u32>.new(p.alloc);
   if (!isPunct(try C.peek(p, chunkPool, embedPool, idents), Tok.TK_RPAREN)) {
     while (true) {
-      const aId := try Parser.parseAssignExpr(p, session, chunkPool, embedPool, idents);
+      const aId := try Parser.parseArgument(p, session, chunkPool, embedPool, idents);
       try parsedArgs.push(aId);
       if (optIsNone(try C.eatPunct(p, Tok.TK_COMMA, chunkPool, embedPool, idents))) {
         break;
@@ -2419,6 +2430,7 @@ pub fn captureVelGenericMethodTemplate(
   p: &mut Parser,
   isPub: bool,
   isInline: bool,
+  hints: Gen.FunctionHints,
   isUnsafe: bool,
   unsafeMarkerTok: CToken,
   isEffect: bool,
@@ -2503,6 +2515,7 @@ pub fn captureVelGenericMethodTemplate(
     .isPublic = isPub,
     .isImported = false,
     .isInline = isInline,
+    .hints = hints,
     .isConstFn = false,
     .isOwned = false,
     .isUnsafe = isUnsafe,
@@ -2532,6 +2545,7 @@ pub fn captureVelGenericMethodTemplate(
 struct ImplMethodModifiers {
   isPub: bool,
   isInline: bool,
+  hints: Gen.FunctionHints,
   isUnsafe: bool,
   isEffect: bool,
   unsafeMarkerTok: CToken,
@@ -2545,7 +2559,9 @@ fn parseImplMethodModifiers(
   embedPool: &EmbedPool,
   idents: &IdentTable,
 ) -> Result<ImplMethodModifiers, AllocError> {
+  const attrs := try C.parseAttrs(p, chunkPool, embedPool, idents);
   res := (ImplMethodModifiers){
+    .hints = { attrs.isAlwaysInline, attrs.isNoInline, attrs.isCold },
     .isPub = false,
     .isInline = false,
     .isUnsafe = false,
@@ -2675,6 +2691,7 @@ fn parseConcreteImplGenericMethod(
     p,
     mods.isPub,
     mods.isInline,
+    mods.hints,
     mods.isUnsafe,
     mods.unsafeMarkerTok,
     mods.isEffect,
@@ -2794,9 +2811,9 @@ fn registerConcreteInherentMethod(
     .isNodiscard = false,
     .isReturnsTwice = false,
     .isGnuInline = false,
-    .isAlwaysInline = false,
-    .isNoInline = false,
-    .isCold = false,
+    .isAlwaysInline = mods.hints.alwaysInline,
+    .isNoInline = mods.hints.noInline,
+    .isCold = mods.hints.cold,
     .asmLabelIdx = NO_ASM_LABEL,
     .isPublic = false,
     .isExportC = false,
@@ -2947,7 +2964,7 @@ fn parseOneConcreteInherentMethod(
   if (optIsSome(try C.eatPunct(p, Tok.TK_ARROW, chunkPool, embedPool, idents))) {
     retTy = try Parser.parseVelTypeExpr(p, session, chunkPool, embedPool, idents);
   }
-  if (session.types.isFunction(retTy) || (retTy.isValid() && session.types.node(session.types.unqualified(retTy)).kind == TypeKind.Array)) {
+  if (session.types.invalidFunctionResult(retTy, false)) {
     try C.emitDiag(p, DiagCode.FunctionReturnInvalidType, pList.span);
   }
   sigRetTy := retTy;
@@ -3578,6 +3595,7 @@ fn parseOneGenericImplMethod(
     p,
     effPub,
     mods.isInline,
+    mods.hints,
     mods.isUnsafe,
     mods.unsafeMarkerTok,
     mods.isEffect,
@@ -3896,7 +3914,6 @@ fn parseOneTraitImplMethod(
   selfBindTy: TypeId,
   targetMangled: &[u8],
   selfSent: TypeId,
-  implIsPub: bool,
   linkage: Linkage,
   isDuplicate: bool,
   seenMethod: &mut Vec<bool>,
@@ -3909,6 +3926,7 @@ fn parseOneTraitImplMethod(
   embedPool: &EmbedPool,
   idents: &IdentTable,
 ) -> Result<bool, AllocError> {
+  const attrs := try C.parseAttrs(p, chunkPool, embedPool, idents);
   isInlineMethod := false;
   isUnsafeMethod := false;
   while (true) {
@@ -4032,7 +4050,7 @@ fn parseOneTraitImplMethod(
       .name = mNameTok.ident,
       .kind = DeclKind.Function,
       .linkage = linkage,
-      .storageClass = (implIsPub) ? (SC_NONE) : (SC_STATIC),
+      .storageClass = (linkage == Linkage.External) ? (SC_NONE) : (SC_STATIC),
       .ty = fnTy,
       .initId = NO_INIT,
       .constValIdx = NO_CONST,
@@ -4048,9 +4066,9 @@ fn parseOneTraitImplMethod(
       .isNodiscard = false,
       .isReturnsTwice = false,
       .isGnuInline = false,
-      .isAlwaysInline = false,
-      .isNoInline = false,
-      .isCold = false,
+      .isAlwaysInline = attrs.isAlwaysInline,
+      .isNoInline = attrs.isNoInline,
+      .isCold = attrs.isCold,
       .asmLabelIdx = NO_ASM_LABEL,
       .isPublic = false,
       .isExportC = false,
@@ -4327,6 +4345,9 @@ fn parseVelTraitImplBody(
 
   const implIsPub := ifaceIsPub && checkPublicTypeSoundness(&session.types, canonTargetTy, false, 0);
   const linkage := (implIsPub) ? (Linkage.External) : (Linkage.Internal);
+  // Importers generate drop glue for all fields of a public owner, including
+  // private fields. They need the destructor symbol even for a private impl.
+  const methodLinkage := (isDropImpl) ? (Linkage.External) : (linkage);
   const selfSent := session.interfaces.selfSentinelTy;
 
   _ := try C.expectPunct(p, Tok.TK_LBRACE, chunkPool, embedPool, idents);
@@ -4388,8 +4409,7 @@ fn parseVelTraitImplBody(
       selfBindTy,
       targetMangled.asBytes(),
       selfSent,
-      implIsPub,
-      linkage,
+      methodLinkage,
       isDuplicate,
       &mut seenMethod,
       &mut methodDeclIds,

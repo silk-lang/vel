@@ -37,6 +37,7 @@ pub import lang.parser.types {
 }
 
 pub import lang.parser.core {
+  inferredStringType,
   pushLifetimeFrame,
   popLifetimeFrame,
   emitDiag,
@@ -58,6 +59,7 @@ pub import lang.parser.core {
   popTypeParamFrame,
   recordDeclAlignas,
   recordConstexprVal,
+  recordLocalConstexprVal,
   constexprValCount,
   truncateConstexprVals,
   peekIsVelPrefixType,
@@ -86,6 +88,7 @@ pub import lang.parser.core {
   maybeCoerceToDyn,
   maybeCoerceCallable,
   maybeCoerceToSlice,
+  coerceAndCheckVelReturn,
   coerceAndCheckVelTarget,
 }
 

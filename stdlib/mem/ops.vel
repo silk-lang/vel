@@ -1,7 +1,7 @@
 // Low-level generic memory ownership operations and comparison ordering (`std.mem.ops`).
 import std.mem.layout { AllocError, Layout }
 import std.mem.allocator { Allocator, AllocRef }
-import std.mem.general { GeneralAllocator, makeGeneralAllocator, deinitGeneralAllocator }
+import std.mem.system { SystemAllocator, makeSystemAllocator }
 import std.collections.bytes { ByteBuf }
 import std.panic as panic
 
@@ -66,22 +66,16 @@ pub fn take<T>(dst: &mut Option<T>) -> Option<T> {
 }
 
 static if (Build.isTest) {
-  owned struct OpsLeakAlloc {
-    _inner: GeneralAllocator,
+  struct OpsLeakAlloc {
+    _inner: SystemAllocator,
     _liveAllocs: usize,
     _liveBytes: usize,
   };
 
-  impl Drop for OpsLeakAlloc {
-    fn drop(self: &mut Self) {
-      deinitGeneralAllocator(&mut self._inner);
-    }
-  }
-
   impl OpsLeakAlloc {
     fn new() -> Self {
       a: OpsLeakAlloc = {
-        ._inner = makeGeneralAllocator(),
+        ._inner = makeSystemAllocator(),
         ._liveAllocs = 0,
         ._liveBytes = 0,
       };
