@@ -36,6 +36,7 @@ import lang.module_interface as MI
 import lang.module_interface { DependencyView, ModuleInterface }
 import lang.options { CcOptions, CcOutcome, IncludeDir, IncludeDirKind }
 import lang.packages as Packages
+import lang.parser.core { velTargetOsCode }
 import lang.parser as Parser
 import lang.parser { DeclSession, ParseUnitResult, ParserDiag, VelParseConfig }
 import lang.parser.types {
@@ -442,6 +443,8 @@ fn parseMigrateArgs(a: AllocRef, args: &[ByteBuf], errors: &mut ByteBuf) -> Resu
       opts.stdlibDir = .Some(try ByteBuf.fromSlice(a, args[i].asBytes()));
     } else if (startsWithBytes(raw, "--stdlib=")) {
       opts.stdlibDir = .Some(try ByteBuf.fromSlice(a, raw[9..raw.len]));
+    } else if (startsWithBytes(raw, "--target=")) {
+      opts.ccOpts.targetTriple = .Some(try ByteBuf.fromSlice(a, raw[9..raw.len]));
     } else if (sameBytes(raw, "--cfg")) {
       if (i + 1 >= args.len) {
         try errors.pushStr("vel migrate: missing value after `--cfg`\n");
@@ -1381,7 +1384,9 @@ fn migrateGraph(
 ) -> Result<bool, AllocError> {
   persist := PersistCache.disabled(a);
   stdOpt: Option<&[u8]> = (stdlibDir.len > 0) ? .Some(stdlibDir) : .None;
-  disc := try MG.discoverWithStdlibMode(a, entryPath, rootOpt, stdOpt, false, true, &mut persist);
+  osCode := (u8)velTargetOsCode(target);
+  noPkgs := Packages.Graph.empty(a);
+  disc := try MG.discoverForMigrate(a, entryPath, rootOpt, stdOpt, &mut persist, &mut noPkgs, opts.ccOpts.cfgFlags.asSlice(), osCode);
   if (Type.isVariant(&rootOpt, .None)) {
     // Prefer the nearest enclosing vel.toml package whose graph resolves.
     dir := dirName(entryPath);
@@ -1398,13 +1403,14 @@ fn migrateGraph(
           packages := Packages.Graph.empty(a);
           try packages.nodes.push(pkg);
           persist2 := PersistCache.disabled(a);
-          attempt := try MG.discoverForMigrate(a, entryPath, .Some(pkgRoot.asBytes()), stdOpt, &mut persist2, &mut packages, opts.ccOpts.cfgFlags.asSlice());
+          attempt := try MG.discoverForMigrate(a, entryPath, .Some(pkgRoot.asBytes()), stdOpt, &mut persist2, &mut packages, opts.ccOpts.cfgFlags.asSlice(), osCode);
           if (attempt.ok || !tried) { disc = attempt; }
           tried = true;
           if (disc.ok) { break; }
         }
         persist3 := PersistCache.disabled(a);
-        plain := try MG.discoverWithStdlibMode(a, entryPath, .Some(dir), stdOpt, false, true, &mut persist3);
+        noPkgs3 := Packages.Graph.empty(a);
+        plain := try MG.discoverForMigrate(a, entryPath, .Some(dir), stdOpt, &mut persist3, &mut noPkgs3, opts.ccOpts.cfgFlags.asSlice(), osCode);
         if (plain.ok) { disc = plain; break; }
       }
       dir = dirName(dir);
@@ -1656,6 +1662,16 @@ pub fn runArgs(
   }
 
   target := CTarget.forTarget(defaultTarget);
+  if (Type.isVariant(&opts.ccOpts.targetTriple, .Some)) {
+    tripleVal := &Type.payload(&opts.ccOpts.targetTriple, .Some);
+    match CTarget.resolve(tripleVal.asStr()) {
+      .Some(ct) => { target = ct; },
+      .None => {
+        try errors.pushStr("vel migrate: unsupported target\n");
+        return .Ok((CcOutcome){ .status = 2, .output = output, .errors = errors });
+      },
+    };
+  }
   mode := (LanguageMode){ .standard = CStandard.C23, .gnuExtensions = true };
   searchPaths := try Driver.resolveHeaderSearchPaths(a, &opts.ccOpts, &target, workingDir, exePath, &tools, true);
   features: PpFeatureFlags = {

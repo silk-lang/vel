@@ -3444,10 +3444,10 @@ pub fn discoverWithStdlibMode(
 /// Package-aware discovery for `vel migrate` (test imports included, host OS).
 pub fn discoverForMigrate(
   a: AllocRef, entryPath: &[u8], rootDirOpt: Option<&[u8]>, stdlibDirOpt: Option<&[u8]>,
-  persist: &mut PersistCache, packages: &mut Graph, flags: &[ByteBuf],
+  persist: &mut PersistCache, packages: &mut Graph, flags: &[ByteBuf], osCode: u8,
 ) -> Result<ModuleGraphResult, AllocError> {
   const empty: &[SourceOverlay] = { .ptr = nullptr, .len = 0 };
-  return discoverWithPackages(a, entryPath, rootDirOpt, stdlibDirOpt, false, true, persist, empty, packages, flags, Target.os);
+  return discoverWithPackages(a, entryPath, rootDirOpt, stdlibDirOpt, false, true, persist, empty, packages, flags, (TargetOs)osCode);
 }
 
 /// Reachability-only DAG discovery with frontier-batched `std.fs.statBatch`, `VMS4`
