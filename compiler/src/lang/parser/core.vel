@@ -1042,7 +1042,7 @@ pub fn emitLegacyDiag(
   msg: &[u8],
   session: &mut DeclSession,
 ) -> Result<bool, AllocError> {
-  if ((p.warnLegacy || p.denyLegacy) && p.typeParamFrames.len() == (usize)0 && p.monoDepth == 0) {
+  if ((p.warnLegacy || p.denyLegacy) && (p.foreignTarget ? p.totalFrames == 1 : p.foreignFrames == 0)) {
     try emitDiagWithDetail(p, DiagCode.LegacyVelSyntax, sp, msg, session);
     if (p.denyLegacy) {
       p.errorCount = p.errorCount + 1;
@@ -1472,25 +1472,30 @@ pub fn pushTypeParamFrame(
     .templateIdx = templateIdx,
     .ownerModuleId = tmpl.definingModuleId,
     .prevOriginModuleId = prevOriginMod,
+    .isForeign = tmpl.isImported || nextOriginMod != LOCAL_MODULE,
   });
   try p.frameEnvTypeIdents.push(envTypes);
   try p.frameEnvAliasIdents.push(envAliases);
   try p.frameEnvAliasModIds.push(envAliasMods);
   p.activeOriginModuleId = nextOriginMod;
-  p.trackLegacy = false;
+  if (tmpl.isImported || nextOriginMod != LOCAL_MODULE) { p.foreignFrames = p.foreignFrames + 1; }
+  p.totalFrames = p.totalFrames + 1;
+  p.trackLegacy = p.velEnabled && p.recordMigrate && (p.foreignTarget ? p.totalFrames == 1 : p.foreignFrames == 0);
   return .Ok(true);
 }
 
 pub fn refreshTrackLegacy(p: &mut Parser) {
   p.trackLegacy = p.velEnabled
     && (p.warnLegacy || p.denyLegacy || p.recordMigrate)
-    && p.typeParamFrames.len() == (usize)0
-    && p.monoDepth == 0;
+    && ((p.typeParamFrames.len() == (usize)0 && p.monoDepth == 0)
+      || (p.recordMigrate && (p.foreignTarget ? p.totalFrames == 1 : p.foreignFrames == 0)));
 }
 
 pub fn popTypeParamFrame(p: &mut Parser) {
   if let .Some(popped) = p.typeParamFrames.pop() {
     p.activeOriginModuleId = popped.prevOriginModuleId;
+    if (popped.isForeign && p.foreignFrames > 0) { p.foreignFrames = p.foreignFrames - 1; }
+    if (p.totalFrames > 0) { p.totalFrames = p.totalFrames - 1; }
   }
   _ := p.frameEnvTypeIdents.pop();
   _ := p.frameEnvAliasIdents.pop();

@@ -11,6 +11,8 @@ import c.preprocessor { PreprocessedUnit, SearchPaths }
 import c.standard { CStandard, LanguageMode }
 import lang.c_import as CImport
 import lang.compile_unit { bodyDiagToCode }
+import lang.compile_unit.mono { drainMonoRefsInUnit }
+import lang.stmt { TypedBody }
 import lang.decl_cache as DC
 import lang.diag as Diag
 import lang.diag {
@@ -89,6 +91,15 @@ const MAX_PASSES_PER_FILE: usize = 8;
 pub fn helpText() -> str<'static> {
   return "Usage: vel migrate [options] <path>...\n\nMigrate deprecated C syntax in .vel files to modern Vel syntax.\n\nOptions:\n  --check, --dry-run   Check whether any files need migration without modifying disk (exit 1 if pending)\n  --root <dir>         Set module root directory (also --root=<dir>)\n  --stdlib <dir>       Set standard library directory for `std.*` imports (also --stdlib=<dir>)\n  --cfg <flag>         Enable compile-time `Build.cfg(\"<flag>\")` condition (also --cfg=<flag>)\n  --no-fmt             Skip running `vel fmt` on modified files\n  -I <dir>             Add user include search directory for `import c`\n  -isystem <dir>       Add system include search directory for `import c`\n  -iquote <dir>        Add quote-only include search directory for `import c`\n  -isysroot <dir>      Set system root for `import c`\n  -nostdinc            Do not search standard system include directories for `import c`\n  -D <name>[=<val>]    Define preprocessor macro for `import c`\n  -U <name>            Undefine preprocessor macro for `import c`\n  -h, --help           Show this help\n";
 }
+
+/// Edits recorded for generic templates of another file while replaying their instantiations.
+owned struct ForeignSet {
+  path: ByteBuf,
+  src: ByteBuf,
+  lines: Vec<u32>,
+  edits: Vec<MigrateEdit>,
+  done: Vec<u64>,
+};
 
 struct MigrateStats {
   casts: usize,
@@ -1040,6 +1051,8 @@ fn parseAndMigrateModule(
   modeHash: ContentHash,
   ifaces: &[ModuleInterface],
   depIds: &[u32],
+  graphNodes: &[ModuleNode],
+  foreign: &mut Vec<ForeignSet>,
   output: &mut ByteBuf,
   errors: &mut ByteBuf,
   totalStats: &mut MigrateStats,
@@ -1110,20 +1123,87 @@ fn parseAndMigrateModule(
 
     bodyErr := false;
     bodyScope := try BodyScope.make(a);
-    decls := parsed.typed.decls.asSlice();
-    bodies := parsed.typed.bodies.asSlice();
+    // Generic bodies exist only as instantiations: replay those of templates defined in
+    // this file so their legacy syntax is recorded too (duplicates collapse on apply).
+    tBodies := Vec<TypedBody>.new(a);
+    monoIds := Vec<u32>.new(a);
+    monoNames := Vec<u32>.new(a);
+    fileCursor: usize = 0;
+    bodyCursor: usize = 0;
+    try drainMonoRefsInUnit(a, &mut parsed, &decl, &mut tBodies, &mut monoIds, &mut monoNames, &mut idents, &mut fileCursor, &mut bodyCursor);
     bi: usize = 0;
-    while (bi < bodies.len) {
-      rec := &bodies[bi];
-      if (rec.monoTemplateIdx != NO_MONO_TEMPLATE) {
-        bi = bi + 1;
-        continue;
+    while (bi < parsed.typed.bodies.len()) {
+      rec := &parsed.typed.bodies.asSlice()[bi];
+      setIdx := USIZE_MAX;
+      if (rec.monoTemplateIdx != NO_MONO_TEMPLATE
+        && decl.generics.templates.asSlice()[(usize)rec.monoTemplateIdx].isImported) {
+        defMod := try ByteBuf.fromSlice(a, decl.generics.templates.asSlice()[(usize)rec.monoTemplateIdx].definingModule.asBytes());
+        tToks := decl.generics.templates.asSlice()[(usize)rec.monoTemplateIdx].tokens.asSlice();
+        tKey: u64 = 0;
+        if (tToks.len > 0 && tToks[0].endLine != 0) {
+          tKey = ((u64)tToks[0].lineCol.line << 32) | (u64)tToks[0].lineCol.col;
+        }
+        defFile := ByteBuf.new(a);
+        if (!MG.isStdModulePath(defMod.asBytes())) {
+          ni: usize = 0;
+          while (ni < graphNodes.len) {
+            if (sameBytes(graphNodes[ni].canonicalPath.asBytes(), defMod.asBytes())) {
+              defFile = try ByteBuf.fromSlice(a, graphNodes[ni].filePath.asBytes());
+              break;
+            }
+            ni = ni + 1;
+          }
+        }
+        if (defFile.len() == 0 || tKey == 0) {
+          bi = bi + 1;
+          continue;
+        }
+        si: usize = 0;
+        while (si < foreign.len()) {
+          if (sameBytes(foreign.asSlice()[si].path.asBytes(), defFile.asBytes())) { break; }
+          si = si + 1;
+        }
+        if (si == foreign.len()) {
+          fsrc := match fs.readFile(a, defFile.asStr()) {
+            .Ok(v) => v,
+            .Err(_) => { bi = bi + 1; continue; },
+          };
+          tmpSess := try DeclSession.make(a, true);
+          _ := try tmpSess.enableMigration(fsrc.asBytes());
+          set := (ForeignSet){
+            .path = try ByteBuf.fromSlice(a, defFile.asBytes()),
+            .src = ByteBuf.new(a), .lines = Vec<u32>.new(a), .edits = Vec<MigrateEdit>.new(a), .done = Vec<u64>.new(a),
+          };
+          tmpSess.swapMigrateState(&mut set.edits, &mut set.src, &mut set.lines);
+          try foreign.push(set);
+        }
+        already := false;
+        dk := foreign.asSlice()[si].done.asSlice();
+        di0: usize = 0;
+        while (di0 < dk.len) {
+          if (dk[di0] == tKey) { already = true; break; }
+          di0 = di0 + 1;
+        }
+        if (already) {
+          bi = bi + 1;
+          continue;
+        }
+        try foreign.asMutSlice()[si].done.push(tKey);
+        setIdx = si;
       }
+      prevRecord := decl.recordMigrate;
+      if (setIdx != USIZE_MAX) {
+        fset := &mut foreign.asMutSlice()[setIdx];
+        decl.swapMigrateState(&mut fset.edits, &mut fset.src, &mut fset.lines);
+        decl.recordMigrate = true;
+        decl.migrateForeignTarget = true;
+      }
+      fDecl := parsed.typed.decls.asSlice()[(usize)rec.declId];
       tb := try Stmt.parseFunctionBody(
         a,
         unit.chunks.asSlice(),
         rec,
-        decls[(usize)rec.declId],
+        fDecl,
         &parsed.scope,
         &mut bodyScope,
         mode,
@@ -1134,11 +1214,17 @@ fn parseAndMigrateModule(
         &embedPool,
         &idents
       );
+      if (setIdx != USIZE_MAX) {
+        fset := &mut foreign.asMutSlice()[setIdx];
+        decl.swapMigrateState(&mut fset.edits, &mut fset.src, &mut fset.lines);
+        decl.recordMigrate = prevRecord;
+        decl.migrateForeignTarget = false;
+      }
       bDiags := tb.diags.asSlice();
       di: usize = 0;
       while (di < bDiags.len) {
         bd := &bDiags[di];
-        if (bd.isError && bd.parserCode != DiagCode.LegacyVelSyntax) {
+        if (setIdx == USIZE_MAX && bd.isError && bd.parserCode != DiagCode.LegacyVelSyntax) {
           bodyErr = true;
           code := bodyDiagToCode(bd);
           det := decl.getDiagDetail(bd.detailIdx);
@@ -1147,6 +1233,8 @@ fn parseAndMigrateModule(
         }
         di = di + 1;
       }
+      try tBodies.push(tb);
+      try drainMonoRefsInUnit(a, &mut parsed, &decl, &mut tBodies, &mut monoIds, &mut monoNames, &mut idents, &mut fileCursor, &mut bodyCursor);
       bi = bi + 1;
     }
     if (bodyErr) {
@@ -1283,6 +1371,7 @@ fn migrateGraph(
   workingDir: &[u8],
   headersCache: &mut Vec<HeaderImport>,
   seenFiles: &mut Vec<ByteBuf>,
+  foreign: &mut Vec<ForeignSet>,
   output: &mut ByteBuf,
   errors: &mut ByteBuf,
   totalStats: &mut MigrateStats,
@@ -1438,6 +1527,8 @@ fn migrateGraph(
       modeHash,
       ifaces.asSlice(),
       depIds.asSlice(),
+      nodes,
+      foreign,
       output,
       errors,
       totalStats,
@@ -1596,6 +1687,7 @@ pub fn runArgs(
   failedFiles: usize = 0;
 
   wi: usize = 0;
+  foreign := Vec<ForeignSet>.new(a);
   wSlice := workItems.asSlice();
   while (wi < wSlice.len) {
     item := &wSlice[wi];
@@ -1626,6 +1718,7 @@ pub fn runArgs(
       workingDir,
       &mut headersCache,
       &mut seenFiles,
+      &mut foreign,
       &mut output,
       &mut itemErrs,
       &mut totalStats,
@@ -1655,6 +1748,7 @@ pub fn runArgs(
             workingDir,
             &mut headersCache,
             &mut seenFiles,
+            &mut foreign,
             &mut output,
             &mut retryErrs,
             &mut totalStats,
@@ -1678,6 +1772,29 @@ pub fn runArgs(
       try errors.pushBytes(itemErrs.asBytes());
     }
     wi = wi + 1;
+  }
+
+  // Apply edits recorded for generic templates from their importers' instantiations.
+  fi2: usize = 0;
+  while (fi2 < foreign.len()) {
+    fset := &foreign.asSlice()[fi2];
+    if (fset.edits.len() > 0) {
+      fstats := MigrateStats.empty();
+      applied := try applyMigrateEdits(a, fset.src.asBytes(), fset.edits.asSlice(), &mut fstats);
+      if (applied.applied > 0) {
+        changedFiles = changedFiles + 1;
+        totalStats.addFrom(&fstats);
+        if (opts.checkOnly) {
+          _ := try formatModuleSummary(&mut output, fset.path.asBytes(), "needs migration (generics)", &fstats);
+        } else {
+          match fs.writeFile(a, fset.path.asStr(), applied.buf.asBytes()) {
+            .Ok(_) => { _ := try formatModuleSummary(&mut output, fset.path.asBytes(), "migrated (generics)", &fstats); },
+            .Err(_) => { failedFiles = failedFiles + 1; },
+          };
+        }
+      }
+    }
+    fi2 = fi2 + 1;
   }
 
   if (opts.checkOnly) {

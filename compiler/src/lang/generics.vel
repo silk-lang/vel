@@ -198,6 +198,7 @@ pub owned struct TypeParamFrame {
   pub templateIdx: u32,
   pub ownerModuleId: u32,
   pub prevOriginModuleId: u32,
+  pub isForeign: bool,
 };
 
 /// Conditional `Send`/`Sync` marker impl rule on a generic nominal type (`unsafe impl<T: Send> Send for Vec<T> {}`,

@@ -81,7 +81,7 @@ import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
-import std.mem.ops { replace }
+import std.mem.ops { replace, swap }
 
 // ---------------------------------------------------------------------------
 // Public session, diagnostic, and parse-result types
@@ -286,6 +286,7 @@ pub owned struct DeclSession {
   pub migrateEdits: Vec<MigrateEdit>,
   pub migrateSrc: ByteBuf,
   pub migrateLineStarts: Vec<u32>,
+  pub migrateForeignTarget: bool,
 };
 
 impl DeclSession {
@@ -339,6 +340,7 @@ impl DeclSession {
       .migrateEdits = Vec<MigrateEdit>.new(a),
       .migrateSrc = ByteBuf.new(a),
       .migrateLineStarts = Vec<u32>.new(a),
+      .migrateForeignTarget = false,
     });
   }
 
@@ -551,6 +553,13 @@ impl DeclSession {
     return self.linkNames.asSlice()[u].asBytes();
   }
 
+  /// Exchanges the migration target (source, line table, edits) with a caller-held set.
+  pub fn swapMigrateState(self: &mut Self, edits: &mut Vec<MigrateEdit>, src: &mut ByteBuf, lines: &mut Vec<u32>) {
+    swap(&mut self.migrateEdits, edits);
+    swap(&mut self.migrateSrc, src);
+    swap(&mut self.migrateLineStarts, lines);
+  }
+
   pub fn enableMigration(self: &mut Self, src: &[u8]) -> Result<bool, AllocError> {
     self.recordMigrate = true;
     self.migrateEdits.clear();
@@ -586,7 +595,7 @@ impl DeclSession {
 
   pub fn spanToByteRange(self: &Self, sp: Span) -> ByteRange {
     const invalid := (ByteRange){ .start = 0, .end = 0, .valid = false };
-    if (!self.recordMigrate || sp.chunkInstance != 0 || sp.line == 0 || sp.endLine < sp.line || sp.col == 0 || sp.endCol == 0) {
+    if (!self.recordMigrate || (sp.chunkInstance != 0 && !self.migrateForeignTarget) || sp.line == 0 || sp.endLine < sp.line || sp.col == 0 || sp.endCol == 0) {
       return invalid;
     }
     const ls := self.migrateLineStarts.asSlice();
@@ -858,6 +867,9 @@ pub owned struct Parser {
   pub frameEnvAliasModIds: Vec<Vec<u32>>,
   /// Current recursion depth of generic type instantiation (`S6`).
   pub monoDepth: u32,
+  pub foreignFrames: u32,
+  pub totalFrames: u32,
+  pub foreignTarget: bool,
   /// Expected expression type propagated top-down for bidirectional closure inference (`S9`).
   pub expectedExprTy: TypeId,
   /// Progressive generic call closure expectation (`hasExpectedClosureSig` + param/ret types, `S9`).

@@ -569,6 +569,9 @@ fn buildConstFnSubParser(
     .frameEnvAliasIdents = Vec<Vec<u32>>.new(p.alloc),
     .frameEnvAliasModIds = Vec<Vec<u32>>.new(p.alloc),
     .monoDepth = p.monoDepth,
+    .foreignFrames = p.foreignFrames,
+    .totalFrames = p.totalFrames,
+    .foreignTarget = p.foreignTarget,
     .expectedExprTy = TypeId.invalid(),
     .hasExpectedClosureSig = false,
     .expectedClosureParamTys = Vec<TypeId>.new(p.alloc),
@@ -4012,7 +4015,7 @@ fn parseVelCompileErrorArgsImpl(
 ) -> Result<u32, AllocError> {
   if (!isAtIntrinsic && p.velEnabled && p.trackLegacy) {
     _ := try C.emitLegacyDiag(p, startSpan, "bare 'compileError(...)' is deprecated; use '@compileError(...)'", session);
-    if (p.recordMigrate && p.typeParamFrames.len() == (usize)0 && p.monoDepth == 0) {
+    if (p.recordMigrate && (p.foreignTarget ? p.totalFrames == 1 : p.foreignFrames == 0)) {
       _ := try session.addMigrateEditSpan(startSpan, "@compileError", MIG_COMPILE_ERROR);
     }
   }
@@ -4569,7 +4572,7 @@ fn parsePrimaryIntLit(
       const rawBytes := getIntLitRawBytes(p, sp, dStart, dLen, session, chunkPool, idents);
       isLegOct = rawBytes.len > (usize)1 && Lit.isLegacyOctalLiteral(rawBytes);
       isLegSuf = rawBytes.len > (usize)1 && Lit.isLegacyCIntSuffix(rawBytes);
-      if ((isLegOct || isLegSuf) && p.recordMigrate && p.typeParamFrames.len() == (usize)0 && p.monoDepth == 0) {
+      if ((isLegOct || isLegSuf) && p.recordMigrate && (p.foreignTarget ? p.totalFrames == 1 : p.foreignFrames == 0)) {
         replOpt = try Lit.legacyIntSuffixReplacement(p.alloc, rawBytes, &p.target, p.mode);
       }
     }
@@ -4791,7 +4794,7 @@ fn parsePrimaryVaStart(
 ) -> Result<u32, AllocError> {
   if (!isAtIntrinsic && p.velEnabled && p.trackLegacy) {
     _ := try C.emitLegacyDiag(p, sp, "legacy 'va_start'/'__builtin_va_start' is deprecated; use '@vaStart'", session);
-    if (p.recordMigrate && p.typeParamFrames.len() == (usize)0 && p.monoDepth == 0) {
+    if (p.recordMigrate && (p.foreignTarget ? p.totalFrames == 1 : p.foreignFrames == 0)) {
       _ := try session.addMigrateEditSpan(sp, "@vaStart", MIG_BUILTIN);
     }
   }
@@ -4842,7 +4845,7 @@ fn parsePrimaryVaArg(
   const fullSp := Span.merge(sp, Span.fromToken(rp));
   if (p.velEnabled && p.trackLegacy) {
     _ := try C.emitLegacyDiag(p, fullSp, "legacy 'va_arg'/'__builtin_va_arg' is deprecated; use '@vaArg<T>(ap)'", session);
-    if (p.recordMigrate && p.typeParamFrames.len() == (usize)0 && p.monoDepth == 0) {
+    if (p.recordMigrate && (p.foreignTarget ? p.totalFrames == 1 : p.foreignFrames == 0)) {
       const spR := session.spanToByteRange(sp);
       const apR := session.spanToByteRange(p.typed.getExpr(apId).span);
       const commaR := session.spanToByteRange(Span.fromToken(commaTok));
@@ -4889,7 +4892,7 @@ fn parsePrimaryVaCopy(
 ) -> Result<u32, AllocError> {
   if (!isAtIntrinsic && p.velEnabled && p.trackLegacy) {
     _ := try C.emitLegacyDiag(p, sp, "legacy 'va_copy'/'__builtin_va_copy' is deprecated; use '@vaCopy'", session);
-    if (p.recordMigrate && p.typeParamFrames.len() == (usize)0 && p.monoDepth == 0) {
+    if (p.recordMigrate && (p.foreignTarget ? p.totalFrames == 1 : p.foreignFrames == 0)) {
       _ := try session.addMigrateEditSpan(sp, "@vaCopy", MIG_BUILTIN);
     }
   }
@@ -4918,7 +4921,7 @@ fn parsePrimaryVaEnd(
 ) -> Result<u32, AllocError> {
   if (!isAtIntrinsic && p.velEnabled && p.trackLegacy) {
     _ := try C.emitLegacyDiag(p, sp, "legacy 'va_end'/'__builtin_va_end' is deprecated; use '@vaEnd'", session);
-    if (p.recordMigrate && p.typeParamFrames.len() == (usize)0 && p.monoDepth == 0) {
+    if (p.recordMigrate && (p.foreignTarget ? p.totalFrames == 1 : p.foreignFrames == 0)) {
       _ := try session.addMigrateEditSpan(sp, "@vaEnd", MIG_BUILTIN);
     }
   }
@@ -5147,7 +5150,7 @@ fn parsePrimaryMemDropInPlace(
   if (p.velEnabled && p.trackLegacy) {
     const legacySp := Span.merge(sp, mSpan);
     _ := try C.emitLegacyDiag(p, legacySp, "legacy 'Mem.dropInPlace' is deprecated; use '@dropInPlace'", session);
-    if (p.recordMigrate && p.typeParamFrames.len() == (usize)0 && p.monoDepth == 0) {
+    if (p.recordMigrate && (p.foreignTarget ? p.totalFrames == 1 : p.foreignFrames == 0)) {
       _ := try session.addMigrateEditSpan(legacySp, "@dropInPlace", MIG_DROP_IN_PLACE);
     }
   }

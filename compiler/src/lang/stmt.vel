@@ -3014,6 +3014,7 @@ fn configureBodyParser(
   parser.warnLegacy = session.velEnabled && session.warnLegacy;
   parser.denyLegacy = session.velEnabled && session.denyLegacy;
   parser.recordMigrate = session.velEnabled && session.recordMigrate;
+  parser.foreignTarget = session.migrateForeignTarget;
   parser.trackLegacy = parser.warnLegacy || parser.denyLegacy || parser.recordMigrate;
   parser.velModuleId = session.velModuleId;
   parser.velModulePath.clear();

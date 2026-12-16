@@ -2281,14 +2281,14 @@ fn maybeRecordArrowMigration(
       ? "legacy '->' on dyn pointer is deprecated; use '.'"
       : "legacy '->' on checked reference is deprecated; use '.'";
     _ := try C.emitLegacyDiag(p, arrowSpan, msg, session);
-    if (p.recordMigrate && p.typeParamFrames.len() == (usize)0 && p.monoDepth == 0) {
+    if (p.recordMigrate && (p.foreignTarget ? p.totalFrames == 1 : p.foreignFrames == 0)) {
       _ := try session.addMigrateEditSpan(arrowSpan, ".", MIG_ARROW_REF);
     }
     return .Ok(true);
   }
   if (session.types.isPointer(decU)) {
     _ := try C.emitLegacyDiag(p, arrowSpan, "legacy '->' on raw pointer is deprecated; use '(*ptr).field'", session);
-    if (p.recordMigrate && p.typeParamFrames.len() == (usize)0 && p.monoDepth == 0) {
+    if (p.recordMigrate && (p.foreignTarget ? p.totalFrames == 1 : p.foreignFrames == 0)) {
       const baseR := session.spanToByteRange(base.span);
       const arrowR := session.spanToByteRange(arrowSpan);
       if (baseR.valid && arrowR.valid && baseR.end <= arrowR.start) {
@@ -2670,7 +2670,7 @@ fn maybeRecordLegacyCastMigration(
   const opRaw := p.typed.getExpr(operandId);
   const castSpan := Span.merge(lpSpan, opRaw.span);
   _ := try C.emitLegacyDiag(p, castSpan, "legacy C cast '(T)expr' is deprecated; use '@cast<T>(expr)'", session);
-  if (!p.recordMigrate || p.typeParamFrames.len() != (usize)0 || p.monoDepth != 0) {
+  if (!p.recordMigrate || (p.foreignTarget ? p.totalFrames != 1 : p.foreignFrames != 0)) {
     return .Ok(true);
   }
   const lpR := session.spanToByteRange(lpSpan);
@@ -2841,7 +2841,7 @@ fn tryParseParenCastOrCompLit(
       if (C.isPunctRef(try C.peekRef(p, chunkPool, embedPool, idents), Tok.TK_LBRACE)) {
         if (p.velEnabled && p.trackLegacy) {
           _ := try C.emitLegacyDiag(p, Span.merge(lpSpan, rpSpan), "legacy C compound literal '(T){...}' is deprecated; use 'T {...}'", session);
-          if (p.recordMigrate && compSc == SC_NONE && p.typeParamFrames.len() == (usize)0 && p.monoDepth == 0) {
+          if (p.recordMigrate && compSc == SC_NONE && (p.foreignTarget ? p.totalFrames == 1 : p.foreignFrames == 0)) {
             const lpR := session.spanToByteRange(lpSpan);
             const rpR := session.spanToByteRange(rpSpan);
             if (lpR.valid && rpR.valid && lpR.end <= rpR.start) {
@@ -3309,7 +3309,7 @@ fn parseSizeofExpr(
       ? "legacy 'sizeof(T)' is deprecated; use 'Type.sizeOf<T>()'"
       : "legacy 'sizeof(expr)' is deprecated; use 'Type.sizeOfVal(expr)'";
     _ := try C.emitLegacyDiag(p, fullSpan, msg, session);
-    if (p.recordMigrate && p.typeParamFrames.len() == (usize)0 && p.monoDepth == 0) {
+    if (p.recordMigrate && (p.foreignTarget ? p.totalFrames == 1 : p.foreignFrames == 0)) {
       const startR := session.spanToByteRange(startSpan);
       if (isTypeForm) {
         const lpR := session.spanToByteRange(lpSpan);
@@ -3392,7 +3392,7 @@ fn parseAlignofExpr(
   const fullSpan := Span.merge(startSpan, Span.fromToken(rpTok));
   if (p.velEnabled && p.trackLegacy) {
     _ := try C.emitLegacyDiag(p, fullSpan, "legacy 'alignof'/'_Alignof' is deprecated; use 'Type.alignOf<T>()'", session);
-    if (p.recordMigrate && p.typeParamFrames.len() == (usize)0 && p.monoDepth == 0) {
+    if (p.recordMigrate && (p.foreignTarget ? p.totalFrames == 1 : p.foreignFrames == 0)) {
       const startR := session.spanToByteRange(startSpan);
       const lpR := session.spanToByteRange(Span.fromToken(lpTok));
       const rpR := session.spanToByteRange(Span.fromToken(rpTok));
@@ -6686,7 +6686,7 @@ fn maybeEmitLegacyBuiltinDiag(
     try msg.pushBytes(repl);
     try msg.pushStr("'");
     _ := try C.emitLegacyDiag(p, sp, msg.asBytes(), session);
-    if (p.recordMigrate && p.typeParamFrames.len() == (usize)0 && p.monoDepth == 0) {
+    if (p.recordMigrate && (p.foreignTarget ? p.totalFrames == 1 : p.foreignFrames == 0)) {
       _ := try session.addMigrateEditSpan(sp, repl, MIG_BUILTIN);
     }
   } else {

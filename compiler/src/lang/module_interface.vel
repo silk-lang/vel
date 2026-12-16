@@ -340,6 +340,10 @@ impl ExportedTypePool {
 
 /// Position-independent, self-contained token record for an exported generic template (`S6`, `P7`).
 pub owned struct ExportedTemplateToken {
+  pub posLine: u32,
+  pub posCol: u32,
+  pub posEndLine: u32,
+  pub posEndCol: u32,
   pub kindTag: u8,
   pub spelling: ByteBuf,
   pub punct: u8,
@@ -1058,6 +1062,7 @@ fn tokenFromCToken(a: AllocRef, tok: CToken, idents: &IdentTable) -> Result<Expo
     _ => 0,
   };
   return .Ok((ExportedTemplateToken){
+    .posLine = tok.lineCol.line, .posCol = tok.lineCol.col, .posEndLine = tok.endLine, .posEndCol = tok.endCol,
     .kindTag = cTokenKindTag(tok.kind),
     .spelling = sp,
     .punct = tok.punct,
@@ -1163,9 +1168,9 @@ fn tokenToCToken(
     .dataStart = et.dataStart,
     .dataLen = et.dataLen,
     .loc = (SourceLoc){ .chunkInstance = NO_INSTANCE, .tokenIndex = 0 },
-    .lineCol = (LineCol){ .line = 1, .col = 1 },
-    .endLine = 0,
-    .endCol = 0,
+    .lineCol = (LineCol){ .line = (et.posLine != 0) ? et.posLine : 1, .col = (et.posLine != 0) ? et.posCol : 1 },
+    .endLine = et.posEndLine,
+    .endCol = et.posEndCol,
   });
 }
 
@@ -3522,6 +3527,7 @@ fn copyExportedTemplate(
   while (ti < sToks.len) {
     const t := &sToks[ti];
     try dToks.push((ExportedTemplateToken){
+      .posLine = t.posLine, .posCol = t.posCol, .posEndLine = t.posEndLine, .posEndCol = t.posEndCol,
       .kindTag = t.kindTag,
       .spelling = try ByteBuf.fromSlice(a, t.spelling.asBytes()),
       .punct = t.punct,
@@ -8961,6 +8967,7 @@ pub fn deserializeInterface(a: AllocRef, data: &[u8]) -> Result<Option<ModuleInt
       const dataStart := readU32(data, &mut r);
       const dataLen := readU32(data, &mut r);
       try tokens.push((ExportedTemplateToken){
+        .posLine = 0, .posCol = 0, .posEndLine = 0, .posEndCol = 0,
         .kindTag = kindTag,
         .spelling = spelling,
         .punct = punct,
