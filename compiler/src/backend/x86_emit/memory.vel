@@ -430,6 +430,7 @@ pub fn emitLoad(em: &mut xst.Emitter, function: &SsaFunction, addrVal: u64, offs
 }
 
 pub fn emitGpLoad(em: &mut xst.Emitter, mem: X86Mem, kind: Kind, result: u64) -> Result<bool, AllocError> {
+  const bytes := kind.elementBytes();
   const dst := xst.dstRegOrScratch(em, result, enc.rax());
   xst.clearRegCache(em, dst);
   if (bytes == 1) {

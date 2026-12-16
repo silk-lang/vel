@@ -177,6 +177,7 @@ import semantic.content_hash { ContentHash, Stream as HashStream }
 import lang.parser.types { tagContentDigest }
 import semantic.ctarget { CTarget }
 import semantic.target { Id }
+import std.collections.hashmap { HashMap }
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.collections.slice { reverse }

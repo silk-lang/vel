@@ -19,6 +19,7 @@ import c.loc { Loc as SourceLoc }
 import lang.diag { DiagCode, StoredDiagnostic, WarnGroup }
 import lang.scope { DeclKind, Linkage, ScopeTable, TagKind }
 import semantic.content_hash { ContentHash }
+import std.collections.hashmap { HashMap }
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
