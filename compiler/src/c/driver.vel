@@ -75,6 +75,7 @@ import c.standard { LanguageMode }
 import c.target_link as TL
 import c.target_link { LinkOutcome, TargetTools, WasiSysroot }
 import c.worker_allocator { makeWorkerAllocator }
+import driver.host_rename { publishExecutable }
 import driver.worker_stack { PARSER_STACK_BYTES }
 import driver.codegen_cache as codegen_cache
 import driver.native_link_input as NLI
@@ -2129,6 +2130,7 @@ fn emitLlvmFragments(
   ehFeat: &[u8] = "+exception-handling";
   mainSym: &[u8] = "main";
   mainVoidSym: &[u8] = "__main_void";
+  mainArgsSym: &[u8] = "__main_argc_argv";
 
   ui: usize = 0;
   while (ui < units.len) {
@@ -2167,7 +2169,7 @@ fn emitLlvmFragments(
     if (LLVM.isWasi(target)) {
       hasMain := false;
       mainParamCount: usize = 0;
-      hasMainVoid := false;
+      hasWasiEntry := false;
       fnsMut := fns.asMutSlice();
       fi: usize = 0;
       while (fi < fnsMut.len) {
@@ -2178,20 +2180,21 @@ fn emitLlvmFragments(
         if (sameBytes(exp, mainSym)) {
           hasMain = true;
           mainParamCount = fnsMut[fi].function.arguments.len();
-        } else if (sameBytes(exp, mainVoidSym)) {
-          hasMainVoid = true;
+        } else if (sameBytes(exp, mainVoidSym) || sameBytes(exp, mainArgsSym)) {
+          hasWasiEntry = true;
         }
         fi = fi + 1;
       }
-      if (hasMain && !hasMainVoid) {
+      if (hasMain && !hasWasiEntry) {
         addrBits := (usize)target.pointerLayout().size * 8;
-        shim := try TL.buildWasiMainVoidShim(a, addrBits, mainParamCount);
+        shim := try TL.buildWasiMainShim(a, addrBits, mainParamCount);
         if (enableWasiSjlj) {
           _ := try shim.setFeatures(ehFeat);
         }
+        entryName := try ByteBuf.fromStr(a, shim.symbol.asStr());
         shimLf: LoweredFunction = {
           .function = shim,
-          .exported = try ByteBuf.fromStr(a, "__main_void"),
+          .exported = entryName,
         };
         try fns.push(shimLf);
       }
@@ -2468,6 +2471,9 @@ fn runLlvmBackend<'a>(
     }
   }
 
+  if (LLVM.isWasm(target) && !fullLto) {
+    _ := try bitcode_mod.resolveWasmFunctionAddresses(a, fragSlice);
+  }
   outPath := ByteBuf.new(a);
   if (Type.isVariant(&opts.output, .Some)) {
     oPath := &Type.payload(&opts.output, .Some);
@@ -2755,13 +2761,12 @@ fn runLlvmBackend<'a>(
     match CU.linkX86ElfExecutable(a, noSilkUnits.asMutSlice(), linkInputs.asSlice(), build.hosted && !noStdLib) {
       .Ok(exeBytes) => {
         if (!sameBytes(outPath.asBytes(), devNull)) {
-          if (!(try writeFileBytes(a, outPath.asBytes(), exeBytes.asBytes()))) {
+          if (!(try publishExecutable(a, outPath.asStr(), exeBytes.asBytes()))) {
             try errOut.pushStr("velc cc: failed to write executable `");
             try errOut.pushBytes(outPath.asBytes());
             try errOut.pushStr("`\n");
             return .Ok((CcOutcome){ .status = 1, .output = ByteBuf.new(a), .errors = errOut });
           }
-          _ := try CU.makeBinaryExecutable(a, outPath.asBytes());
         }
         return .Ok((CcOutcome){ .status = 0, .output = ByteBuf.new(a), .errors = errOut });
       },
@@ -2814,13 +2819,12 @@ fn runLlvmBackend<'a>(
     },
   };
   if (!sameBytes(outPath.asBytes(), devNull)) {
-    if (!(try writeFileBytes(a, outPath.asBytes(), exeBytes.asBytes()))) {
+    if (!(try publishExecutable(a, outPath.asStr(), exeBytes.asBytes()))) {
       try errOut.pushStr("velc cc: failed to write executable `");
       try errOut.pushBytes(outPath.asBytes());
       try errOut.pushStr("`\n");
       return .Ok((CcOutcome){ .status = 1, .output = ByteBuf.new(a), .errors = errOut });
     }
-    _ := try CU.makeBinaryExecutable(a, outPath.asBytes());
   }
   return .Ok((CcOutcome){ .status = 0, .output = ByteBuf.new(a), .errors = errOut });
 }
@@ -4163,13 +4167,12 @@ fn emitDirectCompileOutputs(
       try cachedAllBytes.pushBytes(exeBytes.asBytes());
     }
     if (!sameBytes(outPath.asBytes(), devNull)) {
-      if (!(try writeFileBytes(a, outPath.asBytes(), exeBytes.asBytes()))) {
+      if (!(try publishExecutable(a, outPath.asStr(), exeBytes.asBytes()))) {
         try errOut.pushStr("velc cc: failed to write executable `");
         try errOut.pushBytes(outPath.asBytes());
         try errOut.pushStr("`\n");
         return .Ok(false);
       }
-      _ := try CU.makeBinaryExecutable(a, outPath.asBytes());
     }
   } else {
     exeBytes := match CU.linkA64HostedExecutable(a, cuMut, nativeLinkInputs, sdkRootBytes) {
@@ -4186,13 +4189,12 @@ fn emitDirectCompileOutputs(
       try cachedAllBytes.pushBytes(exeBytes.asBytes());
     }
     if (!sameBytes(outPath.asBytes(), devNull)) {
-      if (!(try writeFileBytes(a, outPath.asBytes(), exeBytes.asBytes()))) {
+      if (!(try publishExecutable(a, outPath.asStr(), exeBytes.asBytes()))) {
         try errOut.pushStr("velc cc: failed to write executable `");
         try errOut.pushBytes(outPath.asBytes());
         try errOut.pushStr("`\n");
         return .Ok(false);
       }
-      _ := try CU.makeBinaryExecutable(a, outPath.asBytes());
     }
   }
   return .Ok(true);

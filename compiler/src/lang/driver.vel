@@ -18,10 +18,13 @@ import c.preprocessor { PpSession, PreprocessedUnit, SearchPaths }
 import c.standard { CStandard, LanguageMode }
 import c.target_link as TL
 import c.target_link { LinkOutcome, TargetTools }
+import driver.host_rename { publishExecutable }
 import driver.worker_stack { PARSER_STACK_BYTES }
 import driver.codegen_cache as codegen_cache
 import driver.native_link_input as NLI
 import driver.native_link_input { Linkage as NativeLinkage, NativeLinkInput }
+import lang.packages as Packages
+import lang.packages { Graph }
 import lang.body_cache { BodyCacheStore }
 import lang.c_header as Header
 import lang.c_import as CImport
@@ -60,6 +63,7 @@ import lang.options {
   IncludeDirKind,
 }
 import lang.parser { DeclSession }
+import lang.parser.core { velTargetOsCode }
 import lang.parser { VelParseConfig }
 import lang.persist_cache {
   CachedTestDecl,
@@ -550,6 +554,7 @@ struct LlvmBuild<'a> {
   unitCfg: &'a UnitCodegenConfig,
   inputs: &'a [ByteBuf],
   dirtyUnits: &'a [bool],
+  wasmInterfaces: &'a [ModuleInterface],
   nativeLinkInputs: &'a [NativeLinkInput],
   sdkRoot: &'a [u8],
   paths: &'a SearchPaths,
@@ -676,6 +681,8 @@ fn linkCrossTargetExecutable(
   userInputs: &[NativeLinkInput],
   anySjlj: bool,
   hasMain: bool,
+  wasmInterfaces: &[ModuleInterface],
+  hostImports: bool,
   hostedLink: bool,
   cacheDir: str,
   outPath: &[u8],
@@ -716,14 +723,23 @@ fn linkCrossTargetExecutable(
     outcome = try TL.linkWindowsPe(a, &tTools, allSlice, mainEntry, linkWorkDir.asStr(), outBuf.asStr());
   } else if (tid == TargetId.Wasm32UnknownUnknown || tid == TargetId.Wasm64UnknownUnknown) {
     isWasm64 := tid == TargetId.Wasm64UnknownUnknown;
-    mainSym: &[u8] = "main";
-    mainExports: [1]&[u8] = { mainSym };
-    noExports: &[&[u8]] = { .ptr = nullptr, .len = 0 };
-    if (hasMain) {
-      outcome = try TL.linkWasmFreestanding(a, &tTools, allSlice, mainExports[0..1], isWasm64, outBuf.asStr());
-    } else {
-      outcome = try TL.linkWasmFreestanding(a, &tTools, allSlice, noExports, isWasm64, outBuf.asStr());
+    // Cached bitcode conservatively reports main even for entryless guests.
+    // Ask wasm-ld to export it only when defined and expose only explicit
+    // host ABI functions from their defining module, never pub aliases.
+    exports := Vec<&[u8]>.new(a);
+    for (i: usize = 0; i < wasmInterfaces.len; i++) {
+      iface := &wasmInterfaces[i];
+      items := iface.exports.asSlice();
+      for (j: usize = 0; j < items.len; j++) {
+        item := &items[j];
+        if (item.isExportC && item.kind == MI.ExportKind.Function
+            && sameBytes(item.definingModule.asBytes(), iface.modulePath.asBytes())) {
+          try exports.push(item.canonicalLinkSymbol.asBytes());
+        }
+      }
     }
+    outcome = try TL.linkWasmFreestandingWithOptions(a, &tTools, allSlice, exports.asSlice(), isWasm64,
+      outBuf.asStr(), { .optionalMain = true, .hostImports = hostImports });
   } else if (tid == TargetId.Wasm32Wasip1 || tid == TargetId.Wasm32Wasip2) {
     optSys := try TL.discoverWasiSysroot(a, &tTools, linkWorkDir.asStr());
     match optSys {
@@ -789,6 +805,7 @@ fn emitLlvmFragments(
   ehFeat: &[u8] = "+exception-handling";
   mainSym: &[u8] = "main";
   mainVoidSym: &[u8] = "__main_void";
+  mainArgsSym: &[u8] = "__main_argc_argv";
 
   ui: usize = 0;
   while (ui < units.len) {
@@ -827,7 +844,7 @@ fn emitLlvmFragments(
     if (LLVM.isWasi(target)) {
       hasMain := false;
       mainParamCount: usize = 0;
-      hasMainVoid := false;
+      hasWasiEntry := false;
       fnsMut := fns.asMutSlice();
       fi: usize = 0;
       while (fi < fnsMut.len) {
@@ -838,20 +855,21 @@ fn emitLlvmFragments(
         if (sameBytes(exp, mainSym)) {
           hasMain = true;
           mainParamCount = fnsMut[fi].function.arguments.len();
-        } else if (sameBytes(exp, mainVoidSym)) {
-          hasMainVoid = true;
+        } else if (sameBytes(exp, mainVoidSym) || sameBytes(exp, mainArgsSym)) {
+          hasWasiEntry = true;
         }
         fi = fi + 1;
       }
-      if (hasMain && !hasMainVoid) {
+      if (hasMain && !hasWasiEntry) {
         addrBits := (usize)target.pointerLayout().size * 8;
-        shim := try TL.buildWasiMainVoidShim(a, addrBits, mainParamCount);
+        shim := try TL.buildWasiMainShim(a, addrBits, mainParamCount);
         if (enableWasiSjlj) {
           _ := try shim.setFeatures(ehFeat);
         }
+        entryName := try ByteBuf.fromStr(a, shim.symbol.asStr());
         shimLf: LoweredFunction = {
           .function = shim,
-          .exported = try ByteBuf.fromStr(a, "__main_void"),
+          .exported = entryName,
         };
         try fns.push(shimLf);
       }
@@ -1074,6 +1092,9 @@ fn runLlvmBackend<'a>(
       }
       i = i + 1;
     }
+  }
+  if (LLVM.isWasm(target) && !fullLto) {
+    _ := try bitcode_mod.resolveWasmFunctionAddresses(a, fragSlice);
   }
   if (opts.dumpLlvm) {
     fi: usize = 0;
@@ -1393,13 +1414,12 @@ fn runLlvmBackend<'a>(
     match CU.linkX86ElfExecutable(a, noSilkUnits.asMutSlice(), linkInputs.asSlice(), build.hosted && !noStdLib) {
       .Ok(exeBytes) => {
         if (!sameBytes(outPath.asBytes(), devNull)) {
-          if (!(try writeFileBytes(a, outPath.asBytes(), exeBytes.asBytes()))) {
+          if (!(try publishExecutable(a, outPath.asStr(), exeBytes.asBytes()))) {
             try errOut.pushStr("vel: failed to write executable `");
             try errOut.pushBytes(outPath.asBytes());
             try errOut.pushStr("`\n");
             return .Ok((CcOutcome){ .status = 1, .output = ByteBuf.new(a), .errors = errOut });
           }
-          _ := try CU.makeBinaryExecutable(a, outPath.asBytes());
         }
         return .Ok((CcOutcome){ .status = 0, .output = ByteBuf.new(a), .errors = errOut });
       },
@@ -1420,6 +1440,8 @@ fn runLlvmBackend<'a>(
       build.nativeLinkInputs,
       anySjlj,
       hasMain,
+      build.wasmInterfaces,
+      build.unitCfg.wasmHostImports,
       build.hosted && !noStdLib,
       cacheDir.asStr(),
       outPath.asBytes()
@@ -1452,13 +1474,12 @@ fn runLlvmBackend<'a>(
     },
   };
   if (!sameBytes(outPath.asBytes(), devNull)) {
-    if (!(try writeFileBytes(a, outPath.asBytes(), exeBytes.asBytes()))) {
+    if (!(try publishExecutable(a, outPath.asStr(), exeBytes.asBytes()))) {
       try errOut.pushStr("vel: failed to write executable `");
       try errOut.pushBytes(outPath.asBytes());
       try errOut.pushStr("`\n");
       return .Ok((CcOutcome){ .status = 1, .output = ByteBuf.new(a), .errors = errOut });
     }
-    _ := try CU.makeBinaryExecutable(a, outPath.asBytes());
   }
   return .Ok((CcOutcome){ .status = 0, .output = ByteBuf.new(a), .errors = errOut });
 }
@@ -1807,13 +1828,12 @@ fn emitDirectCompileOutputs(
       }
     }
     if (!sameBytes(outPath.asBytes(), devNull)) {
-      if (!(try writeFileBytes(a, outPath.asBytes(), exeBytes.asBytes()))) {
+      if (!(try publishExecutable(a, outPath.asStr(), exeBytes.asBytes()))) {
         try errOut.pushStr("vel: failed to write executable `");
         try errOut.pushBytes(outPath.asBytes());
         try errOut.pushStr("`\n");
         return .Ok(false);
       }
-      _ := try CU.makeBinaryExecutable(a, outPath.asBytes());
     }
   }
   return .Ok(true);
@@ -1909,12 +1929,15 @@ fn appendDiagnostic(errors: &mut ByteBuf, path: &[u8], line: u32, col: u32, code
 
 fn discoverGraph(
   a: AllocRef,
+  target: TargetId,
   opts: &CcOptions,
   workingDir: &[u8],
   entry: &[u8],
   stdlib: &[u8],
   persist: &mut PersistCache,
+  packages: &mut Graph,
 ) -> Result<TestGraphResult, AllocError> {
+  os := (TargetOs)(u8)velTargetOsCode(target);
   root := ByteBuf.new(a);
   if let .Some(s) = &opts.rootDir {
     root = try resolveAgainst(a, workingDir, s.asBytes());
@@ -1924,7 +1947,8 @@ fn discoverGraph(
   if (root.len() > 0) { rootOpt = .Some(root.asBytes()); }
   if (stdlib.len > 0) { stdOpt = .Some(stdlib); }
   if (!opts.isTestBuild) {
-    result := try MG.discoverWithStdlibMode(a, entry, rootOpt, stdOpt, opts.debugLevel > 0, false, persist);
+    const empty: &[MG.SourceOverlay] = { .ptr = nullptr, .len = 0 };
+    result := try MG.discoverWithPackages(a, entry, rootOpt, stdOpt, opts.debugLevel > 0, false, persist, empty, packages, opts.cfgFlags.asSlice(), os);
     const count := result.graph.modules.len();
     return .Ok((TestGraphResult){ .result = result, .projModCount = count });
   }
@@ -1939,7 +1963,7 @@ fn discoverGraph(
   } else {
     canon = .Some("std.testing.runner");
   }
-  return MG.discoverWithTestRunner(a, entry, runner.asBytes(), runnerRoot, canon, rootOpt, stdOpt, opts.debugLevel > 0, persist);
+  return MG.discoverWithRunnerPackages(a, entry, runner.asBytes(), runnerRoot, canon, rootOpt, stdOpt, opts.debugLevel > 0, persist, packages, opts.cfgFlags.asSlice(), os);
 }
 
 fn lessBytes(x: &[u8], y: &[u8]) -> bool {
@@ -2561,7 +2585,7 @@ fn encodeStagedUnit(
   prefixed: bool,
   errors: &mut ByteBuf,
 ) -> Result<bool, AllocError> {
-  if (cfg.backend == CU.UnitBackend.Wasm) { return CU.encodeWasmUnit(a, entry, cfg.wasmSimd, unit, filePath, errors); }
+  if (cfg.backend == CU.UnitBackend.Wasm) { return CU.encodeWasmUnit(a, entry, cfg.wasmSimd, cfg.wasmHostImports, unit, filePath, errors); }
   names := Vec<ByteBuf>.new(a);
   try names.push(try ByteBuf.fromSlice(a, filePath));
   sjlj := Vec<bool>.new(a);
@@ -2775,6 +2799,9 @@ fn collectNeededDepIds(
     j = 0;
     while (j < tags.len) {
       try addNeededOwnerId(&mut deps, seenMut, &mods.pathIndex, path, tags[j].ownerModule.asBytes());
+      if (tags[j].genericTemplateName.len() != 0) {
+        try addNeededOwnerId(&mut deps, seenMut, &mods.pathIndex, path, tags[j].genericOwnerModule.asBytes());
+      }
       j = j + 1;
     }
     templates := dep.genericTemplates.asSlice();
@@ -2888,6 +2915,7 @@ owned struct VelWorkerBatchSpec {
   usePersist: bool,
   cacheInterface: bool,
   wasmSimd: bool,
+  wasmHostImports: bool,
   cacheDir: ByteBuf,
   exePath: ByteBuf,
 };
@@ -3062,6 +3090,7 @@ fn runVelWorkerBatchWithLocalAlloc(
   cfg := spec.backend == CU.UnitBackend.Llvm ? UnitCodegenConfig.llvm(level) : UnitCodegenConfig.forLevel(level);
   cfg.backend = spec.backend;
   cfg.wasmSimd = spec.wasmSimd;
+  cfg.wasmHostImports = spec.wasmHostImports;
   cfg.emitDebug = spec.emitDebug;
   cfg.emitSeenTable = spec.emitSeenTable;
   cfg.mixedLink = spec.mixedLink;
@@ -3495,6 +3524,7 @@ fn compileLevelParallel(
         .hosted = b.hosted,
         .backend = b.cfg.backend,
         .wasmSimd = b.cfg.wasmSimd,
+        .wasmHostImports = b.cfg.wasmHostImports,
         .emitDebug = b.cfg.emitDebug,
         .emitSeenTable = b.cfg.emitSeenTable,
         .mixedLink = b.cfg.mixedLink,
@@ -4331,7 +4361,9 @@ fn linkModules(
       }
       try fragments.pushBytes(bytes[0..wasmFragmentSize(bytes)]);
     }
-    linked := match WL.link(a, fragments.asBytes(), WL.Options.defaults()) {
+    linkOptions := WL.Options.defaults();
+    linkOptions.hostImports = b.cfg.wasmHostImports;
+    linked := match WL.link(a, fragments.asBytes(), linkOptions) {
       .Ok(result) => result,
       .Err(err) => {
         match err {
@@ -4360,7 +4392,21 @@ fn linkModules(
     decl.features = featuresFromOptions(opts);
     body := try BodyCacheStore.make(a, false);
     noForced: &[ByteBuf] = { .ptr = nullptr, .len = 0 };
+    // Match Direct Wasm. Dependencies may declare C-linkage functions
+    // solely for use within the guest, including std.wasm.memory.
+    start: usize = 0;
+    count: usize = 0;
+    if (opts.action == CcAction.Link && (b.target.id() == TargetId.Wasm32UnknownUnknown
+        || b.target.id() == TargetId.Wasm64UnknownUnknown)) {
+      start = (usize)graph.entryId;
+      count = 1;
+      if (!(try ensureInterfaceLoaded(a, mods, persist, start))) {
+        try errors.pushStr("vel: missing entry interface for freestanding WebAssembly link\n");
+        return .Ok(failBuild(a, errors));
+      }
+    }
     build := (LlvmBuild){
+      .wasmInterfaces = mods.ifaces.asSlice()[start..start+count],
       .opts = opts,
       .target = b.target,
       .workingDir = b.workingDir,
@@ -4439,6 +4485,13 @@ fn noOpKey(b: BuildCtx, entry: &[u8], stdlib: &[u8], output: &[u8], tools: &CcTo
     flags.appendWord(b.fragModeHash.high, 8);
     flags.appendWord(b.fragModeHash.low, 8);
   }
+  if (opts.packages.enabled()) {
+    policy := ByteBuf.new(b.alloc);
+    try opts.packages.policy(&mut policy);
+    flags.appendStr("packages-v1");
+    flags.appendWord((u64)policy.len(), 8);
+    flags.append(policy.asBytes());
+  }
   flags.appendByte(opts.includeStdlibTests ? 1 : 0);
   flags.appendWord((u64)stdlib.len, 4);
   flags.append(stdlib);
@@ -4451,11 +4504,21 @@ fn noOpKey(b: BuildCtx, entry: &[u8], stdlib: &[u8], output: &[u8], tools: &CcTo
 
 // Every canonical module has two possible locations. A new competing file
 // must invalidate even an otherwise unchanged build so discovery can flag it.
-fn appendAlternatePath(a: AllocRef, graph: &ModuleGraph, node: &ModuleNode, absent: &mut Vec<ByteBuf>) -> Result<bool, AllocError> {
+fn appendAlternatePath(a: AllocRef, graph: &ModuleGraph, packages: &Graph, node: &ModuleNode, absent: &mut Vec<ByteBuf>) -> Result<bool, AllocError> {
   const canonical := node.canonicalPath.asBytes();
   const std := MG.isStdModulePath(canonical);
-  const base := std ? graph.stdlibDir.asBytes() : graph.rootDir.asBytes();
-  const rel := std ? MG.stripStdModulePath(canonical) : canonical;
+  base := std ? graph.stdlibDir.asBytes() : graph.rootDir.asBytes();
+  rel := std ? MG.stripStdModulePath(canonical) : canonical;
+  if (!std && packages.nodes.len() > 0) {
+    owner := Packages.owner(node.canonicalPath.asStr());
+    if (owner.len > 0) {
+      idx := packages.index(owner);
+      base = packages.nodes.asSlice()[idx].source.asBytes();
+      rel = Packages.localPath(node.canonicalPath.asStr());
+      // A dependency facade can only come from lib.vel.
+      if (idx != 0 && sameBytes(rel, "lib")) return .Ok(true);
+    }
+  }
   if (base.len == 0 || rel.len == 0) { return .Ok(true); }
   path := ByteBuf.new(a);
   i: usize = 0;
@@ -4495,18 +4558,26 @@ fn anyDirty(dirty: &[bool]) -> bool {
   return false;
 }
 
-fn recordNoOp(a: AllocRef, graph: &ModuleGraph, key: Key128, digest: ContentHash, output: &[u8], persist: &mut PersistCache) -> Result<bool, AllocError> {
+fn recordNoOp(a: AllocRef, graph: &ModuleGraph, packages: &Graph, table: &[u8], key: Key128, digest: ContentHash, output: &[u8], persist: &mut PersistCache) -> Result<bool, AllocError> {
   present := Vec<ByteBuf>.new(a);
+  stamps := Vec<fs.StatBatchEntry>.new(a);
   absent := Vec<ByteBuf>.new(a);
+  for (p: usize = 0; p < packages.nodes.len(); p++) {
+    if (packages.nodes.asSlice()[p].manifest.len() != 0) {
+      try present.push(try packages.nodes.asSlice()[p].manifest.clone(a));
+      try stamps.push(packages.nodes.asSlice()[p].manifestStat);
+    }
+  }
   nodes := graph.modules.asSlice();
   i: usize = 0;
   while (i < nodes.len) {
     node := &nodes[i];
     try present.push(try ByteBuf.fromSlice(a, node.filePath.asBytes()));
-    try appendAlternatePath(a, graph, node, &mut absent);
+    try stamps.push(node.sourceStat);
+    try appendAlternatePath(a, graph, packages, node, &mut absent);
     i = i + 1;
   }
-  return persist.recordVelNoOp(key, (u32)nodes.len, digest, output, present.asSlice(), absent.asSlice(), "");
+  return persist.recordVelNoOp(key, (u32)nodes.len, digest, output, present.asSlice(), stamps.asSlice(), absent.asSlice(), "", table);
 }
 
 fn buildGraphUnits(
@@ -4615,7 +4686,8 @@ fn buildFreshGraph(
   clean := b;
   clean.fresh = true;
   persist := PersistCache.disabled(a);
-  discovery := try discoverGraph(a, b.opts, b.workingDir, entry, stdlib, &mut persist);
+  packages := try b.opts.packages.duplicate(a);
+  discovery := try discoverGraph(a, b.target.id(), b.opts, b.workingDir, entry, stdlib, &mut persist, &mut packages);
   if (!discovery.result.ok) {
     try errors.pushStr("vel: differential mismatch: uncached module discovery failed\n");
     return .Ok(false);
@@ -4665,7 +4737,7 @@ fn compileGraph(
   errors := ByteBuf.new(a);
   stdlib := try resolveVelStdlibDir(a, opts, b.workingDir, b.exeDir);
   output := try noOpOutput(b, entry);
-  const allowNoOp := output.len() != 0 && !sameBytes(output.asBytes(), "/dev/null");
+  const allowNoOp := !opts.packages.planOnly && output.len() != 0 && !sameBytes(output.asBytes(), "/dev/null");
   key := (Key128){ .high = 0, .low = 0 };
   if (allowNoOp) {
     key = try noOpKey(b, entry, stdlib.asBytes(), output.asBytes(), tools);
@@ -4681,7 +4753,7 @@ fn compileGraph(
           try errors.pushBytes(output.asBytes());
           try errors.push('\n');
         }
-        return .Ok((CcOutcome){ .status = 0, .output = ByteBuf.new(a), .errors = errors });
+        return .Ok((CcOutcome){ .status = 0, .output = try hit.packageTable.clone(a), .errors = errors });
       }
     }
   }
@@ -4702,7 +4774,8 @@ fn compileGraph(
       return .Ok(failBuild(a, errors));
     }
   }
-  discovery := try discoverGraph(a, opts, b.workingDir, entry, stdlib.asBytes(), persist);
+  packages := try opts.packages.duplicate(a);
+  discovery := try discoverGraph(a, b.target.id(), opts, b.workingDir, entry, stdlib.asBytes(), persist, &mut packages);
   if (!discovery.result.ok) {
     diags := discovery.result.diagnostics.asSlice();
     i: usize = 0;
@@ -4712,6 +4785,11 @@ fn compileGraph(
       i = i + 1;
     }
     return .Ok(failBuild(a, errors));
+  }
+  packageTable := ByteBuf.new(a);
+  if (!packages.frozen) { try packages.writeTable(&mut packageTable); }
+  if (opts.packages.planOnly) {
+    return .Ok((CcOutcome){ .status = 0, .output = packageTable, .errors = errors });
   }
   if (opts.trace) {
     try errors.pushStr("[1/discover] ");
@@ -4748,12 +4826,12 @@ fn compileGraph(
       try errors.pushU64(totalStart.elapsed().asMs());
       try errors.pushStr("ms)\n");
     }
-    return .Ok((CcOutcome){ .status = 0, .output = ByteBuf.new(a), .errors = errors });
+    return .Ok((CcOutcome){ .status = 0, .output = packageTable, .errors = errors });
   }
   const canRecord := allowNoOp && persist.isEnabled() && !mods.hasWarnings && !hasCHeaders;
   const digest := linkDigest(key, mods.fragmentKeys.asSlice());
   if (canRecord && !anyDirty(mods.dirty.asSlice()) && (try persist.tryVelLinkUnchanged(key, digest, output.asBytes()))) {
-    try recordNoOp(a, &discovery.result.graph, key, digest, output.asBytes(), persist);
+    try recordNoOp(a, &discovery.result.graph, &packages, packageTable.asBytes(), key, digest, output.asBytes(), persist);
     if (opts.trace) {
       try errors.pushStr("[3/link] SKIP (all fragments unchanged -> ");
       try errors.pushBytes(output.asBytes());
@@ -4761,12 +4839,13 @@ fn compileGraph(
       try errors.pushU64(totalStart.elapsed().asMs());
       try errors.pushStr("ms)\n");
     }
-    return .Ok((CcOutcome){ .status = 0, .output = ByteBuf.new(a), .errors = errors });
+    return .Ok((CcOutcome){ .status = 0, .output = packageTable, .errors = errors });
   }
   outcome := try linkModules(b, predefs.asBytes(), &discovery.result.graph, tools, objects, &mut mods, &mut fresh, &freshGraph, persist, compStart, totalStart, errors);
   if (outcome.status == 0 && canRecord) {
-    try recordNoOp(a, &discovery.result.graph, key, digest, output.asBytes(), persist);
+    try recordNoOp(a, &discovery.result.graph, &packages, packageTable.asBytes(), key, digest, output.asBytes(), persist);
   }
+  if (outcome.status == 0 && packages.enabled() && !packages.frozen) { outcome.output = packageTable; }
   return .Ok(outcome);
 }
 
@@ -4852,6 +4931,8 @@ fn runVelCompileCommand(
   i = 0;
   while (i < opts.cfgFlags.len()) {
     const flag := opts.cfgFlags.asSlice()[i].asBytes();
+    if ((target.id() == TargetId.Wasm32UnknownUnknown || target.id() == TargetId.Wasm64UnknownUnknown)
+        && sameBytes(flag, "wasmHostImports")) cfg.wasmHostImports = true;
     semanticFlags.appendWord((u64)flag.len, 4);
     semanticFlags.append(flag);
     i = i + 1;
@@ -4860,7 +4941,7 @@ fn runVelCompileCommand(
   // Older cached native units may contain body fragments with stale slice strides.
   if (!useLlvm && target.id() == TargetId.X8664UnknownLinuxGnu) { semanticFlags.appendStr("x86-slice-layout-v3"); }
   if (CU.importScalarOps(&cfg, target)) {
-    semanticFlags.appendStr(wasm ? "scalar-leaves-v1"
+    semanticFlags.appendStr(useLlvm ? "llvm-inline-bodies-v1" : wasm ? "scalar-leaves-v1"
       : target.id() == TargetId.Aarch64AppleDarwin ? "neon-inline-bodies-v1" : "x86-inline-bodies-v3");
   }
   const hash := DC.computeDeclModeHash(mode, targetObj.name(), semanticFlags.finish());
@@ -4971,13 +5052,9 @@ fn replayOptions(a: AllocRef, opts: &mut CcOptions) -> COptions {
 
 /// Executes `vel` for `args` (arguments excluding the program name), `defaultTarget` (host target),
 /// `workingDir`, `exePath`, and `hostTools` (Clang + `PATH` for the LLVM backend).
-pub fn runArgsWithTools(
-  a: AllocRef,
-  args: &[ByteBuf],
-  defaultTarget: SemTarget,
-  workingDir: &[u8],
-  exePath: &[u8],
-  hostTools: CcTools,
+pub fn runWithPackage(
+  a: AllocRef, args: &[ByteBuf], defaultTarget: SemTarget, workingDir: &[u8], exePath: &[u8],
+  hostTools: CcTools, pkg: Graph,
 ) -> Result<CcOutcome, AllocError> {
   exeDirBytes := try resolveExeDir(a, workingDir, exePath);
   exeDir := exeDirBytes.asBytes();
@@ -5004,6 +5081,7 @@ pub fn runArgsWithTools(
     });
   }
 
+  opts.packages = pkg;
   canonicalizeCfgFlags(a, &mut opts.cfgFlags);
 
   // `--clang=<path>` wins over the host-resolved Clang, which wins over the probed install paths.
@@ -5072,6 +5150,17 @@ pub fn runArgsWithTools(
     .output = replace(&mut result.output, ByteBuf.new(a)),
     .errors = replace(&mut result.errors, ByteBuf.new(a)),
   });
+}
+
+pub fn runArgsWithTools(
+  a: AllocRef,
+  args: &[ByteBuf],
+  defaultTarget: SemTarget,
+  workingDir: &[u8],
+  exePath: &[u8],
+  hostTools: CcTools,
+) -> Result<CcOutcome, AllocError> {
+  return runWithPackage(a, args, defaultTarget, workingDir, exePath, hostTools, Graph.empty(a));
 }
 
 /// As [`runArgs`], resolving compiler-owned headers and runtime sources beside `exePath`.

@@ -201,7 +201,7 @@ pub fn pushTypeParamFrame(
 pub fn popTypeParamFrame(p: &mut Parser);
 pub fn getRecordedAlignas(p: &Parser, name: u32) -> u32;
 pub fn recordDeclAlignas(p: &mut Parser, name: u32, align: u32) -> Result<bool, AllocError>;
-pub fn getConstexprValIdx(p: &Parser, session: &DeclSession, name: u32) -> u32;
+pub fn getConstexprValIdx(p: &Parser, session: &DeclSession, name: u32, localId: u32) -> u32;
 pub fn resolveConstAddressSymbol(
   p: &Parser,
   declId: u32,
@@ -210,6 +210,7 @@ pub fn resolveConstAddressSymbol(
   idents: &IdentTable,
 ) -> Result<ByteBuf, AllocError>;
 pub fn recordConstexprVal(p: &mut Parser, name: u32, constIdx: u32) -> Result<bool, AllocError>;
+pub fn recordLocalConstexprVal(p: &mut Parser, name: u32, localId: u32, constIdx: u32) -> Result<bool, AllocError>;
 pub fn constexprValCount(p: &Parser) -> usize;
 pub fn truncateConstexprVals(p: &mut Parser, n: usize);
 pub fn currentRoundMode(p: &Parser) -> RoundMode;
@@ -590,6 +591,32 @@ pub fn coerceAndCheckVelTarget(
   sp: Span,
   session: &mut DeclSession,
 ) -> Result<u32, AllocError>;
+/// Array return values must be checked before the ordinary expression
+/// conversions decay their source to a pointer. Never copy a result-sized
+/// value from an array of another length or element type.
+pub fn coerceAndCheckVelReturn(
+  p: &mut Parser,
+  exprId: u32,
+  targetTy: TypeId,
+  sp: Span,
+  session: &mut DeclSession,
+) -> Result<u32, AllocError> {
+  if (targetTy.isValid() && session.types.node(session.types.unbrandValue(targetTy)).kind == TypeKind.Array
+    && exprId != NO_EXPR) {
+    const ex := p.typed.getExpr(exprId);
+    if (ex.kind == ExprKind.Error || !ex.ty.isValid()) { return .Ok(exprId); }
+    const src := try session.types.typeofUnqual(ex.ty);
+    const dst := try session.types.typeofUnqual(targetTy);
+    if (session.types.invalidFunctionResult(src, false)
+      || !session.types.isCompatible(dst, src, &p.target, p.mode)) {
+      try emitDiag(p, DiagCode.ReturnTypeIncompatible, sp);
+      return p.typed.addExpr(TT.makeExpr(ExprKind.Error, targetTy, sp));
+    }
+    return .Ok(exprId);
+  }
+  return coerceAndCheckVelTarget(p, exprId, targetTy, sp, session);
+}
+
 pub fn checkBoundsHold(
   bounds: &[GenericParamBound],
   argTypes: &[TypeId],
@@ -1493,16 +1520,20 @@ pub fn recordDeclAlignas(p: &mut Parser, name: u32, align: u32) -> Result<bool, 
   return .Ok(true);
 }
 
-pub fn getConstexprValIdx(p: &Parser, session: &DeclSession, name: u32) -> u32 {
-  const ns := p.declConstexprNames.asSlice();
+pub fn getConstexprValIdx(p: &Parser, session: &DeclSession, name: u32, localId: u32) -> u32 {
+  // A local binding shadows any constant with the same spelling, including
+  // a constant in an enclosing block. NO_DECL denotes the file namespace.
+  const key := ((u64)localId << 32) | (u64)name;
+  const ns := p.declConstexprKeys.asSlice();
   const vs := p.declConstexprVals.asSlice();
   i := ns.len;
   while (i > (usize)0) {
     i = i - (usize)1;
-    if (ns[i] == name) {
+    if (ns[i] == key) {
       return vs[i];
     }
   }
+  if (localId != NO_DECL) return NO_CONST;
   i = p.fileConstexprCount;
   if (i > (usize)0) {
     const names := session.fileConstexprNames.asSlice();
@@ -1594,20 +1625,24 @@ pub fn symbolAddress(symbolId: u32, symbolName: ByteBuf, byteAddend: i64, isFunc
 }
 
 pub fn recordConstexprVal(p: &mut Parser, name: u32, constIdx: u32) -> Result<bool, AllocError> {
+  return recordLocalConstexprVal(p,name,NO_DECL,constIdx);
+}
+
+pub fn recordLocalConstexprVal(p: &mut Parser, name: u32, localId: u32, constIdx: u32) -> Result<bool, AllocError> {
   if (constIdx != NO_CONST) {
-    try p.declConstexprNames.push(name);
+    try p.declConstexprKeys.push(((u64)localId << 32) | (u64)name);
     try p.declConstexprVals.push(constIdx);
   }
   return .Ok(true);
 }
 
 pub fn constexprValCount(p: &Parser) -> usize {
-  return p.declConstexprNames.len();
+  return p.declConstexprKeys.len();
 }
 
 pub fn truncateConstexprVals(p: &mut Parser, n: usize) {
-  while (p.declConstexprNames.len() > n) {
-    _ := p.declConstexprNames.pop();
+  while (p.declConstexprKeys.len() > n) {
+    _ := p.declConstexprKeys.pop();
   }
   while (p.declConstexprVals.len() > n) {
     _ := p.declConstexprVals.pop();
@@ -2145,6 +2180,14 @@ pub fn skipVelTypeTokensDepth(
     parenDepth: u32 = 0;
     bracketDepth: u32 = 0;
     while (tgDepth > 0) {
+      // Lookahead must leave the initializer's '=' pending just as
+      // the type parser does for Box<T>= and Box<Box<T>>=.
+      if (parenDepth == 0 && bracketDepth == 0) {
+        if let .Some(_) = try TokenStream.eatGenericGt(&mut p.stream, chunkPool, embedPool, idents, &p.target) {
+          tgDepth--;
+          continue;
+        }
+      }
       const gt := try next(p, chunkPool, embedPool, idents);
       if (gt.kind == CTokenKind.Eof) {
         return .Ok(false);
@@ -2159,10 +2202,6 @@ pub fn skipVelTypeTokensDepth(
         if (bracketDepth > 0) { bracketDepth = bracketDepth - 1; }
       } else if (parenDepth == 0 && bracketDepth == 0 && isPunct(gt, Tok.TK_LT)) {
         tgDepth = tgDepth + 1;
-      } else if (parenDepth == 0 && bracketDepth == 0 && isPunct(gt, Tok.TK_GT)) {
-        tgDepth = tgDepth - 1;
-      } else if (parenDepth == 0 && bracketDepth == 0 && isPunct(gt, Tok.TK_RSHIFT)) {
-        tgDepth = (tgDepth >= 2) ? (tgDepth - 2) : (0);
       }
     }
     matchedBase = true;
@@ -2239,6 +2278,14 @@ pub fn skipVelTypeTokensDepth(
       gDepth: u32 = 1;
       parenDepth: u32 = 0;
       while (gDepth > 0) {
+        // Lookahead must leave the initializer's '=' pending just as
+        // the type parser does for Box<T>= and Box<Box<T>>=.
+        if (parenDepth == 0) {
+          if let .Some(_) = try TokenStream.eatGenericGt(&mut p.stream, chunkPool, embedPool, idents, &p.target) {
+            gDepth--;
+            continue;
+          }
+        }
         const gt := try next(p, chunkPool, embedPool, idents);
         if (gt.kind == CTokenKind.Eof) {
           return .Ok(false);
@@ -2250,14 +2297,6 @@ pub fn skipVelTypeTokensDepth(
         } else if (parenDepth == 0) {
           if (isPunct(gt, Tok.TK_LT)) {
             gDepth = gDepth + 1;
-          } else if (isPunct(gt, Tok.TK_GT)) {
-            gDepth = gDepth - 1;
-          } else if (isPunct(gt, Tok.TK_RSHIFT)) {
-            if (gDepth >= 2) {
-              gDepth = gDepth - 2;
-            } else {
-              gDepth = 0;
-            }
           }
         }
       }
@@ -4681,10 +4720,34 @@ pub fn maybeCoerceCallable(
         try emitDiag(p, DiagCode.CapturingClosureToFnPtr, sp);
         return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, dstResTy, sp)));
       }
+      // A function designator decays to a thin pointer. Check its signature
+      // here too, including when a pointer variable supplies the callback.
+      const srcPtr := session.types.unbrandValue(srcDec0);
+      if (session.types.isPointer(srcPtr)) {
+        const srcFnTy := session.types.unbrandValue(session.types.node(srcPtr).inner);
+        if (session.types.isFunction(srcFnTy)
+          && !session.types.canAssign(dstUnq, srcPtr, false, &p.target, p.mode)) {
+          const code := !typesHaveExactBrands(&session.types, dstFnTy, srcFnTy, 0)
+            ? DiagCode.BrandMismatch : DiagCode.IncompatiblePointerConversion;
+          try emitDiag(p, code, sp);
+          return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, dstResTy, sp)));
+        }
+      }
     }
   }
 
   return .Ok(exprId);
+}
+
+// Keep the length of ordinary Vel literals during type inference. Explicit
+// pointer targets, wide literals and C declarations retain array decay.
+pub fn inferredStringType(p: &Parser, id: u32, session: &mut DeclSession) -> Result<TypeId, AllocError> {
+  const expr := p.typed.getExpr(id);
+  if (expr.kind != ExprKind.StringLit || (expr.stringPrefix != CharPrefix.Plain && expr.stringPrefix != CharPrefix.Utf8)) {
+    return .Ok(TypeId.invalid());
+  }
+  const u8Ty := session.types.scalar(ScalarKind.UnsignedChar);
+  return Slices.materializeSliceType(u8Ty, true, &mut session.types, &p.target);
 }
 
 /// Coerces `*dyn`/callable targets and enforces `vel` `Brand` assignability (`V0057`).
@@ -4940,6 +5003,12 @@ pub fn maybeCoerceRef(
     }
     const dInner := session.types.unbrandValue(session.types.unwrapLifetimeApp(dn.inner));
     const sInner := session.types.unbrandValue(session.types.unwrapLifetimeApp(sn.inner));
+    // An extra borrow of an existing reference is a distinct pointer
+    // level. Passing it unchanged would read the address as the value.
+    if (session.types.isRef(dInner) != session.types.isRef(sInner)) {
+      try emitDiag(p, DiagCode.InvalidRefOperation, sp);
+      return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, dstUnq, sp)));
+    }
     if (session.types.isCompatible(dInner, sInner, &p.target, p.mode)) {
       if (!isBrandAssignable(&session.types, dstTy, srcDec, srcEx.isNullPtrConst)) {
         return .Ok(exprId);
@@ -5150,6 +5219,29 @@ pub fn coerceAndCheckVelTarget(
     return .Ok(curId);
   }
   const curDec := try session.types.decay(curEx.ty);
+  // Unsafe permits explicit pointer casts. It must not silently send
+  // an arithmetic value (for example a success flag) to a pointer slot.
+  if (kind == TypeKind.Pointer) {
+    const src := session.types.unbrandValue(curDec);
+    if (session.types.isArithmetic(src) && (!curEx.isNullPtrConst || session.types.isBool(src))) {
+      try emitDiag(p, DiagCode.IncompatiblePointerConversion, sp);
+      return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.unqualified(targetTy), sp)));
+    }
+  }
+  // A raw pointer has no length. Never let the call ABI unpack a slice
+  // from the pointed-to bytes when contextual array conversion failed.
+  if (session.types.isPointer(session.types.unbrandValue(curDec))
+    && Slices.isSliceFatPtrType(&session.types, session.types.unwrapLifetimeApp(base))) {
+    try emitDiag(p, DiagCode.IncompatiblePointerConversion, sp);
+    return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.unqualified(targetTy), sp)));
+  }
+  // A borrowed match payload is still a reference. Passing its bits to
+  // an arithmetic parameter would silently use the address as a number.
+  if ((kind == TypeKind.Scalar || kind == TypeKind.BitInt)
+    && session.types.isRef(session.types.unbrandValue(curDec)) && session.types.isArithmetic(base)) {
+    try emitDiag(p, DiagCode.InvalidRefOperation, sp);
+    return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.unqualified(targetTy), sp)));
+  }
   if (!isBrandAssignable(&session.types, targetTy, curDec, curEx.isNullPtrConst)) {
     try emitDiag(p, DiagCode.BrandMismatch, sp);
     return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.unqualified(targetTy), sp)));

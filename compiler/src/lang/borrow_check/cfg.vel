@@ -433,6 +433,8 @@ pub struct PlaceNode {
   pub partialFieldMask: u64,
   /// Compact index into origin tables (`NO_SLOT` when this place never holds loans).
   pub originSlot: u32,
+  /// Declaration id for a synthesized statement or match binding root.
+  pub stmtDeclId: u32,
 };
 
 /// Kind of borrow loan tracked by the NLL solver.
@@ -661,6 +663,7 @@ impl BorrowCfg {
     try self.places.push(
       (PlaceNode){
       .parent = NO_PLACE,
+      .stmtDeclId = ~(u32)0,
       .rootLocal = id,
       .projKind = ProjKind.Root,
       .fieldIdx = 0,
@@ -767,6 +770,7 @@ impl BorrowCfg {
     try self.places.push(
       (PlaceNode){
       .parent = parent,
+      .stmtDeclId = ~(u32)0,
       .rootLocal = pNode.rootLocal,
       .projKind = kind,
       .fieldIdx = fieldIdx,

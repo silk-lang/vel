@@ -354,21 +354,15 @@ impl<T> Vec<T> {
     return .Some(unsafe { &mut *(self._ptr + idx) });
   }
 
+  // Nonempty vectors always have a pointer, including the aligned sentinel
+  // for zero-sized elements. Keep empty views null even after reserve.
   pub fn asSlice(self: &Self) -> &[T] {
-    if (self._len == 0 || self._ptr == nullptr) {
-      empty: &[T] = { .ptr = nullptr, .len = 0 };
-      return empty;
-    }
-    sl: &[T] = { .ptr = (*const T)self._ptr, .len = self._len };
+    sl: &[T] = { .ptr = self._len == 0 ? nullptr : (*const T)self._ptr, .len = self._len };
     return sl;
   }
 
   pub fn asMutSlice(self: &mut Self) -> &mut [T] {
-    if (self._len == 0 || self._ptr == nullptr) {
-      empty: &mut [T] = { .ptr = nullptr, .len = 0 };
-      return empty;
-    }
-    sl: &mut [T] = { .ptr = self._ptr, .len = self._len };
+    sl: &mut [T] = { .ptr = self._len == 0 ? nullptr : self._ptr, .len = self._len };
     return sl;
   }
 

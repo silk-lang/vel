@@ -16,6 +16,9 @@ test import std.testing { expectOk, expectFalse, expectTrue, expectNone, testAll
 // Limit code growth across all imported calls in one caller, including
 // the temporary stack copies required by aggregate arguments.
 const INLINE_BUDGET: usize = 320;
+// Native names are capped at 1024 bytes. Keep the explicit inline request
+// in the high bit so a large caller can skip other records before decoding.
+const REQUESTED: u16 = 0x8000;
 const STACK_BUDGET: u64 = 4096;
 
 fn kindTag(k: Kind) -> u8 {
@@ -129,7 +132,7 @@ fn writeValue(out: &mut ByteBuf, f: &SsaFunction, v: u64) -> Result<bool, AllocE
   return appendU64Le(out, f.constantOf(v).low);
 }
 
-pub fn record(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction) -> Result<bool, AllocError> {
+pub fn recordWithHint(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction, requested: bool) -> Result<bool, AllocError> {
   const args := f.arguments.asSlice();
   const native := f.addressBits == 64;
   const pair := native && !f.secondResultKind.isUnit();
@@ -208,20 +211,38 @@ pub fn record(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction) -> Result<boo
       }
     }
   }
-  try appendU16Le(records, (u16)f.name().len);
+  tag := (u16)f.name().len;
+  if (requested && native) { tag |= REQUESTED; }
+  try appendU16Le(records, tag);
   try appendU16Le(records, (u16)buf.len());
   try records.pushBytes(f.name());
   return records.pushBytes(buf.asBytes());
 }
 
-fn find<'a>(records: &'a [u8], name: &[u8]) -> &'a [u8] {
+pub fn record(a: AllocRef, records: &mut ByteBuf, f: &SsaFunction) -> Result<bool, AllocError> {
+  return recordWithHint(a, records, f, false);
+}
+
+// Skip the entire caller scan when no imported body opted in.
+fn firstRequested(records: &[u8]) -> usize {
   pos: usize = 0;
   while (pos + 4 <= records.len) {
-    const n := (usize)readU16Le(records, pos);
+    const tag := readU16Le(records, pos);
+    if ((tag & REQUESTED) != 0) { return pos; }
+    pos += 4 + (usize)tag + (usize)readU16Le(records, pos + 2);
+  }
+  return records.len;
+}
+
+fn find<'a>(records: &'a [u8], name: &[u8], onlyRequested: bool) -> &'a [u8] {
+  pos: usize = 0;
+  while (pos + 4 <= records.len) {
+    const tag := readU16Le(records, pos);
+    const n := (usize)(tag & 0x7fff);
     const size := (usize)readU16Le(records, pos + 2);
     pos += 4;
     if (n + size > records.len - pos) { break; }
-    if (name.len == n) {
+    if ((!onlyRequested || (tag & REQUESTED) != 0) && name.len == n) {
       i: usize = 0;
       while (i < n && records[pos+i] == name[i]) { i++; }
       if (i == n) { return records[pos+n..pos+n+size]; }
@@ -366,11 +387,17 @@ fn decode(a: AllocRef, f: &mut SsaFunction, data: &[u8]) -> Result<bool, AllocEr
 }
 
 pub fn inlineImports(a: AllocRef, caller: &mut SsaFunction, records: &[u8]) -> Result<bool, AllocError> {
-  if (caller.hasIndirectBranch() || caller.hasReturnsTwice() || caller.heldCount() > 1024) { return .Ok(false); }
+  const large := caller.heldCount() > 1024;
+  if (caller.hasIndirectBranch() || caller.hasReturnsTwice() || (large && caller.addressBits != 64)) { return .Ok(false); }
+  const first := large ? firstRequested(records) : (usize)0;
+  if (first == records.len) { return .Ok(false); }
   const count := caller.instructionCount();
   traps := TrapOriginTable.empty(a);
   empty := TrapOriginTable.empty(a);
-  budget := INLINE_BUDGET;
+  // Allow more explicitly requested leaf calls in large dispatch loops.
+  // The aggregate copy budget and all ABI checks still apply.
+  const initialBudget := large ? (usize)1024 : INLINE_BUDGET;
+  budget := initialBudget;
   stack := STACK_BUDGET;
   checkedLoops := false;
   hasLoops := false;
@@ -379,7 +406,7 @@ pub fn inlineImports(a: AllocRef, caller: &mut SsaFunction, records: &[u8]) -> R
     if (inst.removed) { continue; }
     if let Operation.Call { symbol, .. } = inst.operation {
       const name := caller.symbolName(symbol);
-      const data := find(records, name);
+      const data := find(records[first..], name, large);
       if (data.len == 0) { continue; }
       callee := try SsaFunction.make(a, name, caller.addressBits);
       if (!(try decode(a, &mut callee, data))) { continue; }
@@ -407,7 +434,7 @@ pub fn inlineImports(a: AllocRef, caller: &mut SsaFunction, records: &[u8]) -> R
       }
     }
   }
-  return .Ok(budget != INLINE_BUDGET);
+  return .Ok(budget != initialBudget);
 }
 
 test "wasm_inline round trips a branch and declines truncated or incompatible records" {
@@ -465,11 +492,21 @@ test "x86 inline records preserve 64-bit addresses and target feature requiremen
   args: [1]u64 = { expectOk(caller.argument(Kind.address(64))) };
   start := expectOk(caller.newBlock());
   caller.startBlock(start);
+  // A native dispatch loop above the heuristic caller limit should only
+  // consume requested imports. The request must not override ABI checks.
+  for (i: usize = 0; i < 1024; i++) {
+    _ := expectOk(caller.load(Kind.integer(64), args[0], 8, 8));
+  }
   result := expectOk(caller.call("read", args[..], Kind.integer(64)));
   _ := expectOk(caller.ret(result));
   _ := expectOk(caller.finish());
   expectFalse(expectOk(inlineImports(a, &mut caller, buf.asBytes())));
+  requested := ByteBuf.new(a);
+  expectTrue(expectOk(recordWithHint(a, &mut requested, &leaf, true)));
+  expectFalse(expectOk(inlineImports(a, &mut caller, requested.asBytes())));
   _ := expectOk(caller.setFeatures("+bmi2"));
+  expectFalse(expectOk(inlineImports(a, &mut caller, buf.asBytes())));
+  _ := expectOk(buf.pushBytes(requested.asBytes()));
   expectTrue(expectOk(inlineImports(a, &mut caller, buf.asBytes())));
   expectNone(expectOk(ssa_verification.check(a, &caller)));
 }
@@ -486,7 +523,7 @@ test "x86 inline body round trip preserves both register results" {
   _ := expectOk(leaf.finish());
   buf := ByteBuf.new(a);
   expectTrue(expectOk(record(a, &mut buf, &leaf)));
-  data := find(buf.asBytes(), "pair");
+  data := find(buf.asBytes(), "pair", false);
   copy := expectOk(SsaFunction.make(a, "pair", 64));
   expectTrue(expectOk(decode(a, &mut copy, data)));
   expectTrue(copy.result.equals(Kind.floating(64)));

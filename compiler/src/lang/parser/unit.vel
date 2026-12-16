@@ -283,7 +283,7 @@ fn parseVelFnDeclarator(
   if (optIsSome(try C.eatPunct(p, Tok.TK_ARROW, chunkPool, embedPool, idents))) {
     retTy = try TSpec.parseVelTypeExpr(p, session, chunkPool, embedPool, idents);
   }
-  if (session.types.isFunction(retTy) || (retTy.isValid() && session.types.node(session.types.unqualified(retTy)).kind == TypeKind.Array)) {
+  if (session.types.invalidFunctionResult(retTy, isExtern || isExportC)) {
     try C.emitDiag(p, DiagCode.FunctionReturnInvalidType, pList.span);
   }
   sigRetTy := retTy;
@@ -646,7 +646,7 @@ fn makeBaseParser(
     .declAlignasNames = Vec<u32>.new(a),
     .declAlignasVals = Vec<u32>.new(a),
     .fileConstexprCount = 0,
-    .declConstexprNames = Vec<u32>.new(a),
+    .declConstexprKeys = Vec<u64>.new(a),
     .declConstexprVals = Vec<u32>.new(a),
     .declFuncSpecsNames = Vec<u32>.new(a),
     .declIsKrFunc = Vec<bool>.new(a),
@@ -725,6 +725,18 @@ pub fn makeForBody(
   return .Ok(fromBodyParts(a, stream, scope, body, mode, target, hosted));
 }
 
+// A fixed array copied from a shared borrow has const-qualified elements.
+// As for array returns, strip value qualifiers without changing pointee
+// types, dimensions or the compatibility rules for C initializers.
+fn arrayValueMatch(
+  p: &Parser, session: &mut DeclSession, dst: TypeId, src: TypeId,
+) -> Result<bool, AllocError> {
+  if (session.types.isCompatible(dst, src, &p.target, p.mode)) return .Ok(true);
+  const a := try session.types.typeofUnqual(dst);
+  const b := try session.types.typeofUnqual(src);
+  return .Ok(session.types.isCompatible(a, b, &p.target, p.mode));
+}
+
 /// Checks whether a scalar expression `exprId` is assignable to `targetTy`, diagnosing `C0109`
 /// (`nullptr_t` -> int), `C0110` (incompatible pointer), `C0111` (discards qualifiers), and
 /// `C0148` (non-constant static init) / `C0129` (`constexpr` representability).
@@ -765,7 +777,7 @@ pub fn checkScalarInitExpr(
     && exUnb.isValid()
     && session.types.node(dst).kind == TypeKind.Array
     && session.types.node(exUnb).kind == TypeKind.Array
-    && session.types.isCompatible(dst, exUnb, &p.target, p.mode);
+    && (try arrayValueMatch(p, session, dst, exUnb));
   const srcTy := (isVelArrMatch) ? (exUnb) : (try session.types.decay(ex.ty));
 
   // Check `nullptr_t` conversion (`CV-10`, C0109).
@@ -833,6 +845,32 @@ pub fn checkScalarInitExpr(
     .constValIdx = constIdx,
     .span = ex.span,
   });
+}
+
+// Positional aggregate items inherit the element or field type. Only an
+// enum target can interpret a leading dot as a constructor.
+fn enumTarget(session: &DeclSession, ty: TypeId) -> bool {
+  const dst := session.types.unqualified(session.types.unbrandValue(ty));
+  if (!dst.isValid() || session.types.node(dst).kind != TypeKind.Tag) return false;
+  const rec := session.types.tagRecord(session.types.node(dst).tag);
+  return rec.kind == TypeTagKind.Enum || rec.isTaggedEnum;
+}
+
+// A designated field can skip past an enum field. Look through the name
+// for '=' or a chained designator before treating it as positional.
+fn positionalVariant(
+  p: &mut Parser,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<bool, AllocError> {
+  const cp := TokenStream.save(&p.stream);
+  _ := try C.skip(p, chunkPool, embedPool, idents);
+  const name := try C.next(p, chunkPool, embedPool, idents);
+  const after := try C.peek(p, chunkPool, embedPool, idents);
+  TokenStream.restore(&mut p.stream, cp);
+  return .Ok(name.kind == CTokenKind.Ident && !isPunct(after, Tok.TK_EQ)
+    && !isPunct(after, Tok.TK_DOT) && !isPunct(after, Tok.TK_LBRACKET));
 }
 
 fn parseArrayInitializer(
@@ -953,7 +991,7 @@ fn parseArrayInitializer(
       } else {
         _ := try C.expectPunct(p, Tok.TK_EQ, chunkPool, embedPool, idents);
       }
-    } else if (isPunct(nt, Tok.TK_DOT)) {
+    } else if (isPunct(nt, Tok.TK_DOT) && !(p.velEnabled && enumTarget(session, elemTy))) {
       const dotTok := try C.next(p, chunkPool, embedPool, idents);
       const badMem := try C.next(p, chunkPool, embedPool, idents);
       try C.emitDiag(p, DiagCode.InvalidDesignator, Span.merge(Span.fromToken(dotTok), Span.fromToken(badMem)));
@@ -1012,18 +1050,27 @@ fn parseArrayInitializer(
   if (p.velEnabled) {
     if (session.types.isBranded(targetTy)) {
       try C.emitDiag(p, DiagCode.BrandMismatch, fullSpan);
-    } else if (arrKind == ArrayKind.Constant && session.types.containsBrand(elemTy)) {
-      if (fixedLen > 4096) {
-        try C.emitDiag(p, DiagCode.BrandMismatch, fullSpan);
-      } else {
-        const covSlice := elemCovered.asSlice();
-        ci: u64 = 0;
-        while (ci < fixedLen) {
-          if ((usize)ci >= covSlice.len || !covSlice[(usize)ci]) {
-            try C.emitDiag(p, DiagCode.BrandMismatch, fullSpan);
-            break;
+    } else if (arrKind == ArrayKind.Constant) {
+      const branded := session.types.containsBrand(elemTy);
+      if (branded || (p.strictUnsafe && p.unsafeDepth == 0 && !session.types.isZeroable(elemTy))) {
+        // Omitted elements receive the same zero initializer as explicit
+        // {}. Repeated designators do not count as covering other indices.
+        missing := (u64)items.len() < fixedLen;
+        if (!missing && fixedLen > 4096) {
+          // The constant evaluator only tracks the first 4096 elements.
+          // Extend the coverage bitmap only for a fully populated list.
+          try elemCovered.pushRepeated(false, (usize)fixedLen - elemCovered.len());
+          const entries := items.asSlice();
+          for (i: usize = 0; i < entries.len; i++) {
+            elemCovered.asMutSlice()[(usize)entries[i].index] = true;
           }
-          ci = ci + 1;
+        }
+        const covered := elemCovered.asSlice();
+        for (i: usize = 0; !missing && i < (usize)fixedLen; i++) {
+          if (i >= covered.len || !covered[i]) missing = true;
+        }
+        if (missing) {
+          try C.emitDiag(p, branded ? DiagCode.BrandMismatch : DiagCode.UnsafeOperationRequired, fullSpan);
         }
       }
     }
@@ -1119,7 +1166,9 @@ fn parseRecordInitializer(
         },
       };
     }
-    if (isPunct(nt, Tok.TK_DOT)) {
+    if (isPunct(nt, Tok.TK_DOT) && !(p.velEnabled && curField < fieldCount
+      && enumTarget(session, session.types.tagRecord(tagId).fields.asSlice()[curField].ty)
+      && (try positionalVariant(p, chunkPool, embedPool, idents)))) {
       const dotTok := try C.next(p, chunkPool, embedPool, idents);
       const memTok := try C.next(p, chunkPool, embedPool, idents);
       const dSpan := Span.merge(Span.fromToken(dotTok), Span.fromToken(memTok));
@@ -1233,9 +1282,16 @@ fn parseRecordInitializer(
       const recFields := session.types.tagRecord(tagId).fields.asSlice();
       mfi := (usize)0;
       while (mfi < fieldCount) {
-        if (!fcSlice[mfi] && session.types.containsBrand(recFields[mfi].ty)) {
-          try C.emitDiag(p, DiagCode.BrandMismatch, fullSpan);
-          break;
+        if (!fcSlice[mfi]) {
+          const omitted := recFields[mfi].ty;
+          if (session.types.containsBrand(omitted)) {
+            try C.emitDiag(p, DiagCode.BrandMismatch, fullSpan);
+            break;
+          }
+          if (p.strictUnsafe && p.unsafeDepth == 0 && !session.types.isZeroable(omitted)) {
+            try C.emitDiag(p, DiagCode.UnsafeOperationRequired, fullSpan);
+            break;
+          }
         }
         mfi = mfi + (usize)1;
       }
@@ -1605,6 +1661,7 @@ fn parseSubInitializer(
   const tok := try C.peek(p, chunkPool, embedPool, idents);
   const dst := session.types.unbrandValue(targetTy);
   if (isPunct(tok, Tok.TK_LBRACE) || session.types.isScalar(dst)
+    || (p.velEnabled && isPunct(tok, Tok.TK_DOT) && enumTarget(session, targetTy))
     || (p.velEnabled && (isDynFatPtrType(&session.types, dst) || Closures.isClosureFatPtrType(&session.types, dst)
     || Slices.isSliceFatPtrType(&session.types, dst) || Slices.isStaticVecType(&session.types, dst)
     || Slices.isStaticStrType(&session.types, dst)))) {
@@ -1613,14 +1670,26 @@ fn parseSubInitializer(
   if (tok.kind == CTokenKind.StringLit && dst.isValid() && session.types.node(dst).kind == TypeKind.Array) {
     return parseInitializer(p, targetTy, isConstexpr, requireConst, session, chunkPool, embedPool, idents);
   }
-  // Check if an unbraced expression already has compatible record type (`struct S s = other_s`).
-  if (dst.isValid() && session.types.isRecord(dst)) {
+  // A compatible aggregate expression initializes the entire member.
+  // Vel fixed arrays are values too. Keep C array brace elision unchanged.
+  if (dst.isValid() && (session.types.isRecord(dst)
+    || (p.velEnabled && session.types.node(dst).kind == TypeKind.Array))) {
     const cp := TokenStream.save(&p.stream);
     const savedDiags := p.diags.len();
     const savedErrs := p.errorCount;
-    const eId := try EO.parseAssignExpr(p, session, chunkPool, embedPool, idents);
+    // Nested aggregate expressions can themselves use contextual syntax,
+    // such as a tagged enum's .Some(value) inside a struct member.
+    const expected := p.expectedExprTy;
+    if (p.velEnabled) p.expectedExprTy = targetTy;
+    const parsed := EO.parseAssignExpr(p, session, chunkPool, embedPool, idents);
+    p.expectedExprTy = expected;
+    const eId := try parsed;
     const ex := p.typed.getExpr(eId);
-    if (ex.kind != ExprKind.Error && session.types.isCompatible(session.types.unbrandValue(ex.ty), dst, &p.target, p.mode)) {
+    const src := session.types.unbrandValue(ex.ty);
+    const arrayCopy := p.velEnabled && session.types.node(dst).kind == TypeKind.Array
+      && src.isValid() && session.types.node(src).kind == TypeKind.Array;
+    if (ex.kind != ExprKind.Error && (arrayCopy ? (try arrayValueMatch(p, session, dst, src))
+      : session.types.isCompatible(src, dst, &p.target, p.mode))) {
       const res := try checkScalarInitExpr(p, targetTy, eId, isConstexpr, requireConst, session);
       return .Ok(try p.typed.addInit(res));
     }
@@ -2615,7 +2684,8 @@ pub fn parseExternalDecl(
     if (isExportC) {
       try C.emitDiag(p, DiagCode.InvalidExportDecl, exportSpan);
     }
-    try PGen.parseVelGenericDecl(p, isPub, session, chunkPool, embedPool, idents);
+    const hints: Gen.FunctionHints = { leadAttrs.isAlwaysInline, leadAttrs.isNoInline, leadAttrs.isCold };
+    try PGen.parseVelGenericDecl(p, hints, isPub, session, chunkPool, embedPool, idents);
     return .Ok(true);
   }
 
@@ -2633,7 +2703,6 @@ pub fn parseExternalDecl(
   velName := Ident.NONE;
   velNameSpan := tSp;
   velTy := specs.ty;
-  velHadColon := true;
   isVelConstFn := false;
   velHasComptimeOnlySig := false;
   velConstTmplTokens := Vec<CToken>.new(p.alloc);
@@ -2676,7 +2745,6 @@ pub fn parseExternalDecl(
       velNameSpan = C.spanFromRef(&p.stream.peekTok);
       p.stream.hasPeek = false;
       if (try C.eatPunctBool(p, Tok.TK_COLON, chunkPool, embedPool, idents)) {
-        velHadColon = true;
         if (C.isPunctRef(try C.peekRef(p, chunkPool, embedPool, idents), Tok.TK_EQ)) {
           specs.storageClass = (specs.storageClass | SC_AUTO);
           specs.hasExplicitType = false;
@@ -2687,7 +2755,6 @@ pub fn parseExternalDecl(
           specs.hasExplicitType = true;
         }
       } else {
-        velHadColon = false;
         specs.storageClass = (specs.storageClass | SC_AUTO);
         specs.hasExplicitType = false;
       }
@@ -2975,18 +3042,17 @@ pub fn parseExternalDecl(
             p.expectedExprTy = TypeId.invalid();
             p.hasExpectedClosureSig = false;
             eId := try EO.parseAssignExpr(p, session, chunkPool, embedPool, idents);
-            if (isVelConstVar && !velHadColon) {
-              const rawEx := p.typed.getExpr(eId);
-              if (rawEx.kind == ExprKind.StringLit) {
-                const u8Ty := session.types.scalar(ScalarKind.UnsignedChar);
-                const strTy := try Slices.materializeSliceType(u8Ty, true, &mut session.types, &p.target);
-                eId = try C.coerceAndCheckVelTarget(p, eId, strTy, rawEx.span, session);
+            if (isVelVar) {
+              const strTy := try C.inferredStringType(p, eId, session);
+              if (strTy.isValid()) {
+                const span := p.typed.getExpr(eId).span;
+                eId = try C.coerceAndCheckVelTarget(p, eId, strTy, span, session);
               }
             }
             const ex := p.typed.getExpr(eId);
             if (ex.kind != ExprKind.Error) {
               const exUnb := session.types.unbrandValue(ex.ty);
-              const keepArr := isVelConstVar && !velHadColon && !ex.isAddressConst
+              const keepArr := isVelVar && ex.kind != ExprKind.StringLit
                 && exUnb.isValid() && session.types.node(exUnb).kind == TypeKind.Array;
               inferred := ex.ty;
               if (!keepArr) {
@@ -3118,9 +3184,12 @@ pub fn parseExternalDecl(
     if (decl.name != Ident.NONE) {
       if (!preDeclaredSelf) {
         if let .Some(prev) = try ScopeTable.lookupOrdinary(&mut p.scope, decl.name) {
-          if (prev.scopeDepth == ScopeTable.depth(&p.scope)) {
-            // Check kind mismatch (`CON-3`, C0071).
-            if ((prev.kind == DeclKind.Typedef) != (dKind == DeclKind.Typedef)
+          if (prev.scopeDepth == ScopeTable.depth(&p.scope) && !(p.velEnabled && isTypedef && prev.isLocalEnumConst())) {
+            // Namespace aliases have no TypeId. Reject the collision (I5)
+            // before checking redeclaration compatibility.
+            if (prev.kind == DeclKind.ModuleAlias) {
+              try C.emitDiag(p, DiagCode.ImportNameCollision, decl.nameSpan);
+            } else if ((prev.kind == DeclKind.Typedef) != (dKind == DeclKind.Typedef)
               || prev.kind == DeclKind.EnumConst
               || prev.kind == DeclKind.Interface
               || prev.kind == DeclKind.GenericType

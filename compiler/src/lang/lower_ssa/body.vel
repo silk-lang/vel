@@ -30,6 +30,7 @@ import lang.lower_ssa.calls_builtins as Calls
 import lang.lower_ssa.expr_stmt as ExprStmt
 import lang.lower_ssa.state {
   DropEntry,
+  ChildMask,
   LinkFact,
   LoweredBodySsa,
   SsaLowerer,
@@ -638,6 +639,7 @@ pub fn lowerFunctionBodyInto(
     .hasOverwriteDrops = hasOverwriteDrops,
     .hasTempDrops = hasTempDrops,
     .localDropFlags = localDropFlags,
+    .childMasks = Vec<ChildMask>.new(a),
     .localPartialMasks = localPartialMasks,
     .dropEntries = dropEntries,
     .dropScopeStarts = dropScopeStarts,
@@ -657,6 +659,12 @@ pub fn lowerFunctionBodyInto(
   while (pvi < pVlaExprs.len) {
     _ := try ExprStmt.lowerExpr(&mut lowerer, pVlaExprs[pvi], body, unitDecls, session, embedPool, idents);
     pvi = pvi + (usize)1;
+  }
+  if (body.dropPlan.projections.len() != 0) {
+    for (lid: usize = 0; lid < lowerer.localDropFlags.len(); lid++) {
+      const flag := lowerer.partialFlag((u32)lid);
+      if (flag != noValue) try lowerer.registerChildMasks((u32)lid, flag, body);
+    }
   }
   try ExprStmt.lowerStmt(&mut lowerer, body.rootStmt, body, unitDecls, session, embedPool, idents);
   lowerer.locateAt(rootSpan.chunkInstance, rootSpan.endLine, rootSpan.endCol);
@@ -1010,6 +1018,7 @@ pub fn lowerLambdaBody(
     .hasOverwriteDrops = false,
     .hasTempDrops = false,
     .localDropFlags = Vec<u64>.new(a),
+    .childMasks = Vec<ChildMask>.new(a),
     .localPartialMasks = Vec<u64>.new(a),
     .dropEntries = dropEntries,
     .dropScopeStarts = dropScopeStarts,

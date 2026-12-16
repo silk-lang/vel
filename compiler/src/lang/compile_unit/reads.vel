@@ -5,7 +5,7 @@ import c.macro_table { ChunkPool }
 import c.token as Tok
 import lang.body_cache { BodyReadSet, IfaceHashBinding }
 import lang.interfaces { InterfaceRegistry }
-import lang.scope { DeclKind, ScopeTable }
+import lang.scope { DeclKind, ScopeTable, TagKind }
 import lang.stmt { TypedBody }
 import lang.type { TypeArena, TypeId, TypeKind }
 import lang.typed_tree {
@@ -125,11 +125,20 @@ fn recordTagReadsFromType(
       seen[word] |= mask;
       const rec := types.tagRecord(node.tag);
       const tagBytes := rec.identity.tagName.asBytes();
-      if (tagBytes.len > (usize)0) {
+      if (node.tag.index < scope.bodyImportedTags.len() &&
+          scope.bodyImportedTags.asSlice()[node.tag.index] != Ident.NONE) {
+        key := scope.bodyImportedTags.asSlice()[node.tag.index];
+        if let .Some(digest) = scope.bodyImportedDigests.get(&key) {
+          kind := match rec.kind {
+            .Struct => TagKind.Struct, .Union => TagKind.Union, .Enum => TagKind.Enum,
+          };
+          try reads.recordTag(key, true, kind, rec.version, rec.isComplete, *digest);
+        }
+      } else if (tagBytes.len > (usize)0) {
         if let .Some(tagSym) = IdentTable.lookup(idents, tagBytes) {
           match ScopeTable.peekFileTag(scope, tagSym) {
             .Some(tr) => {
-              try reads.recordTag(tagSym, true, tr.kind, tr.version, tr.isComplete, tr.contentDigest);
+              try reads.recordTag(tagSym, true, tr.kind, tr.version, tr.isComplete, scope.bodyTagDigest(&tr));
             },
             .None => {},
           };
