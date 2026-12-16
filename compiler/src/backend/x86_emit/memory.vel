@@ -432,6 +432,7 @@ pub fn emitLoad(em: &mut xst.Emitter, function: &SsaFunction, addrVal: u64, offs
 pub fn emitGpLoad(em: &mut xst.Emitter, mem: X86Mem, kind: Kind, result: u64) -> Result<bool, AllocError> {
   const dst := xst.dstRegOrScratch(em, result, enc.rax());
   xst.clearRegCache(em, dst);
+  const bytes := kind.elementBytes();
   if (bytes == 1) {
     _ := try enc.movzxRm8(&mut em.code, dst, mem);
     if (kind.bits == 1) { try enc.aluRi32(&mut em.code, Alu.And, dst, 1); }

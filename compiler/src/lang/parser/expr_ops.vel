@@ -2703,6 +2703,11 @@ fn maybeRecordLegacyCastMigration(
         k = k + (usize)1;
       }
       try repl.pushBytes(rawTy);
+      // A suffix ending in 'e' followed by a sign would lex as one pp-number (`0usize-b`).
+      if ((usize)opR.end < src.len && (src[(usize)opR.end] == '-' || src[(usize)opR.end] == '+')
+        && (rawTy[rawTy.len - (usize)1] == 'e' || rawTy[rawTy.len - (usize)1] == 'E')) {
+        try repl.push((u8)' ');
+      }
       while (session.migrateEdits.len() > (usize)0) {
         const tail := &session.migrateEdits.asSlice()[session.migrateEdits.len() - (usize)1];
         if (tail.startByte >= lpR.start && tail.endByte <= opR.end) {

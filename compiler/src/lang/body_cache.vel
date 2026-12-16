@@ -19,6 +19,7 @@ import c.loc { Loc as SourceLoc }
 import lang.diag { DiagCode, StoredDiagnostic, WarnGroup }
 import lang.scope { DeclKind, Linkage, ScopeTable, TagKind }
 import semantic.content_hash { ContentHash }
+import std.collections.hashmap { HashMap }
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
@@ -356,10 +357,11 @@ fn validateBodyReads<'a>(reads: &BodyReadSet, env: &BodyReadEnv<'a>) -> bool {
     match env.scope.peekFileTag(r.name) {
       .None => {
         if (r.found) {
-          match env.scope.bodyImportedDigests.get(&r.name) {
-            .Some(digest) => { if (!sameHash(*digest,r.contentDigest)) return false; },
-            .None => { return false; },
-          };
+          if let .Some(digest) = env.scope.bodyImportedDigests.get(&r.name) {
+            if (!sameHash(*digest, r.contentDigest)) { return false; }
+          } else {
+            return false;
+          }
         }
       },
       .Some(value) => {

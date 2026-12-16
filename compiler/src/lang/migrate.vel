@@ -33,6 +33,7 @@ import lang.module_graph { ModuleGraph, ModuleImportEdge, ModuleNode }
 import lang.module_interface as MI
 import lang.module_interface { DependencyView, ModuleInterface }
 import lang.options { CcOptions, CcOutcome, IncludeDir, IncludeDirKind }
+import lang.packages as Packages
 import lang.parser as Parser
 import lang.parser { DeclSession, ParseUnitResult, ParserDiag, VelParseConfig }
 import lang.parser.types {
@@ -1292,6 +1293,34 @@ fn migrateGraph(
   persist := PersistCache.disabled(a);
   stdOpt: Option<&[u8]> = (stdlibDir.len > 0) ? .Some(stdlibDir) : .None;
   disc := try MG.discoverWithStdlibMode(a, entryPath, rootOpt, stdOpt, false, true, &mut persist);
+  if (Type.isVariant(&rootOpt, .None)) {
+    // Prefer the nearest enclosing vel.toml package whose graph resolves.
+    dir := dirName(entryPath);
+    tried := false;
+    while (dir.len > 1) {
+      manifest := try joinPath(a, dir, "vel.toml");
+      found := match fs.readFile(a, manifest.asStr()) { .Ok(_) => true, .Err(_) => false };
+      if (found) {
+        pkg := Packages.Package.empty(a);
+        dirBuf := try ByteBuf.fromSlice(a, dir);
+        pkgErrs := ByteBuf.new(a);
+        if (try Packages.read(a, dirBuf.asStr(), true, &mut pkg, &mut pkgErrs)) {
+          pkgRoot := try pkg.source.clone(a);
+          packages := Packages.Graph.empty(a);
+          try packages.nodes.push(pkg);
+          persist2 := PersistCache.disabled(a);
+          attempt := try MG.discoverForMigrate(a, entryPath, .Some(pkgRoot.asBytes()), stdOpt, &mut persist2, &mut packages, opts.ccOpts.cfgFlags.asSlice());
+          if (attempt.ok || !tried) { disc = attempt; }
+          tried = true;
+          if (disc.ok) { break; }
+        }
+        persist3 := PersistCache.disabled(a);
+        plain := try MG.discoverWithStdlibMode(a, entryPath, .Some(dir), stdOpt, false, true, &mut persist3);
+        if (plain.ok) { disc = plain; break; }
+      }
+      dir = dirName(dir);
+    }
+  }
   if (!disc.ok) {
     diags := disc.diagnostics.asSlice();
     di: usize = 0;
