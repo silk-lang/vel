@@ -1119,7 +1119,12 @@ fn parseAndMigrateModule(
       node.imports.asSlice(),
       &deps
     );
-    if (try formatLexAndParseErrors(a, &unit, filePath, &parsed, &decl, errors)) {
+    // Unsupported-target guards in std modules must not hide the rest of the graph.
+    stdTolerant := !eligible && MG.isStdModulePath(node.canonicalPath.asBytes());
+    if (stdTolerant) {
+      scratchErrs := ByteBuf.new(a);
+      _ := try formatLexAndParseErrors(a, &unit, filePath, &parsed, &decl, &mut scratchErrs);
+    } else if (try formatLexAndParseErrors(a, &unit, filePath, &parsed, &decl, errors)) {
       parsedOk = false;
       break;
     }
@@ -1227,7 +1232,7 @@ fn parseAndMigrateModule(
       di: usize = 0;
       while (di < bDiags.len) {
         bd := &bDiags[di];
-        if (setIdx == USIZE_MAX && bd.isError && bd.parserCode != DiagCode.LegacyVelSyntax) {
+        if (setIdx == USIZE_MAX && !stdTolerant && bd.isError && bd.parserCode != DiagCode.LegacyVelSyntax) {
           bodyErr = true;
           code := bodyDiagToCode(bd);
           det := decl.getDiagDetail(bd.detailIdx);
@@ -1384,7 +1389,7 @@ fn migrateGraph(
 ) -> Result<bool, AllocError> {
   persist := PersistCache.disabled(a);
   stdOpt: Option<&[u8]> = (stdlibDir.len > 0) ? .Some(stdlibDir) : .None;
-  osCode := (u8)velTargetOsCode(target);
+  osCode := (u8)velTargetOsCode(target.target().id());
   noPkgs := Packages.Graph.empty(a);
   disc := try MG.discoverForMigrate(a, entryPath, rootOpt, stdOpt, &mut persist, &mut noPkgs, opts.ccOpts.cfgFlags.asSlice(), osCode);
   if (Type.isVariant(&rootOpt, .None)) {
