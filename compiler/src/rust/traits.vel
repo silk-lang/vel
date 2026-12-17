@@ -1644,7 +1644,12 @@ pub owned struct GenericParamsInfo {
   pub explicitTypeAndConstCount: u32,
   /// Indices of type parameters bounded by `'static` (`T: 'static`).
   pub staticParams: Vec<u32>,
+  /// Declared lifetime outlives bounds in scope (`'b: 'a`), as `long << 32 | short` lifetime slots;
+  /// a `short` of `REGION_OUTLIVES_STATIC` is `'static`.
+  pub regionOutlives: Vec<u64>,
 };
+
+pub const REGION_OUTLIVES_STATIC: u32 = 0xFFFFFFFFu32;
 
 impl GenericParamsInfo {
   pub fn empty(a: AllocRef) -> GenericParamsInfo {
@@ -1656,6 +1661,7 @@ impl GenericParamsInfo {
       .lifetimeCount = 0u32,
       .explicitTypeAndConstCount = 0u32,
       .staticParams = Vec<u32>.new(a),
+      .regionOutlives = Vec<u64>.new(a),
     };
   }
 }
@@ -2700,6 +2706,8 @@ struct LifetimeBindingMapEntry {
 pub owned struct LowerScope {
   pub paramMap: Vec<ParamBindingMapEntry>,
   ltMap: Vec<LifetimeBindingMapEntry>,
+  /// Lifetime outlives bounds declared by the generics in scope (see `regionOutlives`).
+  ltOutlives: Vec<u64>,
   pub inTrait: bool,
   pub traitDefId: DefId,
   pub traitSupers: Vec<DefId>,
@@ -2794,6 +2802,7 @@ impl LowerScope {
     return LowerScope {
       .paramMap = Vec<ParamBindingMapEntry>.new(a),
       .ltMap = Vec<LifetimeBindingMapEntry>.new(a),
+      .ltOutlives = Vec<u64>.new(a),
       .inTrait = false,
       .traitDefId = DefId.invalid(),
       .traitSupers = Vec<DefId>.new(a),
@@ -2955,6 +2964,7 @@ fn cloneGenericParamsInfo(a: AllocRef, src: &GenericParamsInfo) -> Result<Generi
     .lifetimeCount = src.lifetimeCount,
     .explicitTypeAndConstCount = src.explicitTypeAndConstCount,
     .staticParams = try Vec<u32>.fromSlice(a, src.staticParams.asSlice()),
+    .regionOutlives = try Vec<u64>.fromSlice(a, src.regionOutlives.asSlice()),
   });
 }
 
@@ -5911,6 +5921,7 @@ impl TraitEnv {
     localScope := LowerScope {
       .paramMap = try Vec<ParamBindingMapEntry>.fromSlice(self._alloc, parentScope.paramMap.asSlice()[0..savedLen]),
       .ltMap = try Vec<LifetimeBindingMapEntry>.fromSlice(self._alloc, parentScope.ltMap.asSlice()[0..savedLtLen]),
+      .ltOutlives = try Vec<u64>.fromSlice(self._alloc, parentScope.ltOutlives.asSlice()),
       .inTrait = parentScope.inTrait,
       .traitDefId = parentScope.traitDefId,
       .traitSupers = try Vec<DefId>.fromSlice(self._alloc, parentScope.traitSupers.asSlice()),
@@ -6087,6 +6098,7 @@ impl TraitEnv {
   ) -> Result<GenericParamsInfo, AllocError> {
     out := GenericParamsInfo.empty(self._alloc);
     if (gpId == ast.NO_ID) {
+      try out.regionOutlives.pushSlice(scope.ltOutlives.asSlice());
       return .Ok(out);
     }
     const gp := astArena.generics.asSlice()[@cast<usize>(gpId)];
@@ -6312,7 +6324,59 @@ impl TraitEnv {
       }
     }
 
+    // Lifetime outlives bounds, of lifetime parameters (`'b: 'a`) and `where` clauses.
+    for (i: usize = 0; i < pIds.len; i++) {
+      const p := astArena.genericParams.asSlice()[@cast<usize>(pIds[i])];
+      if let .Lifetime { bounds } = p.kind {
+        const bIds := astArena.traitBoundList(bounds);
+        for (bi: usize = 0; bi < bIds.len; bi++) {
+          if let .Lifetime(shortSym) = astArena.traitBounds.asSlice()[@cast<usize>(bIds[bi])].kind {
+            _ := try self.noteLifetimeOutlives(interner, scope, p.name, shortSym);
+          }
+        }
+      }
+    }
+    const wIds := astArena.wherePredList(gp.wherePreds);
+    for (wi: usize = 0; wi < wIds.len; wi++) {
+      if let .Region { lifetime, outlives } = astArena.wherePreds.asSlice()[@cast<usize>(wIds[wi])].kind {
+        const shorts := astArena.symbolList(outlives);
+        for (si: usize = 0; si < shorts.len; si++) {
+          _ := try self.noteLifetimeOutlives(interner, scope, lifetime, shorts[si]);
+        }
+      }
+    }
+    try out.regionOutlives.pushSlice(scope.ltOutlives.asSlice());
+
     return .Ok(out);
+  }
+
+  /// Records the declared bound `longSym: shortSym` between lifetimes in scope.
+  fn noteLifetimeOutlives(
+    self: &Self,
+    interner: &IdentInterner,
+    scope: &mut LowerScope,
+    longSym: SymbolId,
+    shortSym: SymbolId,
+  ) -> Result<bool, AllocError> {
+    _ := self;
+    if (isStaticLifetimeSym(interner, longSym)) { return .Ok(true); }
+    const longSlot := match scope.lookupLifetime(longSym) {
+      .Some(lb) => lb.isHrtb ? REGION_OUTLIVES_STATIC : lb.slotIndex,
+      .None => REGION_OUTLIVES_STATIC,
+    };
+    if (longSlot == REGION_OUTLIVES_STATIC) { return .Ok(true); }
+    shortSlot := REGION_OUTLIVES_STATIC;
+    if (!isStaticLifetimeSym(interner, shortSym)) {
+      match scope.lookupLifetime(shortSym) {
+        .Some(lb) => {
+          if (lb.isHrtb) { return .Ok(true); }
+          shortSlot = lb.slotIndex;
+        },
+        .None => { return .Ok(true); },
+      };
+    }
+    _ := try scope.ltOutlives.push((@cast<u64>(longSlot) << 32u64) | @cast<u64>(shortSlot));
+    return .Ok(true);
   }
 
   fn padTraitArgsWithDefault(

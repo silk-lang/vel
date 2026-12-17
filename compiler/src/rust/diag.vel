@@ -126,6 +126,8 @@ pub enum DiagCode : u16 {
   MethodTakenAsValue = 615,
   PrivateField = 616,
   NotAFunction = 618,
+  /// A parameter's elided lifetime must be a named lifetime ("explicit lifetime required").
+  ExplicitLifetimeRequired = 621,
   PrivateMethod = 624,
   ImplTraitParamMismatch = 643,
   UnstableFeature = 658,
