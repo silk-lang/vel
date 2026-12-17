@@ -9406,10 +9406,13 @@ impl TypeckEngine {
           }
         }
         const isClos := Type.isVariant(&astArena.exprs.asSlice()[@cast<usize>(expr)].kind, .Closure);
+        // rustc hints an array literal under `&` with the pointee (`&[&dyn T]` gives its elements
+        // the expected type `&dyn T`, so they coerce one by one).
+        const isArrLit := Type.isVariant(&astArena.exprs.asSlice()[@cast<usize>(expr)].kind, .Array);
         const prevSuppAddr := ctx.suppressLeafCapture;
         ctx.suppressLeafCapture = !isClos && Self.isPlaceChainExpr(astArena, expr);
         const innerTy := try self.checkExprWithExpected(
-          astArena, expr, isClos ? innerExp : NO_TY, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
+          astArena, expr, (isClos || isArrLit) ? innerExp : NO_TY, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
         );
         ctx.suppressLeafCapture = prevSuppAddr;
         if (innerExp != NO_TY) {
