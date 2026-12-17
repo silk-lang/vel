@@ -2912,6 +2912,11 @@ pub owned struct TraitEnv {
   pub allowBuiltinInherentImpls: bool,
   /// Symbols that name the `'static` lifetime in imported metadata.
   staticLtSyms: [2]SymbolId,
+  /// `dyn Trait` types written in the crate: principal trait and span, for the `E0038` check.
+  dynUseTraits: Vec<DefId>,
+  dynUseSpans: Vec<Span>,
+  /// Whether all local items are lowered, so `dyn Trait` uses are checked as they are lowered.
+  dynUsesFlushed: bool,
 };
 
 /// Key of a memoized instantiation query: a type or generic argument list (`subjectLo`,
@@ -3290,7 +3295,40 @@ impl TraitEnv {
       .edition = edition,
       .allowBuiltinInherentImpls = false,
       .staticLtSyms = { NO_SYMBOL, NO_SYMBOL },
+      .dynUseTraits = Vec<DefId>.new(a),
+      .dynUseSpans = Vec<Span>.new(a),
+      .dynUsesFlushed = false,
     });
+  }
+
+  /// Records a `dyn Trait` type naming `traitDefId` at `span`: like rustc, a type naming a trait
+  /// that is not dyn-compatible is an error (`E0038`) wherever it is written. Before the local
+  /// items are lowered, the check waits for `flushDynUses`.
+  fn noteDynUse(self: &mut Self, types: &mut TypeArena, traitDefId: DefId, span: Span, diags: &mut DiagBag) -> Result<bool, AllocError> {
+    const ts := self.dynUseTraits.asSlice();
+    const ss := self.dynUseSpans.asSlice();
+    for (i: usize = 0; i < ts.len; i++) {
+      if (ts[i].equals(traitDefId) && ss[i].fileId == span.fileId && ss[i].start == span.start && ss[i].end == span.end) {
+        return .Ok(false);
+      }
+    }
+    try self.dynUseTraits.push(traitDefId);
+    try self.dynUseSpans.push(span);
+    if (self.dynUsesFlushed) {
+      _ := try self.checkObjectSafety(types, traitDefId, span, .Some(diags));
+    }
+    return .Ok(true);
+  }
+
+  /// Checks the `dyn Trait` types recorded while the local items were lowered (`E0038`).
+  pub fn flushDynUses(self: &mut Self, types: &mut TypeArena, diags: &mut DiagBag) -> Result<bool, AllocError> {
+    self.dynUsesFlushed = true;
+    for (i: usize = 0; i < self.dynUseTraits.len(); i++) {
+      const td := self.dynUseTraits.asSlice()[i];
+      const sp := self.dynUseSpans.asSlice()[i];
+      _ := try self.checkObjectSafety(types, td, sp, .Some(diags));
+    }
+    return .Ok(true);
   }
 
   pub fn allocSyntheticDefId(self: &mut Self) -> DefId {
@@ -8234,6 +8272,7 @@ impl TraitEnv {
             if (isAuto) {
               try preds.push(ExistentialPred.autoTrait(tb.traitDefId));
             } else {
+              _ := try self.noteDynUse(types, tb.traitDefId, tn.span, diags);
               try preds.push(ExistentialPred.traitPred(tb.traitDefId, tb.traitArgs));
               if (tb.assocLen > 0u32) {
                 const aLo := @cast<usize>(tb.assocStart);

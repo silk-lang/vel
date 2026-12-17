@@ -4224,6 +4224,7 @@ impl TypeckEngine {
       effAst, krate, resMap, effTokens, sourceMap, interner, &mut out.types, &mut out.adts, &mut out.layoutEng, &mut out.constInterp, diags
     );
     _ := try registerKeptTraitDefaults(self._alloc, out);
+    _ := try out.traitEnv.flushDynUses(&mut out.types, diags);
     const cohOk := try out.traitEnv.checkCoherence(&mut out.types, diags);
     _ := cohOk;
     if (diags.hasErrors()) { out.hasErrors = true; }
