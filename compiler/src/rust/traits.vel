@@ -791,6 +791,11 @@ impl WellKnownTraits {
     return (self.tyBox.isValid() && defId.equals(self.tyBox))
     || (self.tyPin.isValid() && defId.equals(self.tyPin));
   }
+
+  /// Whether `defId` is one of core's `#[fundamental]` traits (the `Fn` family; `Sized` is apart).
+  pub fn isFundamentalTrait(self: &Self, defId: DefId) -> bool {
+    return defId.isValid() && (defId.equals(self.traitFn) || defId.equals(self.traitFnMut) || defId.equals(self.traitFnOnce));
+  }
 }
 
 // =================================================================================================
@@ -8873,9 +8878,10 @@ impl TraitEnv {
         continue;
       }
       // Like rustc's coherence, an unmet bound separates the impls only when an upstream crate
-      // cannot add the impl: the trait is local or `Sized`, the orphan rules let this crate
+      // cannot add the impl: the trait is local or fundamental, the orphan rules let this crate
       // implement it, or a negative impl rules it out.
-      if (!isSizedBound && b.traitDefId.krate != 0u32 && !self.satisfiesOrphanRule(types, bSelf, bArgs)) {
+      if (!isSizedBound && b.traitDefId.krate != 0u32 && !self.wellKnown.isFundamentalTrait(b.traitDefId)
+        && !self.satisfiesOrphanRule(types, bSelf, bArgs)) {
         negCands := Vec<u32>.new(self._alloc);
         _ := try self.implIndex.collectTraitCandidates(types, b.traitDefId, bSelf, &mut negCands);
         for (ci: usize = 0; ci < negCands.len(); ci++) {
