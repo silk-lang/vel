@@ -4166,7 +4166,12 @@ fn lowerAssignRvalue(
       const ov := try loadPlacePair(env, ctx, body, pl);
       return storePairToPlace(env, ctx, body, destPlace, ov.pv);
     },
-    Rvalue.Repeat { operand, count } => {
+    Rvalue.Repeat { operand, count: mirCount } => {
+      // A generic length (`[x; N]`) is only known in the instantiated destination type.
+      const dstNode := *env.types.node(dstTy);
+      const lenKnown := dstNode.kind == TyKind.Array
+        && (dstNode.constVal.kind == ConstValKind.Uint || dstNode.constVal.kind == ConstValKind.Int);
+      const count := lenKnown ? dstNode.constVal.lo : mirCount;
       if (dstRepr.cls == ReprClass.Zst || count == 0u64) {
         return .Ok(true);
       }
