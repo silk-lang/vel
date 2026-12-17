@@ -9381,6 +9381,11 @@ impl TypeckEngine {
               }
               elemCur = ast.NO_ID;
             },
+            // So may an inline `const { .. }` block.
+            .ConstBlock { .. } => {
+              elemIsConstItem = true;
+              elemCur = ast.NO_ID;
+            },
             _ => { elemCur = ast.NO_ID; },
           };
         }
