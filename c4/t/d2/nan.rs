@@ -1,0 +1,1 @@
+fn main() { println!("{:x} {:x} {}", f64::NAN.to_bits(), f32::NAN.to_bits(), f64::NAN.is_sign_negative()); let z = 0.0f64; println!("{:x}", (z / z).to_bits()); println!("{:?}", 2.0f64.total_cmp(&f64::NAN)); }
