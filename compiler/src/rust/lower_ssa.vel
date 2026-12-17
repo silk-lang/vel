@@ -2879,7 +2879,13 @@ fn emitAddrOfPlace(
         }
       }
     }
-    const addrV := (srcRes.addr != none()) ? srcRes.addr : try ctx.f.null();
+    // A zero-sized place has no storage: like rustc, point at its alignment, never null.
+    addrV := srcRes.addr;
+    if (addrV == none()) {
+      const srcAlign := (srcRes.ty != NO_TY) ? (try computeTypeReprEnv(env, srcRes.ty)).align : 1u64;
+      const zAlign := try ctx.f.word(maxU64(1u64, srcAlign));
+      addrV = try ctx.f.cast(Cast.IntToPtr, zAlign, ctx.ptrKind);
+    }
     return storePairToPlace(env, ctx, body, destPlace, PairVals { .v0 = addrV, .v1 = metaV });
   }
   const alWord := try ctx.f.word(maxU64(1u64, dstRepr.align));
