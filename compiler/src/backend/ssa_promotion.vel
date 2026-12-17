@@ -6,6 +6,7 @@
 //! slots, and with `all` every other slot it can, which an optimized build asks for. Unoptimized
 //! builds run [`promoteScalars`] to promote builder variables plus non-escaping unmarked whole-slot
 //! scalar and vector slots without aggregate SROA or wide-access splitting.
+//! They also forward loads from marked scalar float slots across blocks, preserving the stores.
 //!
 //! # Details
 //! A slot is promotable when every use of its address, directly or through `Offset` or an `Index`
@@ -356,6 +357,7 @@ owned struct Derived {
   badOffset: Vec<bool>,
   framed: bool,
   anySlot: bool,
+  floatLoad: bool,
 };
 
 fn derive(function: &SsaFunction, sequence: &[usize]) -> Result<Derived, AllocError> {
@@ -368,6 +370,7 @@ fn derive(function: &SsaFunction, sequence: &[usize]) -> Result<Derived, AllocEr
     .badOffset = Vec<bool>.new(a),
     .framed = false,
     .anySlot = false,
+    .floatLoad = false,
   };
   const numbered := function.instructionSlice();
   const pool := function.operandsSlice();
@@ -421,6 +424,12 @@ fn derive(function: &SsaFunction, sequence: &[usize]) -> Result<Derived, AllocEr
             derived.offset.asMutSlice()[@cast<usize>(found.result)] = moved;
           }
         },
+        Operation.Load { .. } => {
+          if (found.kind.isFloat() && !found.kind.isVector()) { derived.floatLoad = true; }
+        },
+        Operation.WasmGlobalGet { index } => {
+          if (index == 0usize) { derived.framed = true; }
+        },
         Operation.FrameAddress => {
           derived.framed = true;
         },
@@ -465,6 +474,9 @@ fn noteScalarAccess(accesses: &mut Vec<Field>, access: Field, slotSize: u64) -> 
 // and the distinct accesses of each slot that does not.
 owned struct Scanned {
   escaped: Vec<bool>,
+  // A marked slot in a debug build can still forward its loads. Keep its
+  // address, stores and lifetime markers for the debugger.
+  retained: Vec<bool>,
   partialBound: Vec<u64>,
   accesses: Vec<Vec<Field>>,
 };
@@ -478,7 +490,10 @@ fn scan(function: &SsaFunction, derived: &Derived, scope: Scope) -> Result<Scann
   const pool := function.operandsSlice();
   const values := function.valueSlice();
   const hasRt := function.hasReturnsTwice();
+  const forwardFloats := scope == Scope.Scalars && derived.floatLoad && byBlock.len > 1
+    && !hasRt && !derived.framed;
   scanned: Scanned = {
+    .retained = try Vec<bool>.zeroed(a, forwardFloats ? slots : 0usize),
     .escaped = try Vec<bool>.withCapacity(a, slots),
     .partialBound = try Vec<u64>.withCapacity(a, slots),
     .accesses = try Vec<Vec<Field>>.withCapacity(a, slots),
@@ -505,19 +520,18 @@ fn scan(function: &SsaFunction, derived: &Derived, scope: Scope) -> Result<Scann
     while (at < listed.len) {
       const found := &numbered[listed[at]];
       if (scope == Scope.Scalars) {
-        match found.operation {
-          Operation.SlotStart { slot: marked } => {
-            if (!bySlot[marked].variable) {
-              scanned.escaped.asMutSlice()[marked] = true;
-            }
-          },
-          Operation.SlotEnd { slot: marked } => {
-            if (!bySlot[marked].variable) {
-              scanned.escaped.asMutSlice()[marked] = true;
-            }
-          },
-          _ => {},
+        const marked := match found.operation {
+          Operation.SlotStart { slot } => slot,
+          Operation.SlotEnd { slot } => slot,
+          _ => NO_INDEX,
         };
+        if (marked != NO_INDEX && !bySlot[marked].variable) {
+          if (forwardFloats && (bySlot[marked].size == 4 || bySlot[marked].size == 8)) {
+            scanned.retained.asMutSlice()[marked] = true;
+          } else {
+            scanned.escaped.asMutSlice()[marked] = true;
+          }
+        }
       }
       const operands := pool[found.operandStart..found.operandStart + found.operandCount];
       operand: usize = 0;
@@ -1482,8 +1496,15 @@ fn promoteWith(function: &mut SsaFunction, graph: &SsaGraph, scope: Scope) -> Re
   // Reuse the access lists as the layout table. For a single unshared
   // scalar access the scan has already computed the entire layout.
   fields := replace(&mut scanned.accesses, Vec<Vec<Field>>.new(a));
+  const retained := scanned.retained.asSlice();
   slot: usize = 0;
   while (slot < slots) {
+    if (retained.len != 0 && retained[slot]) {
+      const accesses := fields.asSlice()[slot].asSlice();
+      if (accesses.len != 1 || !accesses[0].kind.isFloat() || accesses[0].kind.isVector()) {
+        scanned.escaped.asMutSlice()[slot] = true;
+      }
+    }
     if (!scanned.escaped.asSlice()[slot]
       && (scope == Scope.Scalars ? fields.asSlice()[slot].len() == 1 : alreadyLaidOut(fields.asSlice()[slot].asSlice()))) {
       slot += 1;
@@ -1599,12 +1620,12 @@ fn promoteWith(function: &mut SsaFunction, graph: &SsaGraph, scope: Scope) -> Re
       const operands := pool[found.operandStart..found.operandStart + found.operandCount];
       match found.operation {
         Operation.SlotAddress { slot: of } => {
-          if (!scanned.escaped.asSlice()[of]) {
+          if (!scanned.escaped.asSlice()[of] && (retained.len == 0 || !retained[of])) {
             removable.asMutSlice()[instruction] = true;
           }
         },
         Operation.SlotStart { slot: of } => {
-          if (!scanned.escaped.asSlice()[of]) {
+          if (!scanned.escaped.asSlice()[of] && (retained.len == 0 || !retained[of])) {
             removable.asMutSlice()[instruction] = true;
           }
           const fieldCount := fields.asSlice()[of].len();
@@ -1619,7 +1640,7 @@ fn promoteWith(function: &mut SsaFunction, graph: &SsaGraph, scope: Scope) -> Re
           }
         },
         Operation.SlotEnd { slot: of } => {
-          if (!scanned.escaped.asSlice()[of]) {
+          if (!scanned.escaped.asSlice()[of] && (retained.len == 0 || !retained[of])) {
             removable.asMutSlice()[instruction] = true;
           }
           const fieldCount := fields.asSlice()[of].len();
@@ -1635,13 +1656,13 @@ fn promoteWith(function: &mut SsaFunction, graph: &SsaGraph, scope: Scope) -> Re
         },
         Operation.Offset { .. } => {
           const from := derived[@cast<usize>(operands[0])];
-          if (from != NO_INDEX && !scanned.escaped.asSlice()[from]) {
+          if (from != NO_INDEX && !scanned.escaped.asSlice()[from] && (retained.len == 0 || !retained[from])) {
             removable.asMutSlice()[instruction] = true;
           }
         },
         Operation.Index => {
           const from := derived[@cast<usize>(operands[0])];
-          if (from != NO_INDEX && !scanned.escaped.asSlice()[from]) {
+          if (from != NO_INDEX && !scanned.escaped.asSlice()[from] && (retained.len == 0 || !retained[from])) {
             removable.asMutSlice()[instruction] = true;
           }
         },
@@ -1815,7 +1836,7 @@ fn promoteWith(function: &mut SsaFunction, graph: &SsaGraph, scope: Scope) -> Re
             }
             substitution.asMutSlice()[@cast<usize>(result)] = value;
           }
-          function.remove(instruction);
+          if (!isStore || retained.len == 0 || !retained[varSlot.asSlice()[target]]) { function.remove(instruction); }
         } else {
           killSlot := NO_INDEX;
           match function.instructionRef(instruction).operation {
@@ -1979,7 +2000,7 @@ fn promoteWith(function: &mut SsaFunction, graph: &SsaGraph, scope: Scope) -> Re
           }
           substitution.asMutSlice()[@cast<usize>(result)] = value;
         }
-        function.remove(instruction);
+        if (!isStore || retained.len == 0 || !retained[varSlot.asSlice()[target]]) { function.remove(instruction); }
       } else {
         killSlot := NO_INDEX;
         match function.instructionRef(instruction).operation {
@@ -2121,7 +2142,8 @@ fn promoteStraightLine(function: &mut SsaFunction) -> Result<bool, AllocError> {
 
 /// Promotes the builder's variable slots and every non-escaping unmarked whole-slot scalar or
 /// vector stack slot of `function` to SSA values, skipping aggregate SROA and wide-access
-/// splitting and bounding cross-block IDF work on very large functions.
+/// splitting and bounding cross-block IDF work on very large functions. Marked scalar float
+/// slots in a multiblock function retain their stores while forwarding non-escaping loads.
 pub fn promoteScalars(function: &mut SsaFunction) -> Result<bool, AllocError> {
   if (function.slotCount() == 0) {
     return .Ok(true);

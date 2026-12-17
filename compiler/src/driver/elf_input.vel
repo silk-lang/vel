@@ -168,9 +168,12 @@ pub owned struct InputReloc {
   pub addend: i64,
   /// When true, targets `(localSection, localOffset)` inside the same [`InputUnit`].
   pub targetLocal: bool,
+  /// For repeated global targets, distance to the first relocation in
+  /// this section naming the same symbol. Zero for all other relocations.
+  pub previousSymbol: u32,
   pub localSection: usize,
   pub localOffset: u64,
-  /// Global symbol name when `!targetLocal`.
+  /// Global symbol name when `!targetLocal && previousSymbol == 0`.
   pub symbol: ByteBuf,
 };
 
@@ -253,9 +256,10 @@ pub enum DebugSection : u8 {
   Abbrev,
   Strings,
   Line,
+  Ranges,
 };
 
-/// One relocation of an object's `.debug_info` or `.debug_line`: the `width` bytes at `offset`
+/// One relocation of an object's `.debug_info`, `.debug_ranges` or `.debug_line`: the `width` bytes at `offset`
 /// of section `within` take an address.
 pub struct DebugReloc {
   pub within: DebugSection,
@@ -271,15 +275,15 @@ pub struct DebugReloc {
   pub value: u64,
 };
 
-/// The DWARF v4 sections of one object file: `.debug_info`, `.debug_abbrev`, `.debug_str` and
-/// `.debug_line`, with the relocations of the first and the last. Empty for a unit without
-/// them, and for an object with DWARF sections other than these four (DWARF v5 from another
-/// compiler), whose debug information the linker leaves out whole.
+/// DWARF v4 sections and relocations of one object file. Empty for a unit without
+/// them or with unsupported DWARF sections. A standalone LLVM `.debug_frame` can be omitted
+/// independently of these tables.
 pub owned struct DebugInput {
   pub info: ByteBuf,
   pub abbrev: ByteBuf,
   pub strings: ByteBuf,
   pub line: ByteBuf,
+  pub ranges: ByteBuf,
   pub relocs: Vec<DebugReloc>,
 };
 
@@ -291,6 +295,7 @@ impl DebugInput {
       .abbrev = ByteBuf.new(a),
       .strings = ByteBuf.new(a),
       .line = ByteBuf.new(a),
+      .ranges = ByteBuf.new(a),
       .relocs = Vec<DebugReloc>.new(a),
     };
     return d;
@@ -444,7 +449,9 @@ fn debugSectionCode(name: &[u8]) -> usize {
   if (sameBytes(name, ".debug_abbrev")) { return 2; }
   if (sameBytes(name, ".debug_str")) { return 3; }
   if (sameBytes(name, ".debug_line")) { return 4; }
-  if (startsWith(name, ".debug_")) { return 5; }
+  if (sameBytes(name, ".debug_ranges")) { return 5; }
+  if (sameBytes(name, ".debug_frame")) { return 6; }
+  if (startsWith(name, ".debug_")) { return 7; }
   return 0;
 }
 
@@ -452,6 +459,7 @@ fn debugSectionOf(code: usize) -> DebugSection {
   if (code == 1) { return DebugSection.Info; }
   if (code == 2) { return DebugSection.Abbrev; }
   if (code == 3) { return DebugSection.Strings; }
+  if (code == 5) { return DebugSection.Ranges; }
   return DebugSection.Line;
 }
 
@@ -735,7 +743,7 @@ fn ingestDecodedFragment(a: AllocRef, decoded: &mut Fragment, keepMetadata: bool
       }
 
       // Hash before moving any targets. The first relocation for each
-      // target takes ownership. Repeated references copy from that slot.
+      // target takes ownership. Later references reuse its resolved ID.
       const fHash := keepMetadata ? hashFunction(f) : ContentHash { .high = 0, .low = 0 };
       fSyms := f.symbols.asMutSlice();
       firstUse.clear();
@@ -753,6 +761,7 @@ fn ingestDecodedFragment(a: AllocRef, decoded: &mut Fragment, keepMetadata: bool
               .relType = rPc32(),
               .addend = rel.addend - 4,
               .targetLocal = true,
+              .previousSymbol = 0,
               .localSection = secRodata,
               .localOffset = localRoBase,
               .symbol = ByteBuf.new(a),
@@ -769,9 +778,12 @@ fn ingestDecodedFragment(a: AllocRef, decoded: &mut Fragment, keepMetadata: bool
             };
             const previous := uses[rel.target];
             target := ByteBuf.new(a);
+            distance: u32 = 0;
             if (previous == USIZE_MAX) {
               uses[rel.target] = textRelocs.len();
               target = replace(&mut fSyms[rel.target], ByteBuf.new(a));
+            } else if (textRelocs.len() - previous <= 0xFFFFFFFFusize) {
+              distance = @cast<u32>(textRelocs.len() - previous);
             } else {
               target = try ByteBuf.fromSlice(a, textRelocs.asSlice()[previous].symbol.asBytes());
             }
@@ -780,6 +792,7 @@ fn ingestDecodedFragment(a: AllocRef, decoded: &mut Fragment, keepMetadata: bool
               .relType = rType,
               .addend = rel.addend,
               .targetLocal = false,
+              .previousSymbol = distance,
               .localSection = 0,
               .localOffset = 0u64,
               .symbol = target,
@@ -800,6 +813,7 @@ fn ingestDecodedFragment(a: AllocRef, decoded: &mut Fragment, keepMetadata: bool
           .relType = rPc32(),
           .addend = addend,
           .targetLocal = true,
+          .previousSymbol = 0,
           .localSection = secText,
           .localOffset = fnOff + @cast<u64>(je.targetCodeOffset),
           .symbol = ByteBuf.new(a),
@@ -814,6 +828,7 @@ fn ingestDecodedFragment(a: AllocRef, decoded: &mut Fragment, keepMetadata: bool
         .relType = rPc32(),
         .addend = 0,
         .targetLocal = true,
+        .previousSymbol = 0,
         .localSection = secText,
         .localOffset = fnOff,
         .symbol = ByteBuf.new(a),
@@ -920,6 +935,7 @@ fn ingestDecodedFragment(a: AllocRef, decoded: &mut Fragment, keepMetadata: bool
           .relType = r64(),
           .addend = @cast<i64>(ptr.addend),
           .targetLocal = false,
+          .previousSymbol = 0,
           .localSection = 0,
           .localOffset = 0u64,
           .symbol = replace(&mut ptr.symbol, ByteBuf.new(a)),
@@ -1237,10 +1253,10 @@ fn parseRelocatableBody(
     if (fileOff + size > bytes.len) {
       code = 0;
     }
-    if (code == 5 && size != 0) {
+    if (code == 7 && size != 0) {
       foreignDebug = true;
     }
-    if (code >= 1 && code <= 4) {
+    if (code >= 1 && code <= 5) {
       const payload := subslice(bytes, fileOff, size);
       if (code == 1) {
         try debug.info.pushBytes(payload);
@@ -1248,8 +1264,10 @@ fn parseRelocatableBody(
         try debug.abbrev.pushBytes(payload);
       } else if (code == 3) {
         try debug.strings.pushBytes(payload);
-      } else {
+      } else if (code == 4) {
         try debug.line.pushBytes(payload);
+      } else {
+        try debug.ranges.pushBytes(payload);
       }
     }
     try debugCodes.push(code);
@@ -1332,8 +1350,9 @@ fn parseRelocatableBody(
     const shType := readU32Le(bytes, hdr + 4);
     if (shType == 4u64) {
       const targetSh := @cast<usize>(readU32Le(bytes, hdr + 44));
-      if (targetSh < shnum && (debugCodeSlice[targetSh] == 1 || debugCodeSlice[targetSh] == 4)) {
-        // Relocations of `.debug_info` and `.debug_line`: an address in one of the unit's
+      const targetCode := (targetSh < shnum) ? debugCodeSlice[targetSh] : 0;
+      if (targetCode == 1 || targetCode == 4 || targetCode == 5) {
+        // Relocations of info, line and range tables: an address in one of the unit's
         // sections, or an offset into one of its DWARF sections, each through a local symbol.
         const rOff := @cast<usize>(readU64Le(bytes, hdr + 24));
         const rSz := @cast<usize>(readU64Le(bytes, hdr + 32));
@@ -1364,17 +1383,19 @@ fn parseRelocatableBody(
               sSh = @cast<usize>(readU32Le(bytes, xOff));
             }
           }
+          // Never omit a frame table referenced from a retained section.
+          if (sSh < shnum && debugCodeSlice[sSh] == 6) { foreignDebug = true; }
           if ((bytes[sOff + 4] >> 4) != 0 || sRawSh >= 0xFF00u64 || sSh >= shnum) {
             continue;
           }
           const value := readU64Le(bytes, sOff + 8) + @cast<u64>(readI64Le(bytes, eOff + 16));
           const inUnit := secMapSlice[sSh] != USIZE_MAX;
           const code := debugCodeSlice[sSh];
-          if (!inUnit && (code < 1 || code > 4)) {
+          if (!inUnit && (code < 1 || code > 5)) {
             continue;
           }
           try debug.relocs.push(DebugReloc {
-            .within = debugSectionOf(debugCodeSlice[targetSh]),
+            .within = debugSectionOf(targetCode),
             .offset = readU64Le(bytes, eOff),
             .width = (rType == 1u64) ? 8 : 4,
             .inUnitSection = inUnit,
@@ -1426,6 +1447,7 @@ fn parseRelocatableBody(
                   .relType = rType,
                   .addend = rAddend,
                   .targetLocal = true,
+                  .previousSymbol = 0,
                   .localSection = secMapSlice[sSh],
                   .localOffset = sVal,
                   .symbol = ByteBuf.new(a),
@@ -1439,6 +1461,7 @@ fn parseRelocatableBody(
                 .relType = rType,
                 .addend = rAddend,
                 .targetLocal = false,
+                .previousSymbol = 0,
                 .localSection = 0,
                 .localOffset = 0u64,
                 .symbol = try ByteBuf.fromSlice(a, symName),
@@ -1453,7 +1476,7 @@ fn parseRelocatableBody(
     s = s + 1;
   }
 
-  // Only DWARF v4 in exactly the four sections: anything else would be carried in part.
+  // Only carry DWARF v4 tables whose referenced sections are supported.
   const dropDebug := foreignDebug || debug.info.len() < 11 || readU16Le(debug.info.asBytes(), 4) != 4u64;
   if (dropDebug) {
     debug = DebugInput.none(a);
@@ -2173,6 +2196,7 @@ pub fn startupUnit(a: AllocRef, includeEntry: bool) -> Result<InputUnit, AllocEr
     .relType = r64(),
     .addend = 0,
     .targetLocal = false,
+    .previousSymbol = 0,
     .localSection = 0,
     .localOffset = 0u64,
     .symbol = try ByteBuf.fromStr(a, "__dso_handle"),
@@ -2199,6 +2223,7 @@ pub fn startupUnit(a: AllocRef, includeEntry: bool) -> Result<InputUnit, AllocEr
       .relType = rPc32(),
       .addend = -4,
       .targetLocal = false,
+      .previousSymbol = 0,
       .localSection = 0,
       .localOffset = 0u64,
       .symbol = try ByteBuf.fromStr(a, "__init_array_start"),
@@ -2209,6 +2234,7 @@ pub fn startupUnit(a: AllocRef, includeEntry: bool) -> Result<InputUnit, AllocEr
       .relType = rPc32(),
       .addend = -4,
       .targetLocal = false,
+      .previousSymbol = 0,
       .localSection = 0,
       .localOffset = 0u64,
       .symbol = try ByteBuf.fromStr(a, "__init_array_end"),
@@ -2273,6 +2299,7 @@ pub fn startupUnit(a: AllocRef, includeEntry: bool) -> Result<InputUnit, AllocEr
       .relType = rPc32(),
       .addend = -4,
       .targetLocal = true,
+      .previousSymbol = 0,
       .localSection = 0,
       .localOffset = initOff,
       .symbol = ByteBuf.new(a),
@@ -2284,6 +2311,7 @@ pub fn startupUnit(a: AllocRef, includeEntry: bool) -> Result<InputUnit, AllocEr
       .relType = rPc32(),
       .addend = -4,
       .targetLocal = false,
+      .previousSymbol = 0,
       .localSection = 0,
       .localOffset = 0u64,
       .symbol = try ByteBuf.fromStr(a, "main"),
@@ -2298,6 +2326,7 @@ pub fn startupUnit(a: AllocRef, includeEntry: bool) -> Result<InputUnit, AllocEr
       .relType = rGotPcRel(),
       .addend = -4,
       .targetLocal = false,
+      .previousSymbol = 0,
       .localSection = 0,
       .localOffset = 0u64,
       .symbol = try ByteBuf.fromStr(a, "__libc_start_main"),
@@ -2367,6 +2396,7 @@ fn libraryHelperUnit(a: AllocRef, name: &[u8]) -> Result<Option<InputUnit>, Allo
       .relType = rPlt32(),
       .addend = listed[at].addend,
       .targetLocal = false,
+      .previousSymbol = 0,
       .localSection = 0,
       .localOffset = 0u64,
       .symbol = try ByteBuf.fromSlice(a, targets[listed[at].target].asBytes()),
@@ -2425,6 +2455,7 @@ pub fn nonsharedHelperUnit(a: AllocRef, name: &[u8]) -> Result<Option<InputUnit>
       .relType = rPc32(),
       .addend = -4,
       .targetLocal = false,
+      .previousSymbol = 0,
       .localSection = 0,
       .localOffset = 0u64,
       .symbol = try ByteBuf.fromStr(a, "__dso_handle"),
@@ -2438,6 +2469,7 @@ pub fn nonsharedHelperUnit(a: AllocRef, name: &[u8]) -> Result<Option<InputUnit>
       .relType = rPc32(),
       .addend = -4,
       .targetLocal = false,
+      .previousSymbol = 0,
       .localSection = 0,
       .localOffset = 0u64,
       .symbol = try ByteBuf.fromStr(a, "__dso_handle"),
@@ -2451,6 +2483,7 @@ pub fn nonsharedHelperUnit(a: AllocRef, name: &[u8]) -> Result<Option<InputUnit>
       .relType = rPc32(),
       .addend = -4,
       .targetLocal = false,
+      .previousSymbol = 0,
       .localSection = 0,
       .localOffset = 0u64,
       .symbol = try ByteBuf.fromStr(a, "__dso_handle"),
@@ -2465,6 +2498,7 @@ pub fn nonsharedHelperUnit(a: AllocRef, name: &[u8]) -> Result<Option<InputUnit>
     .relType = rPlt32(),
     .addend = -4,
     .targetLocal = false,
+    .previousSymbol = 0,
     .localSection = 0,
     .localOffset = 0u64,
     .symbol = try ByteBuf.fromSlice(a, target),

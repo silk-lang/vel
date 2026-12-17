@@ -21,6 +21,7 @@ import c.standard { CStandard, LanguageMode }
 import c.target_link as TL
 import c.target_link { LinkOutcome, TargetTools }
 import driver.host_rename { publishExecutable }
+import driver.worker_group { WorkerContext, runWorkers }
 import driver.worker_stack { PARSER_STACK_BYTES }
 import driver.codegen_cache as codegen_cache
 import driver.native_link_input as NLI
@@ -1180,6 +1181,7 @@ fn runLlvmBackend<'a>(
         }
         debug = try LLVM.debugInfo(
           a,
+          target,
           merged.asBytes(),
           files.asSlice(),
           build.workingDir,
@@ -1286,6 +1288,7 @@ fn runLlvmBackend<'a>(
         }
         debug = try LLVM.debugInfo(
           a,
+          target,
           fragSlice[k].asBytes(),
           files.asSlice(),
           build.workingDir,
@@ -3515,9 +3518,17 @@ fn probeModule(b: BuildCtx, node: &ModuleNode, cacheable: bool, mods: &mut Modul
     // separately on the actual operations imported by this backend.
     if (CU.importScalarOps(b.cfg, b.target) && (!edges[ei].isCImport || b.cfg.mixedLink)) {
       const dep := @cast<usize>(edges[ei].targetModuleId);
-      if (try ensureInterfaceLoaded(a, mods, persist, dep)) {
-        const iface := &mods.ifaces.asSlice()[dep];
-        if (iface.scalarLeaves.len() != 0 || iface.inlineBodies.len() != 0) { try hashes.push(iface.scalarDigest()); }
+      indexed := false;
+      if (dep < mods.velModCount && !mods.ifaceLoaded.asSlice()[dep]) {
+        if let .Some(raw) = persist.tryGetVelInterfaceRaw(mods.ifaceKeys.asSlice()[dep]) {
+          indexed = try MI.appendCachedScalarDigest(raw, &mut hashes);
+        }
+      }
+      if (indexed || (try ensureInterfaceLoaded(a, mods, persist, dep))) {
+        if (!indexed) {
+          const iface := &mods.ifaces.asSlice()[dep];
+          if (iface.scalarLeaves.len() != 0 || iface.inlineBodies.len() != 0) { try hashes.push(iface.scalarDigest()); }
+        }
         if (b.cfg.backend == CU.UnitBackend.Wasm) {
           try hashes.push(ContentHash.of(wasmRecords(mods, dep)));
         }
@@ -4346,6 +4357,87 @@ fn linkDirectStream(
   return .Ok(CcOutcome { .status = 0, .output = ByteBuf.new(a), .errors = errors });
 }
 
+// Cached units are independent until the final link. Decode them into their
+// existing module slots, then consume them in the same topological order.
+struct DecodeQueue {
+  next: AtomicUsize,
+  count: usize,
+  cache: *const PersistCache,
+  target: *const CTarget,
+  alloc: SyncAllocRef,
+  hits: *const bool,
+  debugPositions: *const usize,
+  keys: *const Key128,
+  units: *CompiledUnit,
+  ready: *bool,
+};
+
+fn decodeCachedUnits(worker: WorkerContext) -> bool {
+  unsafe {
+    q := &*@cast<*const DecodeQueue>(worker.context);
+    const a := q.alloc.asAllocRef();
+    while (true) {
+      const i := q.next.fetchAdd(1, Ordering.Relaxed);
+      if (i >= q.count) { break; }
+      if (!q.hits[i]) { continue; }
+      fragment := match (*q.cache).tryLoadVelFragmentView(a, q.keys[i]) {
+        .Ok(v) => v,
+        .Err(_) => { return false; },
+      };
+      if let .Some(view) = fragment {
+        unit := match CU.compiledUnitFromVelCache(a, &view, &*q.target) {
+          .Ok(v) => v,
+          .Err(_) => { return false; },
+        };
+        if (q.debugPositions != nullptr) {
+          match CU.prepareDebugUnit(a, &mut unit, q.debugPositions[i]) {
+            .Ok(_) => {},
+            .Err(_) => { return false; },
+          };
+        }
+        _ := replace(&mut q.units[i], unit);
+        q.ready[i] = true;
+      }
+    }
+  }
+  return true;
+}
+
+fn decodeForLink(b: BuildCtx, order: &[u32], mods: &mut Modules, persist: &PersistCache) -> Result<Vec<bool>, AllocError> {
+  const count := mods.velModCount;
+  if (b.cfg.stagesSsa() || count < 16 || b.opts.jobs == 1) { return .Ok(Vec<bool>.new(b.alloc)); }
+  hits := mods.cachedHit.asSlice();
+  n := 0usize;
+  for (i: usize = 0; i < count; i++) {
+    if (hits[i]) { n++; }
+  }
+  if (n < 16) { return .Ok(Vec<bool>.new(b.alloc)); }
+  ready := try Vec<bool>.zeroed(b.alloc, count);
+  // The merged ELF image uses the position in link order as its local
+  // symbol prefix. Object files retain their original unqualified names.
+  positions := Vec<usize>.new(b.alloc);
+  if (b.cfg.emitDebug && b.opts.action == CcAction.Link && b.target.id() == TargetId.X8664UnknownLinuxGnu
+    && order.len == count) {
+    positions = try Vec<usize>.zeroed(b.alloc, count);
+    for (pos := 0usize; pos < order.len; pos++) {
+      positions.asMutSlice()[@cast<usize>(order[pos])] = pos;
+    }
+  }
+  // Only immutable cache mappings and keys are shared. Each worker writes
+  // a unique pair of slots. No vector can move before runWorkers joins.
+  unsafe {
+    queue := DecodeQueue {
+      .next = AtomicUsize.new(0), .count = count,
+      .cache = persist, .target = b.target, .alloc = b.workerAlloc,
+      .hits = hits.ptr, .keys = mods.fragmentKeys.asSlice().ptr,
+      .debugPositions = positions.isEmpty() ? nullptr : positions.asSlice().ptr,
+      .units = mods.velUnits.asMutSlice().ptr, .ready = ready.asMutSlice().ptr,
+    };
+    try runWorkers(b.alloc, { .context = @cast<*const void>(&queue) }, &decodeCachedUnits, n, defaultWorkerCount(b.opts));
+  }
+  return .Ok(ready);
+}
+
 fn hydrateModulesForLink(
   b: BuildCtx,
   graph: &ModuleGraph,
@@ -4359,6 +4451,7 @@ fn hydrateModulesForLink(
   const a := b.alloc;
   const opts := b.opts;
   order := graph.topoOrder.asSlice();
+  ready := try decodeForLink(b, order, mods, persist);
   nodes := graph.modules.asSlice();
   oi: usize = 0;
   while (oi < order.len) {
@@ -4387,7 +4480,9 @@ fn hydrateModulesForLink(
         }
         try units.push(cu);
       } else {
-        if let .Some(fragment) = try persist.tryLoadVelFragmentView(a, fk) {
+        if (!ready.isEmpty() && ready.asSlice()[mu]) {
+          try units.push(replace(&mut mods.velUnits.asMutSlice()[mu], CompiledUnit.empty(a)));
+        } else if let .Some(fragment) = try persist.tryLoadVelFragmentView(a, fk) {
           cu := try CU.compiledUnitFromVelCache(a, &fragment, b.target);
           try units.push(cu);
         } else {
@@ -4633,6 +4728,9 @@ fn noOpKey(b: BuildCtx, entry: &[u8], stdlib: &[u8], output: &[u8], tools: &CcTo
   };
   flags := ContentHash.stream();
   flags.appendWord(@cast<u64>(opts.lto), 4);
+  if (b.cfg.backend == CU.UnitBackend.Llvm && opts.debugLevel > 0 && b.target.id() == TargetId.X8664UnknownLinuxGnu) {
+    flags.appendStr("llvm-dwarf4");
+  }
   // A no-op hit bypasses fragment lookup. Keep target features and
   // optimizer revisions in both keys, including upgrades in place.
   if (b.cfg.backend == CU.UnitBackend.Wasm || b.cfg.backend == CU.UnitBackend.Direct) {
@@ -5081,7 +5179,11 @@ fn runVelCompileCommand(
   semanticFlags.appendWord(flags.low, 8);
   semanticFlags.appendWord(@cast<u64>(opts.optLevel), 4);
   semanticFlags.appendByte(hosted ? 1 : 0);
-  semanticFlags.appendStr("aggregate-lowering-v20");
+  semanticFlags.appendStr("aggregate-lowering-v35");
+  if (useLlvm && (level == Level.O2 || level == Level.O3)) {
+    semanticFlags.appendStr("llvm-state-inline-v2");
+  }
+  if (cfg.emitDebug && !useLlvm) { semanticFlags.appendStr("dwarf-lines-v2"); }
   semanticFlags.appendByte(opts.strictUnsafe ? 1 : 0);
   semanticFlags.appendByte(opts.isTestBuild ? 1 : 0);
   i = 0;
@@ -5095,9 +5197,10 @@ fn runVelCompileCommand(
   }
   targetObj := target.target();
   // Older cached native units may contain body fragments with stale slice strides.
-  if (!useLlvm && target.id() == TargetId.X8664UnknownLinuxGnu) { semanticFlags.appendStr("x86-slice-layout-v3"); }
+  if (!useLlvm && target.id() == TargetId.X8664UnknownLinuxGnu) { semanticFlags.appendStr("x86-live-registers-v2"); }
+  if (!useLlvm && level.isSpeed() && target.id() == TargetId.X8664UnknownLinuxGnu) { semanticFlags.appendStr("x86-field-guards-v1"); }
   if (CU.importScalarOps(&cfg, target)) {
-    semanticFlags.appendStr(level == Level.O2 ? (useLlvm ? "llvm-guards-inline-v1" : "x86-guards-v1")
+    semanticFlags.appendStr(level == Level.O2 ? (useLlvm ? "llvm-guards-inline-v1" : "x86-guards-v2")
       : useLlvm ? "llvm-inline-bodies-v1" : wasm ? "scalar-leaves-v1"
       : target.id() == TargetId.Aarch64AppleDarwin ? "neon-inline-bodies-v1" : "x86-inline-bodies-v3");
   }

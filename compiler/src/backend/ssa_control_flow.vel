@@ -5172,6 +5172,120 @@ fn fallthroughScore(
   return score;
 }
 
+// A wide expression with many distinct FP inputs can spill the loaded
+// operands before the first multiply. Reload the same nonvolatile bytes
+// at later uses so x86 can fold them into scalar arithmetic. Only split
+// when all uses are accounted for along a short, read-only path.
+fn splitFloatLoad(f: &mut SsaFunction, graph: &SsaGraph, id: usize, pos: usize, uses: usize) -> Result<usize, AllocError> {
+  const load := f.instruction(id);
+  const x := load.result;
+  const src := f.operandsOf(id)[0];
+  blk := load.block;
+  cursor := pos + 1;
+  steps := 0usize;
+  consumers: [4]usize = {};
+  slots: [4]usize = {};
+  positions: [4]usize = {};
+  count := 0usize;
+  for (depth := 0usize; depth < 8; depth++) {
+    const ids := f.block(blk).instructions.asSlice();
+    while (cursor < ids.len) {
+      const current := ids[cursor];
+      cursor++;
+      steps++;
+      if (steps > 128) { return .Ok(0); }
+      const inst := f.instructionRef(current);
+      if (inst.removed) { continue; }
+      match inst.operation {
+        Operation.Load { isVolatile, .. } => { if (isVolatile) { return .Ok(0); } },
+        Operation.Binary { .. } | Operation.Negate | Operation.Compare { .. }
+        | Operation.Select | Operation.Index | Operation.Offset { .. } | Operation.Cast { .. } => {},
+        _ => { return .Ok(0); },
+      }
+      const args := f.operandsOfInst(inst);
+      for (j := 0usize; j < args.len; j++) {
+        if (args[j] != x) { continue; }
+        if let Operation.Binary { operation } = inst.operation {
+          if (operation != Binary.Add && operation != Binary.Mul && operation != Binary.Sub) { return .Ok(0); }
+        } else { return .Ok(0); }
+        if (count != 0 && consumers[count - 1] == current) { return .Ok(0); }
+        positions[count] = cursor - 1;
+        consumers[count] = current;
+        slots[count] = j;
+        count++;
+        if (count == uses) { break; }
+      }
+      if (count == uses) { break; }
+    }
+    if (count == uses) { break; }
+    if (count == 0) { return .Ok(0); }
+    // Every path to a later use must pass these checks. Do not follow
+    // joins or backedges, and keep the first use in the original block.
+    const edges := f.block(blk).edges.asSlice();
+    next := ~0usize;
+    for (j := 0usize; j < edges.len; j++) {
+      const to := edges[j].block;
+      if (graph.predecessorsOf(to).len != 1 || graph.orderOf(to) <= graph.orderOf(blk)) { continue; }
+      if (next != ~0usize) { return .Ok(0); }
+      next = to;
+    }
+    if (next == ~0usize) { return .Ok(0); }
+    blk = next;
+    cursor = 0;
+  }
+  if (count != uses) { return .Ok(0); }
+  // Keep the original load for the first use, including any fault.
+  // Insert backwards to keep all recorded instruction positions valid.
+  i := count;
+  while (i > 1) {
+    i--;
+    const use := consumers[i];
+    const block := f.instructionRef(use).block;
+    const copy := try insert1(f, block, positions[i], load.operation, load.kind, src, load.place);
+    f.setOperand(use, slots[i], copy);
+  }
+  return .Ok(count - 1);
+}
+
+/// Relieve XMM register pressure in scalar double-precision products.
+/// The block and use limits bound code growth and the path searches.
+pub fn splitFloatLoads(f: &mut SsaFunction, graph: &SsaGraph) -> Result<bool, AllocError> {
+  if (f.strictFloat || f.hasIndirectBranch() || f.hasReturnsTwice()) { return .Ok(false); }
+  uses := Vec<usize>.new(f.allocator());
+  changed := 0usize;
+  const limit := f.instructionCount();
+  for (b := 0usize; b < f.blockCount(); b++) {
+    const ids := f.block(b).instructions.asSlice();
+    if (ids.len < 16 || ids.len > 128 || !graph.reaches(b)) { continue; }
+    inputs := 0usize;
+    products := 0usize;
+    for (j := 0usize; j < ids.len; j++) {
+      const inst := f.instructionRef(ids[j]);
+      if (inst.removed || !inst.kind.equals(Kind.floating(64))) { continue; }
+      if let Operation.Load { isVolatile, .. } = inst.operation { if (!isVolatile) { inputs++; } }
+      if let Operation.Binary { operation } = inst.operation { if (operation == Binary.Mul) { products++; } }
+    }
+    if (inputs < 6 || products < 6 || inputs + products < 16) { continue; }
+    if (uses.isEmpty()) { uses = try f.liveUseCounts(); }
+    i := 0usize;
+    while (i < f.block(b).instructions.len()) {
+      const id := f.block(b).instructions.asSlice()[i];
+      const inst := f.instructionRef(id);
+      if (id < limit && !inst.removed && inst.kind.equals(Kind.floating(64))) {
+        if let Operation.Load { isVolatile, .. } = inst.operation {
+          const n := uses.asSlice()[@cast<usize>(inst.result)];
+          if (!isVolatile && n >= 2 && n <= 4 && changed + n - 1 <= 32) {
+            changed += try splitFloatLoad(f, graph, id, i, n);
+            if (changed >= 32) { return .Ok(true); }
+          }
+        }
+      }
+      i++;
+    }
+  }
+  return .Ok(changed != 0);
+}
+
 /// Loop-aware hot-fallthrough block layout: keeps entry block `0` fixed, places each natural
 /// loop's body blocks contiguously right after its header (preferring hot in-loop fallthroughs),
 /// and sinks loop-exit and cold `Trap`/`Unreachable` blocks out-of-line after the loop.
@@ -6715,4 +6829,39 @@ test "ssa_control_flow collapseGuardedRotates, sinkOffsets, and splitSelectChain
   testing.expectTrue(testing.expectOk(splitSelectChains(&mut h)));
   testing.expectTrue(h.blockCount() > 1usize);
   testing.expectNone(testing.expectOk(verify.check(a, &h)));
+}
+
+test "ssa_control_flow splits repeated float loads only along read-only paths" {
+  a := testing.testAlloc();
+  const k := Kind.floating(64);
+  for (mode := 0usize; mode < 6; mode++) {
+    f := testing.expectOk(SsaFunction.make(a, "reload", 64));
+    f.setResult(k);
+    f.setStrictFloat(mode == 5);
+    const ptr := testing.expectOk(f.argument(Kind.address(64)));
+    const factor := testing.expectOk(f.argument(k));
+    const entry := testing.expectOk(f.newBlock());
+    const next := testing.expectOk(f.newBlock());
+    f.startBlock(entry);
+    const x := mode == 1 ? testing.expectOk(f.loadVolatile(k, ptr, 0, 8)) : testing.expectOk(f.load(k, ptr, 0, 8));
+    sum := testing.expectOk(f.binary(Binary.Mul, x, factor));
+    for (i := 1usize; i < 8; i++) {
+      const field := testing.expectOk(f.load(k, ptr, @cast<u64>(i) * 8, 8));
+      const prod := testing.expectOk(f.binary(Binary.Mul, field, factor));
+      sum = testing.expectOk(f.binary(Binary.Add, sum, prod));
+    }
+    if (mode == 2) { _ := testing.expectOk(f.store(factor, ptr, 0, 8)); }
+    if (mode == 3) { _ := testing.expectOk(f.call("mutate", emptyU64(), Kind.unit())); }
+    if (mode == 4) { _ := testing.expectOk(f.loadVolatile(k, ptr, 8, 8)); }
+    _ := testing.expectOk(f.jumpWith(next, emptyU64()));
+    f.startBlock(next);
+    const out := testing.expectOk(f.binary(Binary.Mul, x, sum));
+    _ := testing.expectOk(f.ret(out));
+    _ := testing.expectOk(f.finish());
+    const graph := testing.expectOk(SsaGraph.of(a, &f));
+    const changed := testing.expectOk(splitFloatLoads(&mut f, &graph));
+    testing.expectTrue(changed == (mode == 0));
+    testing.expectTrue((f.operandsOf(f.producerOf(out))[0] != x) == (mode == 0));
+    testing.expectNone(testing.expectOk(verify.check(a, &f)));
+  }
 }

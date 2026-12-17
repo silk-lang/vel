@@ -21,6 +21,7 @@
 //!   origin.
 import backend.ssa_data { DataObject, DataPointer }
 import backend.ssa_function {
+  AbiExtension,
   AbiValueClass,
   Binary,
   Block,
@@ -110,6 +111,10 @@ pub struct InlineBudget {
   pub threshold: i64,
   /// Maximum cost for leaf callees writing to a small wrapper's local storage.
   pub localResultThreshold: i64,
+  /// Allow a loop to keep an updated object in registers across iterations.
+  pub loopStateThreshold: i64,
+  /// Maximum cost of a numeric helper whose aggregate arguments can be promoted.
+  pub numericThreshold: i64,
   /// Additional threshold bonus when the call lies inside a loop (can reach a back edge).
   pub loopBonus: i64,
   /// Threshold bonus per constant argument passed at the call site.
@@ -142,6 +147,8 @@ impl InlineBudget {
     return InlineBudget {
       .threshold = 80,
       .localResultThreshold = 0,
+      .loopStateThreshold = 0,
+      .numericThreshold = 0,
       .loopBonus = 60,
       .constantArgBonus = 12,
       .singleBlockBonus = 16,
@@ -168,6 +175,8 @@ impl InlineBudget {
     return InlineBudget {
       .threshold = 28,
       .localResultThreshold = 0,
+      .loopStateThreshold = 0,
+      .numericThreshold = 0,
       .loopBonus = 12,
       .constantArgBonus = 8,
       .singleBlockBonus = 10,
@@ -186,6 +195,8 @@ impl InlineBudget {
     return InlineBudget {
       .threshold = -1,
       .localResultThreshold = 0,
+      .loopStateThreshold = 0,
+      .numericThreshold = 0,
       .loopBonus = 0,
       .constantArgBonus = 0,
       .singleBlockBonus = 0,
@@ -205,6 +216,8 @@ impl InlineBudget {
     return InlineBudget {
       .threshold = 176,
       .localResultThreshold = 0,
+      .loopStateThreshold = 0,
+      .numericThreshold = 0,
       .loopBonus = 300,
       .constantArgBonus = 28,
       .singleBlockBonus = 48,
@@ -224,6 +237,8 @@ impl InlineBudget {
     return InlineBudget {
       .threshold = 112,
       .localResultThreshold = 0,
+      .loopStateThreshold = 0,
+      .numericThreshold = 0,
       .loopBonus = 72,
       .constantArgBonus = 20,
       .singleBlockBonus = 32,
@@ -1311,7 +1326,7 @@ fn computeColdBlocks(a: AllocRef, f: &SsaFunction, graph: &SsaGraph) -> Result<V
 
 // Computes per-block `inLoop[b]`: true when `b` belongs to a natural loop (can reach a back-edge
 // latch dominated by a header `h` that dominates `b`).
-fn computeLoopBlocks(a: AllocRef, f: &SsaFunction, graph: &SsaGraph) -> Result<Vec<bool>, AllocError> {
+pub fn computeLoopBlocks(a: AllocRef, f: &SsaFunction, graph: &SsaGraph) -> Result<Vec<bool>, AllocError> {
   inLoop := try Vec<bool>.zeroed(a, f.blockCount());
   if (!graph.hasBackEdge()) { return .Ok(inLoop); }
 
@@ -2626,6 +2641,222 @@ struct ModuleCallEval {
 
 fn calleeIsLeaf(callee: &SsaFunction) -> bool;
 
+// A numeric helper can pass one scalar on to another function while
+// keeping all its aggregate data local. Inlining the helper exposes the
+// byval copies to promotion. Leave the scalar call and its ABI intact.
+fn aggregateScalarCall(a: AllocRef, f: &SsaFunction) -> Result<bool, AllocError> {
+  if (!f.result.isFloat() || f.result.isVector() || !f.secondResultKind.isUnit()
+    || f.blockCount() > 32 || calleeByvalBytes(f) < 64) { return .Ok(false); }
+  const args := f.arguments.asSlice();
+  for (i := 0usize; i < args.len; i++) {
+    const k := f.kindOf(args[i]);
+    if (f.argumentAbi(i).byvalSize == 0 && (!k.isFloat() || k.isVector())) { return .Ok(false); }
+  }
+  seen := false;
+  for (i := 0usize; i < f.instructionCount(); i++) {
+    const inst := f.instructionRef(i);
+    if (inst.removed) { continue; }
+    if (inst.operation.isVolatile()) { return .Ok(false); }
+    match inst.operation {
+      // A frontend may already have lowered a scalar math call to an intrinsic.
+      Operation.SquareRoot => {
+        if (seen || !inst.kind.isFloat() || inst.kind.isVector()) { return .Ok(false); }
+        seen = true;
+      },
+      Operation.Call { fixed, returnsTwice, .. } => {
+        if (seen || fixed != NO_INDEX || returnsTwice || inst.resultCount() != 1
+          || !inst.kind.isFloat() || inst.kind.isVector()) { return .Ok(false); }
+        const ops := f.operandsOfInst(inst);
+        if (ops.len != 1 || !f.kindOf(ops[0]).equals(inst.kind)) { return .Ok(false); }
+        seen = true;
+      },
+      Operation.Load { .. } | Operation.Offset { .. } | Operation.CopyBytes { .. }
+      | Operation.SlotStart { .. } | Operation.SlotEnd { .. } | Operation.SlotAddress { .. } => {},
+      Operation.Store { .. } => {
+        if (f.kindOf(f.operandsOfInst(inst)[0]).isAddress()) { return .Ok(false); }
+      },
+      Operation.Binary { .. } | Operation.Negate | Operation.Compare { .. } | Operation.Select => {},
+      _ => { return .Ok(false); },
+    }
+  }
+  if (!seen) { return .Ok(false); }
+  const graph := try SsaGraph.withoutChildren(a, f);
+  return .Ok(!graph.hasBackEdge());
+}
+
+// A guard followed by a write often checks a capacity or other limit.
+// Exposing a constant operand can fold the check into the caller's update.
+fn guardedUpdate(caller: &SsaFunction, callee: &SsaFunction, instId: usize, callBlk: usize) -> bool {
+  const entry := callee.block(0);
+  if (entry.exit != BlockExit.Branch || entry.edges.len() != 2) { return false; }
+  hasReturn := false;
+  for (side := 0usize; side < 2; side++) {
+    arm := callee.block(entry.edges.at(side).block);
+    if (arm.exit == BlockExit.Return && arm.instructions.len() == 0) { hasReturn = true; }
+  }
+  if (!hasReturn) { return false; }
+  after := false;
+  const ids := caller.block(callBlk).instructions.asSlice();
+  for (i := 0usize; i < ids.len; i++) {
+    if (ids[i] == instId) {
+      after = true;
+      continue;
+    }
+    if (!after) { continue; }
+    if let Operation.Store { .. } = caller.instructionRef(ids[i]).operation { return true; }
+  }
+  return false;
+}
+
+// A caller passing the same object and an increment of one of its
+// fields exposes the old value to the callee after inlining. This can
+// also happen on a cycle with multiple entries and no natural header.
+fn fieldUpdate(f: &SsaFunction, object: u64, input: u64) -> bool {
+  value := input;
+  arithmetic := false;
+  for (i := 0usize; i < 6; i++) {
+    const id := f.producerOf(value);
+    if (id == NO_INDEX) { return false; }
+    const args := f.operandsOf(id);
+    match f.instructionRef(id).operation {
+      Operation.Cast { operation } => {
+        if (operation != Cast.ZExt && operation != Cast.SExt && operation != Cast.Trunc) { return false; }
+      },
+      Operation.Binary { operation } => {
+        if ((operation != Binary.Add && operation != Binary.Sub) || !f.isBits(args[1])) { return false; }
+        arithmetic = true;
+      },
+      Operation.Load { isVolatile, .. } => {
+        if (!arithmetic || isVolatile) { return false; }
+        if (args[0] == object) { return true; }
+        const ptr := f.producerOf(args[0]);
+        if (ptr != NO_INDEX) {
+          if let Operation.Offset { .. } = f.instructionRef(ptr).operation {
+            return f.operandsOf(ptr)[0] == object;
+          }
+        }
+        return false;
+      },
+      _ => { return false; },
+    }
+    value = args[0];
+  }
+  return false;
+}
+
+// The previous direct call in this block updates the same object.
+// The next dispatch also borrows a small local slot. Inlining that
+// transition exposes the local state without copying every call site.
+fn sharedStateUpdate(f: &SsaFunction, previous: usize, instId: usize) -> bool {
+  const prior := f.instructionRef(previous);
+  if (prior.removed || !prior.kind.isUnit() || prior.block != f.instructionRef(instId).block) { return false; }
+  const args := f.operandsOf(previous);
+  const ops := f.operandsOf(instId);
+  if (args.len != 1 || ops.len != 2 || args[0] != ops[0] || !f.kindOf(ops[0]).isAddress()) { return false; }
+  const ptr := f.producerOf(ops[1]);
+  if (ptr != NO_INDEX) {
+    if let Operation.SlotAddress { slot } = f.instructionRef(ptr).operation { return f.slot(slot).size <= 8; }
+  }
+  return false;
+}
+
+// A large state update can begin with a single field comparison
+// followed by an empty return. Skip the call on that edge. On the other
+// edge restart the original function, repeating only a plain read.
+fn inlineFieldGuard(
+  a: AllocRef, items: &mut [InlineCandidate], callerIdx: usize, calleeIdx: usize,
+  instId: usize, symbol: &[u8], record: bool,
+) -> Result<bool, AllocError> {
+  const caller := &items[callerIdx].function;
+  callAbi := NO_INDEX;
+  if let Operation.Call { abi, .. } = caller.instructionRef(instId).operation {
+    callAbi = abi;
+  }
+  if (callAbi >= caller.callAbiCount()) { return .Ok(false); }
+  const spec := caller.callAbi(callAbi);
+  if (spec.callingConvention != CallingConvention.C || spec.parameterCount != 1
+    || spec.resultExtension != AbiExtension.None || spec.resultClass != AbiValueClass.Default
+    || caller.callParameterValueClass(callAbi, 0) != AbiValueClass.Default) { return .Ok(false); }
+  const f := &items[calleeIdx].function;
+  const args := f.arguments.asSlice();
+  if (f.addressBits != 64 || f.callingConvention != CallingConvention.C || f.strictFloat
+    || f.resultExtension != AbiExtension.None || f.resultClass != AbiValueClass.Default
+    || args.len != 1 || !f.kindOf(args[0]).isAddress() || !f.result.isUnit()
+    || !f.secondResultKind.isUnit() || !f.thirdResultKind.isUnit() || !f.fourthResultKind.isUnit()
+    || f.blockCount() < 4 || f.block(0).exit != BlockExit.Branch) { return .Ok(false); }
+  if (f.argumentValueClass(0) != AbiValueClass.Default) { return .Ok(false); }
+  for (i := 0usize; i < 2; i++) {
+    const abi := i == 0 ? f.argumentAbi(0) : caller.callParameterAbisOf(callAbi)[0];
+    if (abi.extension != AbiExtension.None || abi.byvalSize != 0 || abi.byvalAlignment != 0
+      || abi.sret || abi.groupRemaining != 0 || abi.stackAlignment != 0) { return .Ok(false); }
+  }
+  const entry := f.block(0);
+  const edges := entry.edges.asSlice();
+  const ids := entry.instructions.asSlice();
+  if (ids.len < 2 || ids.len > 4) { return .Ok(false); }
+  const side := f.block(edges[0].block).exit == BlockExit.Return ? 0usize : 1usize;
+  const leaf := f.block(edges[side].block);
+  if (leaf.exit != BlockExit.Return || !leaf.instructions.isEmpty() || !leaf.parameters.isEmpty()
+    || leaf.value != none() || !edges[side].arguments.isEmpty()) { return .Ok(false); }
+  const cmp := f.instructionRef(ids[ids.len - 1]);
+  const prev := f.instructionRef(ids[ids.len - 2]);
+  ext := false;
+  if let Operation.Cast { operation } = prev.operation {
+    if (operation != Cast.ZExt || ids.len < 3 || !prev.kind.isInteger() || prev.kind.bits > 64 || prev.kind.isVector()) { return .Ok(false); }
+    ext = true;
+  }
+  const loc := ids.len - (ext ? 3usize : 2usize);
+  if (loc > 1) { return .Ok(false); }
+  const read := f.instructionRef(ids[loc]);
+  if (ext && f.operandsOfInst(prev)[0] != read.result) { return .Ok(false); }
+  if (cmp.removed || prev.removed || read.removed || cmp.result != entry.value || !read.kind.isInteger()
+    || read.kind.isVector() || read.kind.bits > 64) { return .Ok(false); }
+  if let Operation.Compare { predicate } = cmp.operation {
+    if (predicate != Predicate.Eq && predicate != Predicate.Ne) { return .Ok(false); }
+    const ops := f.operandsOfInst(cmp);
+    if (ops[0] != prev.result || !f.isBits(ops[1])) { return .Ok(false); }
+    if let Operation.Load { offset, alignment, isVolatile } = read.operation {
+      if (isVolatile) { return .Ok(false); }
+      const base := f.operandsOfInst(read)[0];
+      disp := 0u64;
+      if (loc == 1) {
+        const addr := f.instructionRef(ids[0]);
+        if (addr.removed || base != addr.result) { return .Ok(false); }
+        if let Operation.Offset { offset: extra } = addr.operation {
+          if (f.operandsOfInst(addr)[0] != args[0]) { return .Ok(false); }
+          disp = extra;
+        } else { return .Ok(false); }
+      } else if (base != args[0]) { return .Ok(false); }
+      dst := try SsaFunction.make(a, symbol, 64);
+      _ := try dst.setFeatures(f.targetFeatures());
+      dst.setCallingConvention(CallingConvention.C, false, AbiExtension.None);
+      const obj := try dst.argument(Kind.address(64));
+      const first := try dst.newBlock();
+      const skip := try dst.newBlock();
+      const slow := try dst.newBlock();
+      dst.startBlock(first);
+      const addr := disp == 0 ? obj : try dst.offset(obj, disp);
+      const val := try dst.load(read.kind, addr, offset, alignment);
+      const wide := ext ? try dst.cast(Cast.ZExt, val, prev.kind) : val;
+      const rhs := try dst.exactConstant(prev.kind, f.constantOf(ops[1]).low, 0);
+      const test := try dst.compare(predicate, wide, rhs);
+      _ := try dst.branchIf(test, side == 0 ? skip : slow, side == 0 ? slow : skip);
+      dst.startBlock(skip);
+      _ := try dst.ret(none());
+      dst.startBlock(slow);
+      params: [1]u64 = { obj };
+      const fallback := try copyCallAbi(a, &mut dst, caller, callAbi);
+      _ := try dst.callWithAbi(symbol, params[..], Kind.unit(), Kind.unit(), fallback);
+      _ := try dst.ret(none());
+      _ := try dst.finish();
+      const traps := TrapOriginTable.empty(a);
+      dest := &mut items[callerIdx];
+      return inlineSingleCall(a, &mut dest.function, &mut dest.trapOrigins, instId, &dst, &traps, record);
+    }
+  }
+  return .Ok(false);
+}
+
 fn evaluateModuleCallSite(
   candidates: &[InlineCandidate],
   sccSnapshots: &[SsaFunction],
@@ -2695,6 +2926,20 @@ fn evaluateModuleCallSite(
     }
     if (callBlk < loopBlocks.len && loopBlocks[callBlk]) {
       thresh = thresh + budget.loopBonus;
+      // Expose loop state to scalar replacement in the caller. Allow a larger
+      // private leaf when it takes a local slot, or a smaller update with a
+      // changing integer argument. Keep the existing caller and stack limits.
+      if (cost > thresh && cost <= budget.loopStateThreshold && !sameScc
+        && !addrTaken[calleeIdx] && callSiteCounts[calleeIdx] <= 3 && calleeRef.result.isUnit()) {
+        const args := callerRef.operandsOf(instId);
+        if (args.len >= 2 && callerRef.kindOf(args[0]).isAddress()) {
+          const update := cost <= 512 && args.len == 2 && callerRef.kindOf(args[1]).isInteger()
+          && !callerRef.isConstant(args[1]);
+          if (update || (candidates[calleeIdx].internal && hasSlotAddressOperand(callerRef, instId) && calleeIsLeaf(calleeRef))) {
+            thresh = cost;
+          }
+        }
+      }
       // On native Direct, an indirect result plus six more arguments
       // can force stack arguments on every iteration. Inline bounded
       // local helpers so promotion can also remove the result slot.
@@ -2734,6 +2979,20 @@ fn evaluateModuleCallSite(
       if (callerRef.isConstant(ops[oi])) { constants++; }
     }
     thresh += @cast<i64>(constants) * budget.constantArgBonus;
+    if (cost > thresh && cost <= budget.loopStateThreshold && cost <= 512
+      && !sameScc && !addrTaken[calleeIdx] && callSiteCounts[calleeIdx] == 1
+      && calleeRef.result.isUnit() && ops.len == 2 && callerRef.kindOf(ops[0]).isAddress()
+      && callerRef.kindOf(ops[1]).isInteger() && fieldUpdate(callerRef, ops[0], ops[1])) {
+      thresh = cost;
+    }
+    if (budget.smallCalleeInstructions != 0 && !sameScc && cost > thresh && cost <= 384
+      && constants > 0 && callerHeld <= 64 && calleeHeld <= budget.smallCalleeInstructions
+      && callerHeld + calleeHeld <= budget.maxCallerInstructions
+      && callSiteCounts[calleeIdx] <= 6 && calleeRef.result.isUnit()
+      && ops.len >= 2 && callerRef.kindOf(ops[0]).isAddress()
+      && calleeRef.blockCount() >= 3 && guardedUpdate(callerRef, calleeRef, instId, callBlk)) {
+      thresh = cost;
+    }
     // A tiny wrapper that fixes several arguments can eliminate branches
     // and capture constant addresses in a pointer-returning implementation.
     if (specializeNative && constants >= 2 && callerHeld <= 4 && !sameScc
@@ -2760,6 +3019,13 @@ fn evaluateModuleCallSite(
         thresh += 40;
       }
     }
+  }
+  // Expose aggregate copies in small numeric wrappers before LLVM units
+  // diverge. The caller and stack limits still apply.
+  if (cost > thresh && cost <= budget.numericThreshold && !sameScc
+    && callerRef.result.isFloat() && calleeRef.result.isFloat() && calleeByvalBytes(calleeRef) >= 48
+    && callerHeld <= 512 && calleeHeld <= 512 && callSiteCounts[calleeIdx] <= 3) {
+    thresh = cost;
   }
   // Small native wrappers often return selected fields in registers. The
   // nested result still uses a caller-owned slot, so inlining removes the
@@ -2818,6 +3084,20 @@ fn evaluateModuleCallSite(
       }
     }
   }
+  // The direct backend gets no later inliner. Extend the single-site
+  // discount for private state updates. Splicing a non-escaping helper
+  // at its only call removes its call boundary without copying the body.
+  if (budget.smallCalleeInstructions > 0 && callerRef.addressBits == 64 && !sameScc
+    && candidates[calleeIdx].internal && !addrTaken[calleeIdx] && callSiteCounts[calleeIdx] == 1
+    && cost > thresh && cost <= budget.alwaysThreshold && calleeHeld <= 2 * budget.smallCalleeInstructions
+    && calleeRef.result.isUnit() && calleeRef.arguments.len() == 2
+    && calleeRef.kindOf(calleeRef.arguments.asSlice()[1]).isInteger()
+    && calleeRef.blockCount() >= 4 && callerHeld + calleeHeld <= budget.maxCallerInstructions
+    && calleeRef.kindOf(calleeRef.arguments.asSlice()[0]).isAddress()
+    && !calleeUsesDynamicSlot(calleeRef)
+    && calleeStackBytes(calleeRef) + addedStackBytes <= budget.maxStackGrowthBytes) {
+    thresh = cost;
+  }
   // At a small number of local call sites, honor explicit inline hints
   // through the direct backend's existing small-callee size limit.
   if (specializeNative && calleeHint == InlineHint.Hint && !sameScc
@@ -2834,7 +3114,23 @@ fn evaluateModuleCallSite(
       && !sameScc && candidates[calleeIdx].internal && !addrTaken[calleeIdx] && callSiteCounts[calleeIdx] == 1
       && callBlk < loopBlocks.len && loopBlocks[callBlk] && calleeRef.arguments.len() >= 4
       && hasSlotAddressOperand(callerRef, instId) && calleeIsLeaf(calleeRef);
-    if (!hotLeaf) {
+    // Avoid repeatedly copying aggregates into a private leaf in a loop.
+    // Also cover a single local call forwarding a large argument list.
+    // Retain the normal caller, stack and forced-inline cost limits.
+    aggregateLeaf := false;
+    if (!hotLeaf && budget.smallCalleeInstructions > 0 && callerRef.addressBits == 64
+      && !sameScc && !addrTaken[calleeIdx] && calleeRef.result.isFloat() && !calleeRef.result.isVector()
+      && cost <= budget.alwaysThreshold && calleeHeld <= 512 && callerHeld + calleeHeld <= budget.maxCallerInstructions
+      && callSiteCounts[calleeIdx] <= 3) {
+      const inLoop := candidates[calleeIdx].internal && callBlk < loopBlocks.len && loopBlocks[callBlk];
+      // Include the non-loop sites of a small local leaf too. Otherwise
+      // the initial call keeps the aggregate in memory across the loop.
+      const smallLocal := candidates[calleeIdx].internal && calleeHeld <= 256;
+      const bytes := calleeByvalBytes(calleeRef);
+      aggregateLeaf = ((inLoop && bytes >= 48) || (smallLocal && bytes >= 64) || (callSiteCounts[calleeIdx] == 1 && bytes >= 96))
+      && calleeIsLeaf(calleeRef);
+    }
+    if (!hotLeaf && !aggregateLeaf) {
       return ModuleCallEval { .reason = DeclineReason.CostExceeded, .slotBytes = 0 };
     }
   }
@@ -3109,6 +3405,7 @@ pub fn inlineForBuild(
       const dispatch := nativeSpeed && !isCyclic && initialSize <= budget.smallCalleeInstructions * 2;
       pointerSplit := false;
       modeTrials: usize = 0;
+      stateSpliced := false;
       inlinedHere: usize = 0;
       depth: usize = 0;
 
@@ -3222,7 +3519,7 @@ pub fn inlineForBuild(
             loopBlocks = try computeLoopBlocks(a, caller, &graph);
             needGraph = false;
           }
-          const evalRes := evaluateModuleCallSite(
+          evalRes := evaluateModuleCallSite(
             candidates.asSlice(),
             sccSnapshots.asSlice(),
             addrTaken.asSlice(),
@@ -3242,13 +3539,62 @@ pub fn inlineForBuild(
             wrapper && !calleeInCycle && depth < 2 && inlinedHere < 2,
             localState && !calleeInCycle && depth < 2 && inlinedHere < 6
           );
+          // A single state transition at the original call depth may
+          // exceed the normal LLVM speed budget in a large dispatcher.
+          // Keep the full safety checks, stack limit and relative growth cap.
+          if (evalRes.reason == DeclineReason.CallerSizeCap && budget.loopStateThreshold > 0 && !stateSpliced
+            && depth == 0 && !sameScc && !calleeInCycle && !addrTaken.asSlice()[calleeIdx]
+            && candidates.asSlice()[calleeIdx].internal && callSiteCounts.asSlice()[calleeIdx] <= 4) {
+            const callee := &candidates.asSlice()[calleeIdx].function;
+            const caller := &candidates.asSlice()[callerIdx].function;
+            if (caller.addressBits == 64 && initialSize <= budget.maxCallerInstructions * 2
+              && callee.result.isUnit() && callee.block(0).exit == BlockExit.Switch
+              && callee.heldCount() <= initialSize / 3
+              && caller.heldCount() + callee.heldCount() <= initialSize + initialSize / 3
+              && ci > 0 && sharedStateUpdate(caller, callSlice[ci - 1], instId)
+              && estimateCalleeCost(callee) <= budget.alwaysThreshold * 3
+              && !calleeUsesDynamicSlot(callee)
+              && addedStackBytes + calleeStackBytes(callee) <= budget.maxStackGrowthBytes) {
+              stateSpliced = true;
+              evalRes = ModuleCallEval { .reason = DeclineReason.Inlined, .slotBytes = calleeStackBytes(callee) };
+            }
+          }
+          // Only retry cost rejections after all ordinary safety checks.
+          // Charge the full stack footprint even for a small callee.
+          if (evalRes.reason == DeclineReason.CostExceeded && budget.smallCalleeInstructions > 0
+            && depth == 0 && !sameScc && !calleeInCycle && !addrTaken.asSlice()[calleeIdx]
+            && callSiteCounts.asSlice()[calleeIdx] == 1) {
+            const callee := &candidates.asSlice()[calleeIdx].function;
+            const caller := &candidates.asSlice()[callerIdx].function;
+            if (caller.addressBits == 64 && callee.result.isFloat()
+              && callee.heldCount() <= budget.smallCalleeInstructions * 2
+              && caller.heldCount() + callee.heldCount() <= budget.maxCallerInstructions
+              && estimateCalleeCost(callee) <= budget.alwaysThreshold
+              && addedStackBytes + calleeStackBytes(callee) <= budget.maxStackGrowthBytes
+              && try aggregateScalarCall(a, callee)) {
+              evalRes = ModuleCallEval { .reason = DeclineReason.Inlined, .slotBytes = calleeStackBytes(callee) };
+            }
+          }
           const retry := (evalRes.reason == DeclineReason.CostExceeded || evalRes.reason == DeclineReason.CallerSizeCap)
           && dispatch && calleeHint == InlineHint.Always && !calleeInCycle && depth < 2 && modeTrials < 4
             && candidates.asSlice()[calleeIdx].internal
             && candidates.asSlice()[calleeIdx].trapOrigins.entries.len() == 0
             && canSpecializeModes(&candidates.asSlice()[callerIdx].function, instId,
             &candidates.asSlice()[calleeIdx].function, &budget, initialSize);
-          if (!retry && evalRes.reason != DeclineReason.Inlined) {
+          // Never copy a recursive body or inspect the current SCC.
+          // After the ordinary safety and cost checks, one short guard
+          // can share the single state-update allowance. The original
+          // call stays on the slow edge with its full ABI.
+          guard := false;
+          if (!retry && !stateSpliced && depth == 0
+            && !sameScc && calleeInCycle && budget.loopStateThreshold > 0 && !addrTaken.asSlice()[calleeIdx]
+            && (evalRes.reason == DeclineReason.CostExceeded || evalRes.reason == DeclineReason.CallerSizeCap)
+            && candidates.asSlice()[callerIdx].function.operandsOf(instId).len == 1) {
+            if (candidates.asSlice()[callerIdx].function.heldCount() + 6 <= budget.maxCallerInstructions) {
+              guard = try inlineFieldGuard(a, candidates.asMutSlice(), callerIdx, calleeIdx, instId, name, budget.recordTrapOrigins);
+            }
+          }
+          if (!retry && !guard && evalRes.reason != DeclineReason.Inlined) {
             if (nativeSpeed && depth == 0 && !pointerSplit && !sameScc && !calleeInCycle
               && evalRes.reason == DeclineReason.CostExceeded && candidates.asSlice()[calleeIdx].internal
               && !addrTaken.asSlice()[calleeIdx] && callBlk < loopBlocks.len() && loopBlocks.asSlice()[callBlk]
@@ -3270,7 +3616,11 @@ pub fn inlineForBuild(
 
           slotBytes := evalRes.slotBytes;
           spliced := false;
-          if (retry) {
+          if (guard) {
+            slotBytes = 0;
+            spliced = true;
+            stateSpliced = true;
+          } else if (retry) {
             // Retry specializes a nonrecursive callee. Only this path
             // rewrites its SSA before deciding whether to inline.
             calleeCopy := try cloneSsaFunction(a, &candidates.asSlice()[calleeIdx].function);
@@ -3317,7 +3667,7 @@ pub fn inlineForBuild(
             // and recursion can splice a different body.
             const callee := &candidates.asSlice()[calleeIdx].function;
             const added := callee.blockCount() + 1;
-            if (!retry && !sameScc && returnsThroughContinuation(callee)
+            if (!retry && !guard && !sameScc && returnsThroughContinuation(callee)
               && candidates.asSlice()[callerIdx].function.blockCount() == coldBlocks.len() + added) {
               const cold := coldBlocks.asSlice()[callBlk];
               const loop := loopBlocks.asSlice()[callBlk];

@@ -45,7 +45,7 @@ import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 
 // Forward declarations
-pub fn emitIncomingParams(em: &mut xst.Emitter, function: &SsaFunction) -> Result<bool, AllocError>;
+pub fn emitIncomingParams(em: &mut xst.Emitter, function: &SsaFunction, debugOffsets: &mut [i32]) -> Result<bool, AllocError>;
 pub fn emitGpLoad(em: &mut xst.Emitter, mem: X86Mem, kind: Kind, result: u64) -> Result<bool, AllocError>;
 pub fn emitLoad(em: &mut xst.Emitter, function: &SsaFunction, addrVal: u64, offset: u64, kind: Kind, result: u64) -> Result<bool, AllocError>;
 pub fn emitStore(em: &mut xst.Emitter, function: &SsaFunction, val: u64, addrVal: u64, offset: u64) -> Result<bool, AllocError>;
@@ -63,7 +63,7 @@ pub fn emitInlineAsm(em: &mut xst.Emitter, function: &SsaFunction, asmIdx: usize
 pub fn emitCall(em: &mut xst.Emitter, function: &SsaFunction, instIdx: usize, symbolIdx: usize, indirect: bool, fixed: usize, abiIdx: usize, inst: &Instruction, ops: &[u64], isTailCall: bool) -> Result<bool, AllocError>;
 fn storeReturnPiece(em: &mut xst.Emitter, kind: Kind, dstVal: u64, valueClass: AbiValueClass, gpRet: &mut usize, fpRet: &mut usize) -> Result<bool, AllocError>;
 
-pub fn emitIncomingParams(em: &mut xst.Emitter, function: &SsaFunction) -> Result<bool, AllocError> {
+pub fn emitIncomingParams(em: &mut xst.Emitter, function: &SsaFunction, debugOffsets: &mut [i32]) -> Result<bool, AllocError> {
   const argCount := function.arguments.len();
   gpMoves := Vec<xst.GpMove>.new(em.alloc);
   xmmMoves := Vec<xst.XmmMove>.new(em.alloc);
@@ -84,12 +84,25 @@ pub fn emitIncomingParams(em: &mut xst.Emitter, function: &SsaFunction) -> Resul
     if (abi.byvalSize > 0) {
       // `byval` aggregate lives on the caller's stack; the SSA argument is its address!
       const align: i32 = ((abi.byvalAlignment > 8) ? (@cast<i32>(abi.byvalAlignment)) : (8));
-      stackOff = xst.alignI32(stackOff, align);
+      // Align relative to the caller's argument area. The return
+      // address and saved frame pointer are below that area.
+      stackOff = 16 + xst.alignI32(stackOff - 16, align);
+      const slot := function.argumentDebugSlot(a);
+      if (slot < debugOffsets.len) { debugOffsets[slot] = stackOff; }
       if (homeReg != xf.regNone()) {
         try gpMoves.push(xst.GpMove {
           .srcKind = 4, .srcBytes = 8, .srcVal = 0, .srcReg = xf.regNone(), .srcOff = stackOff,
           .dstIsReg = true, .dstReg = homeReg, .dstOff = 0, .done = false,
         });
+      } else if (home != 0 && !em.frame.omitFramePointer && !em.frame.hasInlineAsm) {
+        // The private parameter already has an address relative to RBP.
+        // Expose this to the usual frame address folding paths, keeping
+        // the original spill space reserved by the allocator.
+        if (em.frame.valueSlotBase.len() == 0) {
+          em.frame.valueSlotBase = try Vec<i32>.zeroed(em.alloc, em.frame.valueOffsets.len());
+        }
+        em.frame.valueSlotBase.asMutSlice()[@cast<usize>(val)] = stackOff;
+        em.frame.valueOffsets.asMutSlice()[@cast<usize>(val)] = 0;
       } else if (home != 0) {
         _ := try enc.lea64(&mut em.code, enc.r11(), X86Mem.baseDisp(enc.rbp(), stackOff));
         _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(enc.rbp(), home), enc.r11());
@@ -218,7 +231,7 @@ pub fn emitIncomingParams(em: &mut xst.Emitter, function: &SsaFunction) -> Resul
       if (gpIdx < 6) {
         const srcReg := xst.sysvGpArg(gpIdx);
         if (a < 6 && (em.frame.cleanEntryArgs & (1u64 << @cast<u64>(a))) != 0) {
-          try enc.movRr32(&mut em.code, srcReg, srcReg);
+          try xval.normalizeInt(em, srcReg, kind.bits, false);
         }
         if (homeReg != xf.regNone()) {
           if (homeReg != srcReg) {
@@ -590,36 +603,11 @@ pub fn emitStore(em: &mut xst.Emitter, function: &SsaFunction, val: u64, addrVal
     return .Ok(true);
   }
   const bytes := kind.elementBytes();
-  if (xst.isFoldedPromotedByteRmw(em, val) && bytes == 1) {
-    const tProd := function.producerOf(val);
-    const binVal := function.operandsOf(tProd)[0];
-    const bProd := function.producerOf(binVal);
-    const bInst := function.instructionRef(bProd);
-    const bOps := function.operandsOf(bProd);
-    const aluOp := match bInst.operation {
-      Operation.Binary { operation } => match operation {
-        Binary.Add => Alu.Add,
-        Binary.Sub => Alu.Sub,
-        Binary.And => Alu.And,
-        Binary.Or => Alu.Or,
-        _ => Alu.Xor,
-      },
-      _ => Alu.Add,
-    };
-    const rhsVal := ((xst.isFoldedRmwInner(em, bOps[0])) ? (bOps[1]) : (bOps[0]));
-    if (function.isBits(rhsVal)) {
-      const mem := try xval.resolveAddrMem(em, function, addrVal, offset, enc.r11());
-      const imm8 := @cast<u8>(function.constantOf(rhsVal).low & 0xFF);
-      _ := try enc.aluMi8(&mut em.code, aluOp, mem, imm8);
-      return .Ok(true);
-    }
-    const srcReg := try xval.regOrLoad(em, function, rhsVal, enc.rax());
-    const mem := try xval.resolveAddrMem(em, function, addrVal, offset, enc.r11());
-    _ := try enc.aluMr8(&mut em.code, aluOp, mem, srcReg);
-    return .Ok(true);
-  }
-  if (xst.isFoldedRmwBin(em, val) && (bytes == 1 || bytes == 4 || bytes == 8)) {
-    const rProd := function.producerOf(val);
+  const promoted := (bytes == 1 || bytes == 2) && xst.isFoldedPromotedRmw(em, val);
+  if (promoted || (xst.isFoldedRmwBin(em, val) && (bytes == 1 || bytes == 2 || bytes == 4 || bytes == 8))) {
+    // All supported operations commute with truncation to the stored width.
+    const binVal := promoted ? function.operandsOf(function.producerOf(val))[0] : val;
+    const rProd := function.producerOf(binVal);
     const rInst := function.instructionRef(rProd);
     const rOps := function.operandsOf(rProd);
     const aluOp := match rInst.operation {
@@ -632,14 +620,21 @@ pub fn emitStore(em: &mut xst.Emitter, function: &SsaFunction, val: u64, addrVal
       },
       _ => Alu.Add,
     };
-    const rhsVal := ((xst.isFoldedRmwLoad(em, rOps[0])) ? (rOps[1]) : (rOps[0]));
+    const leftIsLoad := promoted ? xst.isFoldedRmwInner(em, rOps[0]) : xst.isFoldedRmwLoad(em, rOps[0]);
+    const rhsVal := leftIsLoad ? rOps[1] : rOps[0];
+    if (bytes == 2 && function.isBits(rhsVal)) {
+      const mem := try xval.resolveAddrMem(em, function, addrVal, offset, enc.r11());
+      const imm16 := @cast<i32>(@cast<i16>(function.constantOf(rhsVal).low));
+      _ := try enc.aluMi16(&mut em.code, aluOp, mem, imm16);
+      return .Ok(true);
+    }
     if (bytes == 1 && function.isBits(rhsVal)) {
       const mem := try xval.resolveAddrMem(em, function, addrVal, offset, enc.r11());
       const imm8 := @cast<u8>(function.constantOf(rhsVal).low & 0xFF);
       _ := try enc.aluMi8(&mut em.code, aluOp, mem, imm8);
       return .Ok(true);
     }
-    const imm := ((bytes != 1) ? (xst.constBitsImm32(function, rhsVal, kind.bits)) : (xst.Imm32 { .ok = false, .value = 0 }));
+    const imm := ((bytes >= 4) ? (xst.constBitsImm32(function, rhsVal, kind.bits)) : (xst.Imm32 { .ok = false, .value = 0 }));
     if (imm.ok) {
       const mem := try xval.resolveAddrMem(em, function, addrVal, offset, enc.r11());
       if (bytes == 8) {
@@ -655,6 +650,8 @@ pub fn emitStore(em: &mut xst.Emitter, function: &SsaFunction, val: u64, addrVal
       _ := try enc.aluMr64(&mut em.code, aluOp, mem, srcReg);
     } else if (bytes == 4) {
       _ := try enc.aluMr32(&mut em.code, aluOp, mem, srcReg);
+    } else if (bytes == 2) {
+      _ := try enc.aluMr16(&mut em.code, aluOp, mem, srcReg);
     } else {
       _ := try enc.aluMr8(&mut em.code, aluOp, mem, srcReg);
     }
@@ -678,6 +675,11 @@ pub fn emitStore(em: &mut xst.Emitter, function: &SsaFunction, val: u64, addrVal
       _ := try enc.movMi32(&mut em.code, mem, @cast<u64>(imm.value) & 0xFFFFFFFF);
       return .Ok(true);
     }
+  } else if (bytes == 2 && function.isBits(val)) {
+    const mem := try xval.resolveAddrMem(em, function, addrVal, offset, enc.r11());
+    const imm16 := @cast<u16>(xst.maskBits(function.constantOf(val).low, kind.bits));
+    _ := try enc.movMi16(&mut em.code, mem, imm16);
+    return .Ok(true);
   } else if (bytes == 1 && function.isBits(val)) {
     const mem := try xval.resolveAddrMem(em, function, addrVal, offset, enc.r11());
     const imm8 := @cast<u8>(xst.maskBits(function.constantOf(val).low, kind.bits));
@@ -1418,6 +1420,7 @@ pub fn emitCall(
   gpCount := 0usize;
   fpCount := 0usize;
   stackSize: u64 = 0;
+  stackAlignment: u64 = 16;
   argClass := try Vec<u8>.withCapacity(em.alloc, argCount); // 0=GP, 1=FP, 2=I128_GP, 3=STACK, 4=BYVAL, 5=VEC_FP, 6=VEC_STACK, 7=I128_XMM
   argLoc := try Vec<u64>.withCapacity(em.alloc, argCount); // reg index or stack byte offset
   a := 0usize;
@@ -1427,6 +1430,7 @@ pub fn emitCall(
     const pAbi := ((hasAbi && a < callAbi.parameterCount) ? (function.callParameterAbisOf(abiIdx)[a]) : (ParameterAbi.plain()));
     if (pAbi.byvalSize > 0) {
       const align: u64 = ((pAbi.byvalAlignment > 8) ? (@cast<u64>(pAbi.byvalAlignment)) : (8));
+      if (align > stackAlignment) { stackAlignment = align; }
       stackSize = xst.alignUpU64(stackSize, align);
       try argClass.push(4);
       try argLoc.push(stackSize);
@@ -1497,7 +1501,14 @@ pub fn emitCall(
   }
 
   const outgoingStack := xst.alignUpU64(stackSize, 16);
-  if (outgoingStack > 0) {
+  if (stackAlignment > 16) {
+    // The incoming stack only guarantees 16-byte alignment. Save its
+    // exact value above the arguments so dynamic slots survive the call.
+    try enc.movRr64(&mut em.code, enc.rax(), enc.rsp());
+    try enc.aluRi64(&mut em.code, Alu.Sub, enc.rsp(), @cast<i32>(outgoingStack + 8));
+    try enc.aluRi64(&mut em.code, Alu.And, enc.rsp(), -@cast<i32>(stackAlignment));
+    _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(enc.rsp(), @cast<i32>(outgoingStack)), enc.rax());
+  } else if (outgoingStack > 0) {
     try enc.aluRi64(&mut em.code, Alu.Sub, enc.rsp(), @cast<i32>(outgoingStack));
   }
 
@@ -1516,10 +1527,31 @@ pub fn emitCall(
     const off := @cast<i32>(loc[a]);
     if (cls[a] == 4) {
       // `byval`: copy `pAbi.byvalSize` bytes from pointer operand to `[rsp + off]`.
-      try xval.loadGp(em, function, opVal, enc.rsi());
-      _ := try enc.lea64(&mut em.code, enc.rdi(), X86Mem.baseDisp(enc.rsp(), off));
-      try enc.movImm64(&mut em.code, enc.rcx(), pAbi.byvalSize);
-      try enc.repMovsb(&mut em.code);
+      if (pAbi.byvalSize <= 32 && (pAbi.byvalSize & 7) == 0) {
+        const base := xst.valSlotBase(em, opVal);
+        src := enc.rsi();
+        disp := 0i32;
+        if (base != 0 && base <= 2147483615 && !em.frame.omitFramePointer) {
+          src = enc.rbp();
+          disp = base;
+        } else {
+          try xval.loadGp(em, function, opVal, enc.rsi());
+        }
+        // A forwarded aggregate may have just been constructed field by
+        // field, even at O0. Avoid a 16-byte load spanning multiple stores.
+        i := 0i32;
+        const size := @cast<i32>(pAbi.byvalSize);
+        while (i < size) {
+          _ := try enc.movRm64(&mut em.code, enc.rcx(), X86Mem.baseDisp(src, disp + i));
+          _ := try enc.movMr64(&mut em.code, X86Mem.baseDisp(enc.rsp(), off + i), enc.rcx());
+          i += 8;
+        }
+      } else {
+        try xval.loadGp(em, function, opVal, enc.rsi());
+        _ := try enc.lea64(&mut em.code, enc.rdi(), X86Mem.baseDisp(enc.rsp(), off));
+        try enc.movImm64(&mut em.code, enc.rcx(), pAbi.byvalSize);
+        try enc.repMovsb(&mut em.code);
+      }
     } else if (cls[a] == 6) {
       // Vector passed on stack (wide vector or 9th+ XMM vector argument).
       const sz := k.storeSize();
@@ -1771,8 +1803,17 @@ pub fn emitCall(
     if (cls[a] == 0) {
       const pAbi := function.callParameterAbisOf(abiIdx)[a];
       if (pAbi.extension != AbiExtension.None) {
-        const k := function.value(ops[argStart + a]).kind;
-        try xval.applyParamExt(em, xst.sysvGpArg(@cast<usize>(loc[a])), k.bits, pAbi.extension);
+        const value := ops[argStart + a];
+        const info := function.value(value);
+        // Parallel GP moves preserve all 64 bits. Skip a second zero extension
+        // for known narrow producers without walking predecessor parameters.
+        const extended := pAbi.extension == AbiExtension.Unsigned
+          && (info.kind.bits == 8 || info.kind.bits == 16)
+          && info.definition != Definition.Parameter
+          && xst.isZeroExtendedInt(function, value, info.kind.bits);
+        if (!extended) {
+          try xval.applyParamExt(em, xst.sysvGpArg(@cast<usize>(loc[a])), info.kind.bits, pAbi.extension);
+        }
       }
     }
     a = a + 1usize;
@@ -1806,7 +1847,9 @@ pub fn emitCall(
     try xst.addReloc(em, callAt, RelocationKind.Plt32, sym, -4);
   }
 
-  if (outgoingStack > 0) {
+  if (stackAlignment > 16) {
+    _ := try enc.movRm64(&mut em.code, enc.rsp(), X86Mem.baseDisp(enc.rsp(), @cast<i32>(outgoingStack)));
+  } else if (outgoingStack > 0) {
     try enc.aluRi64(&mut em.code, Alu.Add, enc.rsp(), @cast<i32>(outgoingStack));
   }
 

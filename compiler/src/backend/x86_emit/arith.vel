@@ -2462,6 +2462,23 @@ pub fn emitCompare(em: &mut xst.Emitter, function: &SsaFunction, pred: Predicate
       em.cmpFlagsCc = cc;
       return .Ok(true);
     }
+    if ((pred == Predicate.Oeq || pred == Predicate.Une) && em.frame.level.isOptimized()
+      && !function.strictFloat && (opKind.bits == 32 || opKind.bits == 64)) {
+      // CMPEQ and CMPNEQ produce all ones or zero in the low lane.
+      // Negation canonicalizes the result and leaves a reusable ZF.
+      const lhs := try xval.xmmOrLoadFloat(em, function, left, 0);
+      try xval.loadFloat(em, function, right, 1, enc.r11());
+      em.xmm1Zero = false;
+      try enc.cmpEqualScalar(&mut em.code, opKind.bits == 64, pred == Predicate.Une, 1, lhs);
+      const dst := xst.dstRegOrScratch(em, result, enc.rax());
+      xst.clearRegCache(em, dst);
+      try enc.movdFromXmm(&mut em.code, dst, 1);
+      try enc.neg32(&mut em.code, dst);
+      try xval.storeGp(em, result, dst);
+      em.cmpFlagsVal = result;
+      em.cmpFlagsCc = enc.ccNe();
+      return .Ok(true);
+    }
     const lXmm := try xval.xmmOrLoadFloat(em, function, left, 0);
     const rXmm := try xval.xmmOrLoadFloat(em, function, right, 1);
     const isDouble := opKind.bits == 64;

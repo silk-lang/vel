@@ -58,6 +58,7 @@ import backend.ssa_legalize as ssa_legalize
 import backend.ssa_legalize { LegalizeOptions }
 import backend.ssa_pipeline as ssa_pipeline
 import backend.ssa_pipeline { Level, Skipped, SsaTarget }
+import backend.ssa_threading
 import backend.ssa_verification as ssa_verification
 import backend.wasm_inline as WI
 import backend.wasm_emission as WE
@@ -149,7 +150,7 @@ import lang.stmt {
   TypedStmt,
 }
 import c.token as Tok
-import lang.type { TypeArena, TypeId, TypeKind, TagId }
+import lang.type { TypeArena, TypeId, TypeKind, TagId, ScalarKind }
 import lang.typed_tree {
   ExprKind,
   FunctionBodyRecord,
@@ -1079,6 +1080,7 @@ fn qualifyX86LocalSymbolsWithPrefix(
   frag: &mut X86Fragment,
   locals: &[ByteBuf],
   prefix: &[u8],
+  debug: &mut Option<DwarfUnit>,
 ) -> Result<bool, AllocError> {
   // Cached module-qualified names are never renamed. If all locals have
   // this form, neither a definition nor a relocation can need a new name.
@@ -1087,6 +1089,15 @@ fn qualifyX86LocalSymbolsWithPrefix(
   if (i == locals.len) { return .Ok(true); }
   slots := try buildLocalNameSet(a, locals);
   slotSlice := slots.asSlice();
+  // Keep the address lookup key in sync with the linked definition.
+  // Leave the source name used for DW_AT_name unchanged.
+  if (Type.isVariant(debug, .Some)) {
+    du := &mut Type.payload(debug, .Some);
+    subs := du.subprograms.asMutSlice();
+    for (si := 0usize; si < subs.len; si++) {
+      if (try qualifyNameWithPrefix(&mut subs[si].symbol, slotSlice, locals, prefix)) { subs[si].external = false; }
+    }
+  }
   fns := frag.functions.asMutSlice();
   for (fi: usize = 0; fi < fns.len; fi++) {
     if (try qualifyNameWithPrefix(&mut fns[fi].symbol, slotSlice, locals, prefix)) {
@@ -1123,18 +1134,31 @@ pub fn qualifyA64LocalSymbolsByModule(a: AllocRef, frag: &mut A64Fragment, local
   return qualifyLocals(locals, prefix.asBytes());
 }
 
-pub fn qualifyX86LocalSymbols(a: AllocRef, frag: &mut X86Fragment, locals: &[ByteBuf], unitIdx: usize) -> Result<bool, AllocError> {
+fn qualifyX86WithDebug(
+  a: AllocRef,
+  frag: &mut X86Fragment,
+  locals: &[ByteBuf],
+  unitIdx: usize,
+  debug: &mut Option<DwarfUnit>,
+) -> Result<bool, AllocError> {
+  if (locals.len == 0) { return .Ok(true); }
   prefix := try ByteBuf.fromStr(a, "__c_u");
   _ := try appendDecimalUsize(&mut prefix, unitIdx);
   try prefix.push('_');
-  return qualifyX86LocalSymbolsWithPrefix(a, frag, locals, prefix.asBytes());
+  return qualifyX86LocalSymbolsWithPrefix(a, frag, locals, prefix.asBytes(), debug);
+}
+
+pub fn qualifyX86LocalSymbols(a: AllocRef, frag: &mut X86Fragment, locals: &[ByteBuf], unitIdx: usize) -> Result<bool, AllocError> {
+  debug: Option<DwarfUnit> = .None;
+  return qualifyX86WithDebug(a, frag, locals, unitIdx, &mut debug);
 }
 
 /// Qualify module-local names before fragment caching, independently of module traversal order.
 pub fn qualifyX86LocalSymbolsByModule(a: AllocRef, frag: &mut X86Fragment, locals: &mut Vec<ByteBuf>, path: &[u8]) -> Result<bool, AllocError> {
   if (locals.len() == 0 || path.len == 0) { return .Ok(true); }
   prefix := try modulePrefix(a, path);
-  try qualifyX86LocalSymbolsWithPrefix(a, frag, locals.asSlice(), prefix.asBytes());
+  debug: Option<DwarfUnit> = .None;
+  try qualifyX86LocalSymbolsWithPrefix(a, frag, locals.asSlice(), prefix.asBytes(), &mut debug);
   return qualifyLocals(locals, prefix.asBytes());
 }
 
@@ -1317,6 +1341,10 @@ impl UnitCodegenConfig {
   pub fn llvm(level: Level) -> UnitCodegenConfig {
     optimizing := level != Level.O0;
     budget := (level.isSize()) ? InlineBudget.size() : InlineBudget.speed();
+    if (level == Level.O2 || level == Level.O3) {
+      budget.loopStateThreshold = 768;
+      budget.numericThreshold = 2304;
+    }
     cfg: UnitCodegenConfig = {
       .optLevel = level,
       .backend = UnitBackend.Llvm,
@@ -1960,6 +1988,8 @@ fn optBodyKey(key: BodyCacheKey, cfg: &UnitCodegenConfig, constArgHash: u64) -> 
   s.appendByte(cfg.enableInline ? 1 : 0);
   s.appendWord(@cast<u64>(cfg.inlineBudget.threshold), 8);
   s.appendWord(@cast<u64>(cfg.inlineBudget.smallCalleeInstructions), 8);
+  s.appendWord(@cast<u64>(cfg.inlineBudget.loopStateThreshold), 8);
+  s.appendWord(@cast<u64>(cfg.inlineBudget.numericThreshold), 8);
   s.appendByte(cfg.optLevel == Level.O3 ? 1 : 0);
   s.appendWord(cfg.x86Features, 8);
   s.appendWord(constArgHash, 8);
@@ -2408,7 +2438,7 @@ fn recordScalarLeaf(a: AllocRef, iface: &mut ModuleInterface, f: &SsaFunction) -
 
 // Keep the full record path subject to the same visibility and ABI checks
 // on both direct backends. Compact scalar summaries take precedence.
-fn inlineSymbol(iface: &ModuleInterface, name: &[u8]) -> bool {
+fn publicSymbol(iface: &ModuleInterface, name: &[u8], methodHint: bool) -> bool {
   const exports := iface.exports.asSlice();
   for (i: usize = 0; i < exports.len; i++) {
     if (exports[i].kind == ExportKind.Function && !exports[i].isEffectFn && !exports[i].isExportC
@@ -2421,7 +2451,7 @@ fn inlineSymbol(iface: &ModuleInterface, name: &[u8]) -> bool {
   const methods := iface.exportedInherentMethods.asSlice();
   for (i: usize = 0; i < methods.len; i++) {
     const method := &methods[i];
-    if (method.isInline && !method.isEffectFn
+    if ((!methodHint || method.isInline) && !method.isEffectFn
       && sameBytes(method.linkSymbol.asBytes(), name)
       && sameBytes(method.ownerModule.asBytes(), iface.modulePath.asBytes())) {
       return true;
@@ -2430,8 +2460,12 @@ fn inlineSymbol(iface: &ModuleInterface, name: &[u8]) -> bool {
   return false;
 }
 
+fn inlineSymbol(iface: &ModuleInterface, name: &[u8]) -> bool {
+  return publicSymbol(iface, name, true);
+}
+
 fn recordForwarder<'a>(a: AllocRef, iface: &mut ModuleInterface, f: &SsaFunction, deps: &DependencyView<'a>, requested: bool) -> Result<bool, AllocError> {
-  if (f.symbolCount() == 0 || f.blockCount() > 10 || f.heldCount() > 40) { return WI.recordWithHint(a, &mut iface.inlineBodies, f, requested); }
+  if (f.symbolCount() == 0 || f.blockCount() > (f.result.isFloat() ? 20 : 10) || f.heldCount() > (f.result.isFloat() ? 128 : 40)) { return WI.recordWithHint(a, &mut iface.inlineBodies, f, requested); }
   callee := ~0usize;
   for (i: usize = 0; i < f.instructionCount(); i++) {
     const inst := f.instructionRef(i);
@@ -2445,9 +2479,9 @@ fn recordForwarder<'a>(a: AllocRef, iface: &mut ModuleInterface, f: &SsaFunction
   // An imported guard may still call its original failure handler. Never
   // publish a reference to a private symbol or to an effect thunk.
   const name := f.symbolName(callee);
-  if (inlineSymbol(iface, name)) { return WI.recordGuard(a, &mut iface.inlineBodies, f, callee, requested); }
+  if (publicSymbol(iface, name, false)) { return WI.recordGuard(a, &mut iface.inlineBodies, f, callee, requested); }
   for (i: usize = 0; i < dependencyCount(deps); i++) {
-    if (inlineSymbol(dependencyAt(deps, i), name)) { return WI.recordGuard(a, &mut iface.inlineBodies, f, callee, requested); }
+    if (publicSymbol(dependencyAt(deps, i), name, false)) { return WI.recordGuard(a, &mut iface.inlineBodies, f, callee, requested); }
   }
   return .Ok(false);
 }
@@ -2517,20 +2551,50 @@ fn inlineScalarLeaves<'a>(f: &mut SsaFunction, deps: &DependencyView<'a>) -> Res
   return .Ok(true);
 }
 
+// A public state update with a flag or count may have a cheap early
+// return that can be checked in the caller.
+fn hasModeOrCount(types: &TypeArena, ty: TypeId) -> bool {
+  if (!ty.isValid()) { return false; }
+  const signature := types.node(types.unbrandValue(ty));
+  if (signature.kind != TypeKind.Function || !types.isVoid(signature.inner)) { return false; }
+  const params := signature.params.asSlice();
+  if (params.len != 2 || !types.isPointerOrRef(params[0])) { return false; }
+  const mode := types.node(types.unbrandValue(params[1]));
+  return mode.kind == TypeKind.Scalar
+    && (mode.scalar == ScalarKind.Bool || mode.scalar == ScalarKind.Int || mode.scalar == ScalarKind.UnsignedInt);
+}
+
 // Keep parallel publication for ordinary modules. Only explicit inline
-// definitions and short wrappers of imported bodies warrant a delay.
-fn suppliesBodies<'a>(unit: &TypedUnit, types: &TypeArena, deps: &DependencyView<'a>) -> bool {
+// definitions, floating-point helpers, predicates, guards and wrappers of
+// imported bodies warrant waiting for optimized SSA.
+fn suppliesBodies<'a>(unit: &TypedUnit, types: &TypeArena, deps: &DependencyView<'a>, direct: bool) -> bool {
   const decls := unit.decls.asSlice();
   const bodies := unit.bodies.asSlice();
   for (i: usize = 0; i < bodies.len; i++) {
     const b := &bodies[i];
     if (b.declId >= decls.len) { continue; }
     const d := &decls[b.declId];
+    if (b.selfTy.isValid() && d.isInline && !d.isNoInline && b.monoTemplateIdx == NO_MONO_TEMPLATE) { return true; }
     if (!d.isPublic || d.isExportC || b.selfTy.isValid() || b.monoTemplateIdx != NO_MONO_TEMPLATE) { continue; }
     if (d.isAlwaysInline) { return true; }
-    if (b.bodyRange.tokenCount <= 24 && d.ty.isValid() && !d.isNoInline) {
+    if (!d.isNoInline && b.bodyRange.tokenCount > 128 && hasModeOrCount(types, d.ty)) { return true; }
+    if (!d.isNoInline && b.bodyRange.tokenCount <= 80 && d.ty.isValid()) {
       const signature := types.node(types.unbrandValue(d.ty));
-      if (signature.kind != TypeKind.Function || !types.isScalar(signature.inner)) { continue; }
+      if (signature.kind != TypeKind.Function) { continue; }
+      if (types.isBinaryRealFloating(signature.inner)) {
+        if (b.bodyRange.tokenCount <= 48) { return true; }
+        // Numeric aggregate wrappers often forward two or more records.
+        // Leave modules of unrelated scalar functions on their usual path.
+        const params := signature.params.asSlice();
+        for (pi := 0usize; pi < params.len; pi++) {
+          if (types.isRecord(types.unbrandValue(params[pi]))) { return true; }
+        }
+      }
+      if (b.bodyRange.tokenCount <= 24 && types.isBool(signature.inner)) {
+        const params := signature.params.asSlice();
+        if (direct || (params.len == 1 && types.isPointerOrRef(params[0]))) { return true; }
+      }
+      if (b.bodyRange.tokenCount > 24 || !types.isScalar(signature.inner)) { continue; }
       for (j: usize = 0; j < dependencyCount(deps); j++) {
         if (dependencyAt(deps, j).inlineBodies.len() != 0) { return true; }
       }
@@ -2606,10 +2670,20 @@ fn canSummarize(cand: &InlineCandidate, scalarOps: bool) -> bool {
     && cand.function.arguments.len() <= 2 && !cand.function.hasIndirectBranch();
 }
 
-fn canRecordLeaf(cand: &InlineCandidate, nativeOps: bool, eligible: bool) -> bool {
-  return nativeOps && !cand.internal && cand.hint != InlineHint.Never && eligible
-    && cand.function.heldCount() <= (cand.function.secondResultKind.isUnit() ? 128 : 320)
-    && !cand.function.hasIndirectBranch();
+fn canRecordLeaf(cand: &InlineCandidate, nativeOps: bool, eligible: bool, guards: bool) -> bool {
+  if (!nativeOps || cand.internal || cand.hint == InlineHint.Never || !eligible
+    || cand.function.hasIndirectBranch()) { return false; }
+  const f := &cand.function;
+  if (f.heldCount() <= (f.secondResultKind.isUnit() ? 128 : 320)) { return true; }
+  if (guards && cand.hint == InlineHint.Default && WI.canGuard(f)) { return true; }
+  // Aggregate wrappers can still contain the copied arguments of several
+  // inlined callees. Allow promotion to shrink them before applying the
+  // existing record limits. Do not expand the byte-sized value namespace.
+  if (!f.result.isFloat() || f.result.isVector() || !f.secondResultKind.isUnit()
+    || f.heldCount() > 512) { return false; }
+  bytes := 0u64;
+  for (i := 0usize; i < f.arguments.len(); i++) { bytes += f.argumentAbi(i).byvalSize; }
+  return bytes >= 48;
 }
 
 fn machineKey(reuse: bool, seed: HashStream, cand: &InlineCandidate, info: &WholeUnitFn,
@@ -2661,6 +2735,7 @@ fn prepareBody(a: AllocRef, cand: &mut InlineCandidate, info: &mut WholeUnitFn, 
     localRo.asSlice(),
     target, .Some(&mut tables)
   );
+  if (target == SsaTarget.X86 && level == Level.O2) { _ := try ssa_threading.threadDispatch(&mut cand.function); }
   while (tables.len() != 0) {
     if let .Some(data) = tables.pop() {
       const size := @cast<u64>(data.image.len());
@@ -2832,7 +2907,10 @@ fn lowerOne<'a>(ctx: &LowerInputs<'a>, fs: &EmitFunctionSpec, unitFacts: &mut Ve
     ctx.hasFma,
     bodyEffectWireTy(&parsed.typed, body.declId),
     unitFacts,
-    !ctx.whole && cfg.emitDebug && isX86Linux
+    !ctx.whole && cfg.emitDebug && isX86Linux,
+    isX86Linux && ((ctx.whole && (cfg.backend == UnitBackend.Direct || optLevel == Level.O0))
+    || (cfg.backend == UnitBackend.Direct && optLevel == Level.O0)),
+    optLevel != Level.O0
   );
   if (ctx.features.len > 0) {
     _ := try lowered.function.setFeatures(ctx.features);
@@ -2863,7 +2941,8 @@ fn lowerOne<'a>(ctx: &LowerInputs<'a>, fs: &EmitFunctionSpec, unitFacts: &mut Ve
     // `desugarIndirectBranch` copies it into each site; cleaning it up first loses the copies.
     if (cfg.optLevel != Level.O0 && !lowered.function.hasIndirectBranch()) {
       _ := try ssa_pipeline.preInlineCleanWithObjects<CDataObject>(&mut lowered.function, cfg.optLevel, skipped, lowered.localObjects.asSlice());
-    } else {
+    } else if (cfg.backend != UnitBackend.Llvm || !isX86Linux || cfg.optLevel != Level.O0
+      || ssa_pipeline.promoteForLlvmDebug(&lowered.function)) {
       _ := try ssa_pipeline.prepare(&mut lowered.function, Level.O0, skipped, false, false);
     }
   } else {
@@ -3050,7 +3129,8 @@ fn emitUnitWhole<'a>(
   ? try collectAddressTakenFunctions(a, bodies, &parsed.typed) : Vec<u32>.new(a);
   const wantImports := importScalarOps(cfg, target);
   const scalarOps := wantImports && cfg.optLevel == Level.O3;
-  const nativeOps := wantImports && cfg.backend != UnitBackend.Wasm && (scalarOps || suppliesBodies(&parsed.typed, &declSess.types, deps));
+  const directGuards := wantImports && cfg.backend == UnitBackend.Direct && cfg.optLevel == Level.O2;
+  const nativeOps := wantImports && cfg.backend != UnitBackend.Wasm && (scalarOps || suppliesBodies(&parsed.typed, &declSess.types, deps, cfg.backend == UnitBackend.Direct));
   hasImports := false;
   nativeImports := ByteBuf.new(a);
   for (i: usize = 0; wantImports && i < dependencyCount(deps); i++) {
@@ -3096,6 +3176,10 @@ fn emitUnitWhole<'a>(
       if (hasImports) { _ := try inlineScalarLeaves(&mut lowered.function, deps); }
       if (nativeImports.len() != 0 && (scalarOps || lowered.function.heldCount() <= 160)) {
         _ := try WI.inlineImports(a, &mut lowered.function, nativeImports.asBytes());
+      } else if (nativeImports.len() != 0 && cfg.backend == UnitBackend.Llvm) {
+        _ := try WI.inlineLlvmImports(a, &mut lowered.function, nativeImports.asBytes());
+      } else if (nativeImports.len() != 0 && cfg.backend == UnitBackend.Direct) {
+        _ := try WI.inlineDirectImports(a, &mut lowered.function, nativeImports.asBytes());
       }
       if (wasmImports.len != 0 && cfg.backend == UnitBackend.Wasm && scalarOps) {
         _ := try WI.inlineImports(a, &mut lowered.function, wasmImports);
@@ -3408,7 +3492,7 @@ fn emitUnitWhole<'a>(
         info := &mut ins[i];
         fs := &fnSpecs[info.specIndex];
         const summarize := canSummarize(cand, scalarOps);
-        const leaf := canRecordLeaf(cand, nativeOps, !decls[fs.declId].isExportC);
+        const leaf := canRecordLeaf(cand, nativeOps, !decls[fs.declId].isExportC, directGuards);
         try queue.jobs.push(PrepareJob {
           .summarize = summarize, .leaf = leaf,
           .cost = cand.function.instructionCount(),
@@ -3488,15 +3572,28 @@ fn emitUnitWhole<'a>(
         const share := exported && requested && cand.function.heldCount() <= 320 && !cand.function.hasIndirectBranch();
         // Promote a small candidate's temporary slots before exporting
         // it. LLVM handles optimization of the other functions as usual.
-        const small := exported && !share && cand.hint != InlineHint.Never && cand.function.heldCount() <= 96;
-        _ := try ssa_pipeline.prepare(&mut cand.function, share ? cfg.optLevel : small ? Level.O1 : Level.O0, &skipped, false, false);
-        if (share) {
-          if (cand.function.valueCount() > 255 && cand.function.heldCount() <= 96) {
-            _ := try cand.function.pack();
-          }
-          _ := try WI.recordWithHint(a, &mut iface.inlineBodies, &cand.function, true);
-        } else if (small) {
-          _ := try recordForwarder(a, iface, &cand.function, deps, false);
+        const small := exported && !share && cand.hint != InlineHint.Never && cand.function.heldCount() <= (cand.function.result.isFloat() ? 512 : 96);
+        const reader := target.id() == Id.X8664UnknownLinuxGnu && cfg.optLevel.isSpeed() && ssa_pipeline.byteReader(&cand.function);
+        // Promote the state checks to expose a pure, bounded path to an
+        // empty return. Keep other large functions on LLVM's normal path.
+        const guard := exported && !share && !small && cand.hint == InlineHint.Default
+          && cfg.optLevel.isSpeed() && WI.canGuard(&cand.function)
+          && hasModeOrCount(&declSess.types, decls[fs.declId].ty);
+        _ := try ssa_pipeline.prepare(&mut cand.function, (share || reader || (small && cand.function.result.isFloat())) ? cfg.optLevel : (small || guard) ? Level.O1 : Level.O0, &skipped, false, false);
+        if (share && cand.function.valueCount() > 255 && cand.function.heldCount() <= 96) {
+          _ := try cand.function.pack();
+        }
+        // Explicit inline requests may also contain a guard. Use the same
+        // checks on its public handler as for ordinary small candidates.
+        if (share || small) {
+          _ := try recordForwarder(a, iface, &cand.function, deps, share);
+        } else if (guard) {
+          _ := try WI.recordPrefix(a, &mut iface.inlineBodies, &cand.function);
+        }
+        if (target.id() == Id.X8664UnknownLinuxGnu && !cfg.emitSeenTable && !cfg.emitDebug
+          && (cfg.optLevel == Level.O2 || cfg.optLevel == Level.O3)) {
+          _ := try ssa_threading.threadDispatch(&mut cand.function);
+          ssa_pipeline.hintFloatGuards(&mut cand.function);
         }
       }
       li: usize = 0;
@@ -3591,7 +3688,7 @@ fn emitUnitWhole<'a>(
     const mixedLeaf := cfg.mixedLink && external && (cInput || decls[fs.declId].isExportC);
     const nativeLeaf := match &info.prepared {
       .Some(plan) => plan.nativeLeaf,
-      .None => canRecordLeaf(&cand, nativeOps, mixedLeaf || !decls[fs.declId].isExportC),
+      .None => canRecordLeaf(&cand, nativeOps, mixedLeaf || !decls[fs.declId].isExportC, directGuards && !mixedLeaf),
     };
     saved := match &info.prepared {
       .Some(plan) => plan.saved,
@@ -3621,9 +3718,19 @@ fn emitUnitWhole<'a>(
         }
         if (cInput) { _ := try WI.record(a, &mut opt.cLeaves, &cand.function); }
         else {
-          const requested := cand.hint == InlineHint.Hint || cand.hint == InlineHint.Always;
+          // Even in a large Direct caller these tiny tests often collapse into a branch.
+          const f := &cand.function;
+          const predicate := f.result.isInteger() && !f.result.isVector() && f.result.bits == 1
+            && f.blockCount() == 1 && f.heldCount() <= 6 && f.arguments.len() <= 2;
+          const requested := cand.hint == InlineHint.Hint || cand.hint == InlineHint.Always || predicate;
           if (scalarOps) { _ := try WI.recordWithHint(a, &mut iface.inlineBodies, &cand.function, requested); }
-          else { _ := try recordForwarder(a, iface, &cand.function, deps, requested); }
+          else if (!(try recordForwarder(a, iface, &cand.function, deps, requested))
+            && directGuards && !mixedLeaf && cand.hint == InlineHint.Default
+            && WI.canGuard(f) && hasModeOrCount(&declSess.types, decls[fs.declId].ty)) {
+            // A large update cannot be imported in full. Publish a small
+            // read-only path to its early return with a fallback to the original.
+            _ := try WI.recordPrefix(a, &mut iface.inlineBodies, f);
+          }
         }
       }
     }
@@ -5720,6 +5827,15 @@ fn recordX86Roots(a: AllocRef, unit: &CompiledUnit, roots: &mut Vec<bool>) -> Re
   return .Ok(true);
 }
 
+/// Qualify a decoded ELF debug unit once its final position is known.
+/// The executable link will see an empty list and skip the serial pass.
+pub fn prepareDebugUnit(a: AllocRef, unit: &mut CompiledUnit, index: usize) -> Result<bool, AllocError> {
+  if (!Type.isVariant(&unit.dwarfUnit, .Some)) { return .Ok(true); }
+  try qualifyX86WithDebug(a, &mut unit.x86Fragment, unit.localSymbols.asSlice(), index, &mut unit.dwarfUnit);
+  unit.localSymbols.clear();
+  return .Ok(true);
+}
+
 /// Links compiled x86-64 Linux translation units into a hosted or freestanding ELF64 executable
 /// in memory via `driver.elf_link.linkPlain`. With `-g`, the units' debug sections follow the
 /// image (`backend.dwarf_link`).
@@ -5735,6 +5851,19 @@ pub fn linkX86ElfExecutable(
   multiTu := units.len > 1 || nativeInputs.len > 0;
   prune := includeStart && nativeInputs.len == 0 && !withDebug;
   roots := Vec<bool>.new(a);
+  // Avoid moving large tables of owned function bodies as the merged
+  // fragment grows. Each incoming definition is appended exactly once.
+  if (units.len > 1) {
+    functions := 0usize;
+    objects := 0usize;
+    for (j := 0usize; j < units.len; j++) {
+      functions += units[j].x86Fragment.functions.len();
+      objects += units[j].x86Fragment.objects.len();
+    }
+    _ := try cuMapAllocBool(merged.functions.reserve(functions));
+    _ := try cuMapAllocBool(merged.objects.reserve(objects));
+    if (prune) { _ := try cuMapAllocBool(roots.reserve(functions)); }
+  }
   i: usize = 0;
   while (i < units.len) {
     if (prune) {
@@ -5743,7 +5872,7 @@ pub fn linkX86ElfExecutable(
     fragment := replace(&mut units[i].x86Fragment, X86Fragment.new(a));
     if (multiTu) {
       _ := try cuMapAllocBool(
-        qualifyX86LocalSymbols(a, &mut fragment, units[i].localSymbols.asSlice(), i)
+        qualifyX86WithDebug(a, &mut fragment, units[i].localSymbols.asSlice(), i, &mut units[i].dwarfUnit)
       );
     }
     unusedLocals := LocalNames.new(a);
@@ -6058,10 +6187,17 @@ pub fn compileVelUnitWithView<'a>(
           _ := try WI.appendNamed(&mut iface.inlineBodies, di.inlineBodies.asBytes(), exports[j].canonicalLinkSymbol.asBytes());
         }
       }
+      const methods := iface.exportedInherentMethods.asSlice();
+      for (j: usize = 0; j < methods.len; j++) {
+        const m := &methods[j];
+        if (m.isInline && !m.isEffectFn && !sameBytes(m.ownerModule.asBytes(), path)) {
+          _ := try WI.appendNamed(&mut iface.inlineBodies, di.inlineBodies.asBytes(), m.linkSymbol.asBytes());
+        }
+      }
     }
   }
   const delay := parsed.errorCount == 0 && importScalarOps(cfg, target)
-  && (cfg.optLevel == Level.O3 || suppliesBodies(&parsed.typed, &declSess.types, deps));
+  && (cfg.optLevel == Level.O3 || suppliesBodies(&parsed.typed, &declSess.types, deps, cfg.backend == UnitBackend.Direct));
   if (parsed.errorCount == 0 && !delay) {
     if let .Some(queue) = events {
       ready := replace(&mut iface, try ModuleInterface.empty(a, ""));

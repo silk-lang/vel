@@ -1148,6 +1148,116 @@ fn threadParameterEdges(function: &mut SsaFunction, switches: bool) -> Result<bo
   return .Ok(true);
 }
 
+// A state dispatcher is empty, possibly behind the constant true guard of
+// a while loop. Nothing skipped on a known transition can have effects or
+// define a value that the selected case will read.
+fn emptyDispatch(f: &SsaFunction, block: usize, except: usize) -> bool {
+  const ids := f.block(block).instructions.asSlice();
+  for (i := 0usize; i < ids.len; i++) {
+    if (ids[i] != except && !f.instructionRef(ids[i]).removed) { return false; }
+  }
+  return true;
+}
+
+fn dispatchGuard(f: &SsaFunction, header: usize, dispatch: usize, counts: &[usize]) -> bool {
+  if (header == dispatch) { return true; }
+  const b := f.block(header);
+  if (!f.block(dispatch).parameters.isEmpty() || b.exit != BlockExit.Branch
+    || counts[@cast<usize>(b.value)] != 1) { return false; }
+  const prod := f.producerOf(b.value);
+  if (prod == ~0usize || !emptyDispatch(f, header, prod)) { return false; }
+  if let Operation.Compare { predicate } = f.instruction(prod).operation {
+    const ops := f.operandsOf(prod);
+    if (!f.isBits(ops[0]) || !f.isBits(ops[1]) || !plain(f.kindOf(ops[0]))) { return false; }
+    const width := f.kindOf(ops[0]).bits;
+    const known := holds(predicate, masked(f.constantOf(ops[0]).low, width), masked(f.constantOf(ops[1]).low, width), width);
+    return known <= 1 && b.edges.asSlice()[1usize - known].block == dispatch;
+  }
+  return false;
+}
+
+fn dispatchTarget(f: &SsaFunction, header: usize, dispatch: usize, state: u64) -> usize {
+  const b := f.block(dispatch);
+  if (!f.isBits(state)) { return ~0usize; }
+  const width := f.kindOf(b.value).bits;
+  const wanted := masked(f.constantOf(state).low, width);
+  const cases := b.cases.asSlice();
+  found := ~0usize;
+  for (i := 0usize; i < cases.len; i++) {
+    if (masked(cases[i], width) != wanted) { continue; }
+    if (found != ~0usize) { return ~0usize; }
+    found = i + 1;
+  }
+  if (found == ~0usize) { return ~0usize; }
+  const e := &b.edges.asSlice()[found];
+  if (e.block == header || e.block == dispatch || !e.arguments.isEmpty()
+    || !f.block(e.block).parameters.isEmpty()) { return ~0usize; }
+  return e.block;
+}
+
+fn redirectDispatch(f: &mut SsaFunction, header: usize, dispatch: usize) -> Result<bool, AllocError> {
+  const graph := try SsaGraph.withoutChildren(f.allocator(), f);
+  if (graph.predecessorsOf(header).len > 256 || !graph.reaches(header) || !isLoopHeaderBlock(&graph, header)) { return .Ok(false); }
+  if (dispatch != header && graph.predecessorsOf(dispatch).len != 1) { return .Ok(false); }
+  const counts := try f.liveUseCounts();
+  if (counts.asSlice()[@cast<usize>(f.block(dispatch).value)] != 1
+    || !dispatchGuard(f, header, dispatch, counts.asSlice())) { return .Ok(false); }
+
+  // Keep the dynamic entry, even if it happens to be constant. Redirect
+  // only paths that already passed through this header.
+  changed := false;
+  const incoming := graph.predecessorsOf(header);
+  for (i := 0usize; i < incoming.len; i++) {
+    const from := incoming[i];
+    if (!graph.reaches(from) || !graph.dominates(header, from)) { continue; }
+    const edges := f.block(from).edges.asSlice();
+    if (from != dispatch && edges.len > 2) { continue; }
+    for (j := 0usize; j < edges.len; j++) {
+      if (edges[j].block != header) { continue; }
+      const state := edges[j].arguments.asSlice()[0];
+      const target := dispatchTarget(f, header, dispatch, state);
+      if (target != ~0usize) {
+        try f.setEdge(from, j, target, emptyU64());
+        changed = true;
+      } else if (f.block(from).exit == BlockExit.Jump) {
+        // Promotion can already have joined two constant transitions into
+        // a single select. Branch on the same condition in that case.
+        const prod := f.producerOf(state);
+        if (prod == ~0usize || counts.asSlice()[@cast<usize>(state)] != 1) { continue; }
+        if let Operation.Select = f.instruction(prod).operation {
+          const ops := f.operandsOf(prod);
+          if (!plain(f.kindOf(ops[0])) || f.kindOf(ops[0]).bits != 1) { continue; }
+          const yes := dispatchTarget(f, header, dispatch, ops[1]);
+          const no := dispatchTarget(f, header, dispatch, ops[2]);
+          if (yes == ~0usize || no == ~0usize || yes == no) { continue; }
+          const cond := ops[0];
+          try f.setBranch(from, cond, yes, emptyU64(), no, emptyU64());
+          changed = true;
+        }
+      }
+    }
+  }
+  return .Ok(changed);
+}
+
+/// Specialize known state transitions at the end of native SSA optimization.
+/// Unlike regular threading, this can make a loop irreducible. Run only
+/// after all passes that require a natural loop header.
+pub fn threadDispatch(f: &mut SsaFunction) -> Result<bool, AllocError> {
+  const blocks := f.blocksSlice();
+  for (i := 1usize; i < blocks.len; i++) {
+    const b := &blocks[i];
+    if (b.exit != BlockExit.Switch || b.cases.len() < 8 || b.cases.len() > 256) { continue; }
+    const selector := f.value(b.value);
+    if (selector.definition != Definition.Parameter || !plain(selector.kind)
+      || selector.owner == 0 || f.block(selector.owner).parameters.len() != 1
+      || !emptyDispatch(f, i, ~0usize)) { continue; }
+    if (f.hasIndirectBranch() || f.hasReturnsTwice()) { return .Ok(false); }
+    return redirectDispatch(f, selector.owner, i);
+  }
+  return .Ok(false);
+}
+
 /// Bypass small switches whose selector is known on incoming edges after promotion.
 pub fn threadSwitches(function: &mut SsaFunction) -> Result<bool, AllocError> {
   for (i: usize = 1; i < function.blockCount(); i++) {
@@ -1400,4 +1510,71 @@ test "ssa_threading bypasses known switch cases and default but keeps a dynamic 
   expectEqual(f.block(f.block(left).edges.asSlice()[0].block).edges.asSlice()[0].block, hit);
   expectEqual(f.block(f.block(right).edges.asSlice()[0].block).edges.asSlice()[0].block, fallback);
   expectEqual(f.block(dynamic).edges.asSlice()[0].block, join);
+}
+
+test "ssa_threading only bypasses pure state dispatch with a private selector" {
+  a := testAlloc();
+  f := expectOk(SsaFunction.make(a, "switch_loop", 64));
+  const byte := Kind.integer(8);
+  f.setResult(byte);
+  input := expectOk(f.argument(byte));
+  flag := expectOk(f.argument(Kind.flag()));
+  entry := expectOk(f.newBlock());
+  header := expectOk(f.newBlock());
+  dispatch := expectOk(f.newBlock());
+  left := expectOk(f.newBlock());
+  right := expectOk(f.newBlock());
+  done := expectOk(f.newBlock());
+  fallback := expectOk(f.newBlock());
+  state := expectOk(f.addParameter(header, byte));
+  f.startBlock(entry);
+  initial: [1]u64 = { input };
+  _ := expectOk(f.jumpWith(header, initial[..]));
+  f.startBlock(header);
+  _ := expectOk(f.call("notify", emptyU64(), Kind.unit()));
+  zero := expectOk(f.integer(8, 0));
+  one := expectOk(f.integer(8, 1));
+  yes := expectOk(f.compare(Predicate.Ne, one, zero));
+  _ := expectOk(f.branchIf(yes, dispatch, fallback));
+  f.startBlock(dispatch);
+  cases: [16]u64 = {
+    255, @cast<u64>(left), 2, @cast<u64>(right), 3, @cast<u64>(done),
+    4, @cast<u64>(done), 5, @cast<u64>(done), 6, @cast<u64>(done), 7, @cast<u64>(done), 8, @cast<u64>(done)
+  };
+  _ := expectOk(f.switchOn(state, cases[..], fallback));
+  f.startBlock(left);
+  two: [1]u64 = { expectOk(f.integer(8, 2)) };
+  _ := expectOk(f.branchWith(flag, header, two[..], done, emptyU64()));
+  f.startBlock(right);
+  back := expectOk(f.integer(8, 255));
+  finish := expectOk(f.integer(8, 3));
+  conditional: [1]u64 = { expectOk(f.select(flag, back, finish)) };
+  _ := expectOk(f.jumpWith(header, conditional[..]));
+  f.startBlock(done);
+  _ := expectOk(f.ret(state));
+  f.startBlock(fallback);
+  _ := expectOk(f.ret(zero));
+  _ := expectOk(f.finish());
+  _ := expectOk(f.setEdge(dispatch, 8, header, two[..]));
+  expectNone(expectOk(verify.check(a, &f)));
+  f.setExitValue(done, finish);
+  expectFalse(expectOk(threadDispatch(&mut f))); // observable call
+  const callId := f.block(header).instructions.asSlice()[0];
+  f.remove(callId);
+  f.sweep();
+  f.setExitValue(header, flag);
+  expectFalse(expectOk(threadDispatch(&mut f))); // dynamic guard
+  f.setExitValue(header, yes);
+  f.setExitValue(done, state);
+  expectFalse(expectOk(threadDispatch(&mut f))); // state escapes
+  f.setExitValue(done, finish);
+  expectTrue(expectOk(threadDispatch(&mut f)));
+  expectNone(expectOk(verify.check(a, &f)));
+  expectEqual(f.block(entry).edges.asSlice()[0].block, header);
+  expectEqual(f.block(dispatch).edges.asSlice()[0].block, fallback);
+  expectEqual(f.block(dispatch).edges.asSlice()[8].block, right);
+  expectEqual(f.block(left).edges.asSlice()[0].block, right);
+  expectEqual(f.block(right).value, flag);
+  expectEqual(f.block(right).edges.asSlice()[0].block, left);
+  expectEqual(f.block(right).edges.asSlice()[1].block, done);
 }

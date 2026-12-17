@@ -55,6 +55,7 @@ import backend.ssa_legalize as ssa_legalize
 import backend.ssa_legalize { LegalizeOptions }
 import backend.ssa_pipeline as ssa_pipeline
 import backend.ssa_pipeline { Level, Skipped, SsaTarget }
+import backend.ssa_threading
 import backend.ssa_verification as ssa_verification
 import backend.x86_elf_object as x86_elf_object
 import backend.x86_emit as x86_emit
@@ -1061,14 +1062,12 @@ pub fn qualifyA64LocalSymbols(
   return .Ok(true);
 }
 
-/// Qualifies every TU-local function, data object, and relocation target inside `frag` with
-/// `__c_u<unitIdx>_` so multiple x86-64 ELF TUs linked into one executable never collide on
-/// `static` or `static inline` symbols (mirroring `qualifyA64LocalSymbols`).
-pub fn qualifyX86LocalSymbols(
+fn qualifyX86WithDebug(
   a: AllocRef,
   frag: &mut X86Fragment,
   locals: &[ByteBuf],
   unitIdx: usize,
+  debug: &mut Option<DwarfUnit>,
 ) -> Result<bool, AllocError> {
   if (locals.len == 0) {
     return .Ok(true);
@@ -1079,6 +1078,21 @@ pub fn qualifyX86LocalSymbols(
   const pBytes := prefix.asBytes();
   slots := try buildLocalNameSet(a, locals);
   slotSlice := slots.asSlice();
+  // Keep the address lookup key in sync with the linked definition.
+  // Leave the source name used for DW_AT_name unchanged.
+  if (Type.isVariant(debug, .Some)) {
+    du := &mut Type.payload(debug, .Some);
+    subs := du.subprograms.asMutSlice();
+    for (si := 0usize; si < subs.len; si++) {
+      match try qualifyNameWithIndex(a, subs[si].symbol.asBytes(), slotSlice, locals, pBytes) {
+        .Some(q) => {
+          subs[si].symbol = q;
+          subs[si].external = false;
+        },
+        .None => {},
+      };
+    }
+  }
   fns := frag.functions.asMutSlice();
   fi: usize = 0;
   while (fi < fns.len) {
@@ -1120,6 +1134,19 @@ pub fn qualifyX86LocalSymbols(
     oi = oi + 1;
   }
   return .Ok(true);
+}
+
+/// Qualifies every TU-local function, data object, and relocation target inside `frag` with
+/// `__c_u<unitIdx>_` so multiple x86-64 ELF TUs linked into one executable never collide on
+/// `static` or `static inline` symbols (mirroring `qualifyA64LocalSymbols`).
+pub fn qualifyX86LocalSymbols(
+  a: AllocRef,
+  frag: &mut X86Fragment,
+  locals: &[ByteBuf],
+  unitIdx: usize,
+) -> Result<bool, AllocError> {
+  debug: Option<DwarfUnit> = .None;
+  return qualifyX86WithDebug(a, frag, locals, unitIdx, &mut debug);
 }
 
 fn a64FragNeedsSymbol(frag: &A64Fragment, sym: &[u8]) -> bool {
@@ -1325,6 +1352,10 @@ impl UnitCodegenConfig {
   pub fn llvm(level: Level) -> UnitCodegenConfig {
     optimizing := level != Level.O0;
     budget := (level.isSize()) ? InlineBudget.size() : InlineBudget.speed();
+    if (level == Level.O2 || level == Level.O3) {
+      budget.loopStateThreshold = 768;
+      budget.numericThreshold = 2304;
+    }
     cfg: UnitCodegenConfig = {
       .optLevel = level,
       .backend = UnitBackend.Llvm,
@@ -1987,6 +2018,8 @@ fn optBodyKey(
   s.appendByte(cfg.enableInline ? 1 : 0);
   s.appendWord(@cast<u64>(cfg.inlineBudget.threshold), 8);
   s.appendWord(@cast<u64>(cfg.inlineBudget.smallCalleeInstructions), 8);
+  s.appendWord(@cast<u64>(cfg.inlineBudget.loopStateThreshold), 8);
+  s.appendWord(@cast<u64>(cfg.inlineBudget.numericThreshold), 8);
   s.appendByte(cfg.optLevel == Level.O3 ? 1 : 0);
   s.appendWord(cfg.x86Features, 8);
   s.appendWord(constArgHash, 8);
@@ -2333,7 +2366,8 @@ fn emitUnitWhole(
         false,
         hasX86Fma,
         &mut unitFacts,
-        false
+        false,
+        isX86Linux && (!isLlvm || cfg.optLevel == Level.O0)
       );
       if (x86FeatSlice.len > 0) {
         _ := try lowered.function.setFeatures(x86FeatSlice);
@@ -2348,8 +2382,15 @@ fn emitUnitWhole(
       // A computed-goto function keeps its one shared dispatch block until
       // `desugarIndirectBranch` copies it into each site; cleaning it up first loses the copies.
       if (cfg.optLevel != Level.O0 && !lowered.function.hasIndirectBranch()) {
+        // A caller need not inherit the callee's private read-only objects.
+        // Fold constant loads while those images are available, before the
+        // inliner hashes the body or copies it into callers.
+        if (!isLlvm && cfg.enableInline && cfg.optLevel.isSpeed() && !bodies[fs.bodyIndex].staticLocals.isEmpty()) {
+          const known := try collectLocalRoObjects(a, lowered.localObjects.asSlice());
+          _ := try ssa_data.foldReadonlyLoads(&mut lowered.function, known.asSlice());
+        }
         _ := try ssa_pipeline.preInlineCleanWithObjects<CDataObject>(&mut lowered.function, cfg.optLevel, &skipped, lowered.localObjects.asSlice());
-      } else {
+      } else if (!isLlvm || !isX86Linux || cfg.optLevel != Level.O0 || ssa_pipeline.promoteForLlvmDebug(&lowered.function)) {
         _ := try ssa_pipeline.prepare(&mut lowered.function, Level.O0, &skipped, false, false);
       }
       attributes := lowered.function.cAttributes;
@@ -2607,7 +2648,12 @@ fn emitUnitWhole(
 
     if (isLlvm) {
       if (cfg.enableInline) {
-        _ := try ssa_pipeline.prepare(&mut cand.function, Level.O0, &skipped, false, false);
+        const reader := isX86Linux && cfg.optLevel.isSpeed() && ssa_pipeline.byteReader(&cand.function);
+        _ := try ssa_pipeline.prepare(&mut cand.function, reader ? cfg.optLevel : Level.O0, &skipped, false, false);
+        if (isX86Linux && !cfg.emitDebug && (cfg.optLevel == Level.O2 || cfg.optLevel == Level.O3)) {
+          _ := try ssa_threading.threadDispatch(&mut cand.function);
+          ssa_pipeline.hintFloatGuards(&mut cand.function);
+        }
       }
       li: usize = 0;
       lobjs := info.localObjects.asSlice();
@@ -2765,6 +2811,7 @@ fn emitUnitWhole(
           localRo.asSlice(),
           isAarch64 ? SsaTarget.Neon : isX86Linux ? SsaTarget.X86 : SsaTarget.Generic, .Some(&mut tables)
         );
+        if (isX86Linux && !cfg.emitDebug && cfg.optLevel == Level.O2) { _ := try ssa_threading.threadDispatch(&mut cand.function); }
         while (tables.len() != 0) {
           if let .Some(data) = tables.pop() {
             const size := @cast<u64>(data.image.len());
@@ -3315,7 +3362,8 @@ fn emitSingleDirectBodyMiss(
     cfg.emitDebug && optLevel == Level.O0,
     hasX86Fma,
     unitFacts,
-    cfg.emitDebug && isX86Linux
+    cfg.emitDebug && isX86Linux,
+    isX86Linux && optLevel == Level.O0
   );
   if (x86FeatSlice.len > 0) {
     _ := try lowered.function.setFeatures(x86FeatSlice);
@@ -4510,12 +4558,24 @@ pub fn linkX86ElfExecutable(
   const withDebug := hasDebugUnits(units);
   merged := X86Fragment.new(a);
   multiTu := units.len > 1 || nativeInputs.len > 0;
+  // Avoid moving large tables of owned function bodies as the merged
+  // fragment grows. Each incoming definition is appended exactly once.
+  if (units.len > 1) {
+    functions := 0usize;
+    objects := 0usize;
+    for (j := 0usize; j < units.len; j++) {
+      functions += units[j].x86Fragment.functions.len();
+      objects += units[j].x86Fragment.objects.len();
+    }
+    _ := try cuMapAllocBool(merged.functions.reserve(functions));
+    _ := try cuMapAllocBool(merged.objects.reserve(objects));
+  }
   i: usize = 0;
   while (i < units.len) {
     fragment := replace(&mut units[i].x86Fragment, X86Fragment.new(a));
     if (multiTu) {
       _ := try cuMapAllocBool(
-        qualifyX86LocalSymbols(a, &mut fragment, units[i].localSymbols.asSlice(), i)
+        qualifyX86WithDebug(a, &mut fragment, units[i].localSymbols.asSlice(), i, &mut units[i].dwarfUnit)
       );
     }
     _ := try cuMapAllocBool(appendX86Fragment(&mut merged, fragment));

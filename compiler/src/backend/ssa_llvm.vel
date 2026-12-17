@@ -1854,7 +1854,12 @@ impl Emitter {
           effRhs := rhs;
           if (!floating
             && (operation == Binary.Shl || operation == Binary.LShr || operation == Binary.AShr)) {
-            effRhs = try mapAllocU64(maskShiftAmount(module, inst.kind, rhs));
+            // Bits constants are scalars or uniform splats. An in-range
+            // count is already valid for LLVM even without an optimizer.
+            if (!f.isBits(ops[1]) || f.constantOf(ops[1]).high != 0
+              || f.constantOf(ops[1]).low >= @cast<u64>(inst.kind.bits)) {
+              effRhs = try mapAllocU64(maskShiftAmount(module, inst.kind, rhs));
+            }
           }
           const code := try binaryOpcode(operation, floating);
           const res := try mapAllocU64(module.binary(code, lhs, effRhs, 0));
@@ -2841,7 +2846,7 @@ impl Emitter {
       _ := try mapAllocBool(self.rpoPos.push(0));
       _ := try self.emitEntry(module, f, renames);
     } else if (blockCount > 1) {
-      const graph := try mapAllocGraph(SsaGraph.of(a, f));
+      const graph := try mapAllocGraph(SsaGraph.forBitcode(a, f));
       _ := try self.splitParallelEdges(module, f, &graph);
       const rpo := graph.reversePostorder();
       _ := try mapAllocBool(self.rpoPos.pushRepeated(U64_MAX, blockCount));
@@ -3365,7 +3370,11 @@ test "backend.ssa_llvm lowers control flow, phis, switches, memory, calls, data 
 
   // Integer intrinsics: shift masking, SMulHi, overflow, saturate, rotate, bit count, extreme.
   const shlVal := expectOk(helper.binary(Binary.Shl, loaded, hB));
-  const hiMul := expectOk(helper.binary(Binary.SMulHi, shlVal, hB));
+  const shift8 := expectOk(helper.integer(64, 8));
+  const shift65 := expectOk(helper.integer(64, 65));
+  const narrow := expectOk(helper.binary(Binary.LShr, shlVal, shift8));
+  const wrapped := expectOk(helper.binary(Binary.AShr, narrow, shift65));
+  const hiMul := expectOk(helper.binary(Binary.SMulHi, wrapped, hB));
   const ovf := expectOk(helper.overflowing(Binary.Add, true, hiMul, hA));
   const sat := expectOk(helper.saturating(Binary.Sub, false, ovf.value, hB));
   const rot := expectOk(helper.rotate(true, sat, hB));
@@ -3499,6 +3508,9 @@ test "backend.ssa_llvm lowers control flow, phis, switches, memory, calls, data 
   expectTrue(containsBytes(irBytes, "@llvm.memset.p0.i64"));
   expectTrue(containsBytes(irBytes, "@llvm.stacksave.p0"));
   expectTrue(containsBytes(irBytes, "@llvm.stackrestore.p0"));
+  expectTrue(!containsBytes(irBytes, "and i64 8, 63"));
+  expectTrue(containsBytes(irBytes, "and i64 65, 63"));
+  expectTrue(containsBytes(irBytes, "and i64 %p1, 63"));
   expectTrue(containsBytes(irBytes, "@llvm.sadd.with.overflow.i64"));
   expectTrue(containsBytes(irBytes, "@llvm.usub.sat.i64"));
   expectTrue(containsBytes(irBytes, "@llvm.fshl.i64"));

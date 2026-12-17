@@ -1,10 +1,10 @@
-//! Single-register selection for unoptimized scalar functions.
+//! Linear selection for scalar functions and guarded early returns.
 import backend.ssa_function {
-  AbiExtension, AbiValueClass, Binary, BlockExit, Kind, Operation, ParameterAbi, SsaFunction, none,
+  AbiExtension, AbiValueClass, Binary, BlockExit, Kind, Operation, ParameterAbi, Predicate, SsaFunction, none,
 }
 import backend.x86_emit.state as xst
 import backend.x86_encode as enc
-import backend.x86_encode { Alu }
+import backend.x86_encode { Alu, Mem as X86Mem }
 import backend.x86_frame { regNone }
 import backend.x86_object { Function, Relocation, RelocationKind, RodataJumpEntry }
 import backend.x86_unwind { UnwindInfo }
@@ -28,6 +28,212 @@ fn argumentRegister(args: &[u64], value: u64) -> u8 {
     if (args[i] == value) { return xst.sysvGpArg(i); }
   }
   return regNone();
+}
+
+// The first two integer arguments occupy rdi and rsi. Only caller-saved
+// registers outside that pair may hold temporary values before the prologue.
+// A value whose register has been recycled makes selection fail.
+fn prefixRegister(args: &[u64], regs: &[u8], values: &[u64], value: u64) -> u8 {
+  if (value == none()) { return regNone(); }
+  for (i := 0usize; i < values.len; i++) {
+    if (values[i] == value + 1) { return regs[i]; }
+  }
+  return argumentRegister(args, value);
+}
+
+// Match a comparison of an argument field with zero. Reject every other
+// instruction, including volatile accesses. A failed guard restarts at the
+// normal entry and may repeat these reads, never any side effects.
+fn emitFieldGuard(out: &mut ByteBuf, f: &SsaFunction, block: usize, side: usize) -> Result<u8, AllocError> {
+  const b := f.block(block);
+  const ids := b.instructions.asSlice();
+  if (b.exit != BlockExit.Branch || !b.parameters.isEmpty() || ids.len > 4) { return .Ok(255); }
+  value := none();
+  address := none();
+  disp: u64 = 0;
+  cc := enc.ccNe();
+  for (i: usize = 0; i < ids.len; i++) {
+    const inst := f.instructionRef(ids[i]);
+    if (inst.removed) { continue; }
+    const ops := f.operandsOfInst(inst);
+    match inst.operation {
+      Operation.Offset { offset } => {
+        if (value != none() || address != none() || offset > 2147483647 || !f.kindOf(ops[0]).isAddress()) { return .Ok(255); }
+        address = inst.result;
+        disp = offset;
+        continue;
+      },
+      Operation.Load { offset, isVolatile, .. } => {
+        if (value != none() || isVolatile || offset > 2147483647 || !inst.kind.isInteger()
+          || inst.kind.isVector() || !f.kindOf(ops[0]).isAddress()) { return .Ok(255); }
+        if (address != none() && (ops[0] != address || offset + disp > 2147483647)) { return .Ok(255); }
+        const src := address == none() ? ops[0] : f.operandsOf(f.producerOf(address))[0];
+        const base := argumentRegister(f.arguments.asSlice(), src);
+        if (base == regNone()) { return .Ok(255); }
+        const mem := X86Mem.baseDisp(base, @cast<i32>(offset + disp));
+        if (inst.kind.bits == 1) { _ := try enc.testMi8(out, mem, 1); }
+        else if (inst.kind.bits == 8) { _ := try enc.aluMi8(out, Alu.Cmp, mem, 0); }
+        else if (inst.kind.bits == 16) { _ := try enc.aluMi16(out, Alu.Cmp, mem, 0); }
+        else if (inst.kind.bits == 32) { _ := try enc.aluMi32(out, Alu.Cmp, mem, 0); }
+        else if (inst.kind.bits == 64) { _ := try enc.aluMi64(out, Alu.Cmp, mem, 0); }
+        else { return .Ok(255); }
+      },
+      Operation.Compare { predicate } => {
+        if (value == none() || (predicate != Predicate.Eq && predicate != Predicate.Ne)
+          || ops[0] != value || !f.isBits(ops[1]) || f.constantOf(ops[1]).low != 0) { return .Ok(255); }
+        if (predicate == Predicate.Eq) { cc = enc.invertCc(cc); }
+      },
+      _ => { return .Ok(255); },
+    }
+    value = inst.result;
+  }
+  if (value == none() || b.value != value || f.kindOf(value).bits != 1) { return .Ok(255); }
+  return .Ok(side == 0 ? enc.invertCc(cc) : cc);
+}
+
+fn twoGuardReturn(out: &mut ByteBuf, f: &SsaFunction) -> Result<bool, AllocError> {
+  const edges := f.block(0).edges.asSlice();
+  for (i: usize = 0; i < 2; i++) {
+    const next := edges[i].block;
+    if (next == 0 || f.block(next).exit != BlockExit.Branch || !edges[i].arguments.isEmpty()) { continue; }
+    const inner := f.block(next).edges.asSlice();
+    for (j: usize = 0; j < 2; j++) {
+      const leaf := f.block(inner[j].block);
+      if (leaf.exit != BlockExit.Return || !leaf.parameters.isEmpty() || !leaf.instructions.isEmpty()
+        || leaf.value != none() || !inner[j].arguments.isEmpty()) { continue; }
+      const first := try emitFieldGuard(out, f, 0, i);
+      if (first == 255) { return .Ok(false); }
+      const jump := out.len();
+      try enc.jccRel8(out, first, 0);
+      const second := try emitFieldGuard(out, f, next, j);
+      if (second == 255) { return .Ok(false); }
+      try enc.jccRel8(out, second, 1);
+      try enc.ret(out);
+      const end := out.len();
+      enc.patchRel8(out, jump, true, first, end);
+      return .Ok(true);
+    }
+  }
+  return .Ok(false);
+}
+
+/// Copy a short guarded return in front of the ordinary function. A miss
+/// restarts at its prologue, so the guard may only perform replayable loads
+/// and arithmetic. The leaf can have other predecessors in the original body.
+/// The caller discards the entire prefix if any instruction is unsupported.
+pub fn guardedReturn(out: &mut ByteBuf, f: &SsaFunction) -> Result<bool, AllocError> {
+  const args := f.arguments.asSlice();
+  // Both conventions use the same incoming GP registers. A constant
+  // integer can be materialized in rax after the final use of the inputs.
+  if (!f.result.isUnit() && (!f.result.isInteger() || f.result.isVector() || f.result.bits > 64
+    || f.resultClass != AbiValueClass.Default || f.resultExtension != AbiExtension.None)) { return .Ok(false); }
+  if (f.variadic || !f.secondResultKind.isUnit() || f.addressBits != 64 || args.len == 0 || args.len > 2
+    || f.blockCount() < 3 || f.hasReturnsTwice() || f.hasIndirectBranch()) { return .Ok(false); }
+  const entry := f.block(0);
+  if (entry.exit != BlockExit.Branch || entry.instructions.len() > 8) { return .Ok(false); }
+  for (i := 0usize; i < args.len; i++) {
+    const k := f.kindOf(args[i]);
+    const abi := f.argumentAbi(i);
+    if (k.isVector() || k.bits > 64 || !(k.isAddress() || k.isInteger())
+      || f.isReturnAddress(args[i]) || abi.byvalSize != 0 || abi.sret || abi.groupRemaining != 0 || abi.stackAlignment != 0
+      || f.argumentValueClass(i) != AbiValueClass.Default) { return .Ok(false); }
+  }
+
+  const edges := entry.edges.asSlice();
+  const side := f.block(edges[0].block).exit == BlockExit.Return ? 0usize : 1usize;
+  const leaf := f.block(edges[side].block);
+  if (leaf.exit != BlockExit.Return) {
+    if (!f.result.isUnit()) { return .Ok(false); }
+    return twoGuardReturn(out, f);
+  }
+  if (leaf.parameters.len() != 0 || leaf.instructions.len() > 16
+    || edges[side].arguments.len() != 0) { return .Ok(false); }
+  if (f.result.isUnit()) {
+    if (leaf.value != none()) { return .Ok(false); }
+  } else if (leaf.value == none() || !f.isBits(leaf.value)) { return .Ok(false); }
+  regs: [7]u8 = {
+    enc.rax(), enc.rcx(), enc.rdx(), enc.r8(), enc.r9(), enc.r10(), enc.r11()
+  };
+  // Store value IDs plus one so that zero marks an unassigned register.
+  values: [7]u64 = {};
+  next := 0usize;
+  jump := ~0usize;
+  cc := enc.ccE();
+  loaded := false;
+  for (part := 0usize; part < 2; part++) {
+    const ids := part == 0 ? entry.instructions.asSlice() : leaf.instructions.asSlice();
+    for (i := 0usize; i < ids.len; i++) {
+      const inst := f.instructionRef(ids[i]);
+      if (inst.removed) { continue; }
+      if (part == 0 && jump != ~0usize) { return .Ok(false); }
+      const ops := f.operandsOfInst(inst);
+      if (ops.len == 0 || ops.len > 2 || inst.kind.isVector() || inst.kind.isFloat()) { return .Ok(false); }
+      const left := prefixRegister(args, regs[..], values[..], ops[0]);
+      const right := ops.len == 2 ? prefixRegister(args, regs[..], values[..], ops[1]) : regNone();
+      const dst := regs[next];
+      match inst.operation {
+        Operation.Load { offset, isVolatile, .. } => {
+          if (left == regNone() || isVolatile || offset > 2147483647 || inst.kind.bits != 64) { return .Ok(false); }
+          loaded = true;
+          _ := try enc.movRm64(out, dst, X86Mem.baseDisp(left, @cast<i32>(offset)));
+        },
+        Operation.Offset { offset } => {
+          if (left == regNone() || offset > 2147483647) { return .Ok(false); }
+          _ := try enc.lea64(out, dst, X86Mem.baseDisp(left, @cast<i32>(offset)));
+        },
+        Operation.Binary { operation } => {
+          if (operation != Binary.Add || left == regNone() || inst.kind.bits != 64) { return .Ok(false); }
+          const imm := xst.constBitsImm32(f, ops[1], 64);
+          if (!imm.ok) { return .Ok(false); }
+          _ := try enc.lea64(out, dst, X86Mem.baseDisp(left, imm.value));
+        },
+        Operation.Index => {
+          if (left == regNone() || right == regNone() || f.kindOf(ops[1]).bits != 64) { return .Ok(false); }
+          _ := try enc.lea64(out, dst, X86Mem.baseIndex(left, right, 1, 0));
+        },
+        Operation.Compare { predicate } => {
+          if (part != 0 || !loaded || entry.value != inst.result || left == regNone() || right == regNone()
+            || f.kindOf(ops[0]).bits != 64) { return .Ok(false); }
+          cc = match predicate {
+            Predicate.Ult => enc.ccB(), Predicate.Ule => enc.ccBe(),
+            Predicate.Ugt => enc.ccA(), Predicate.Uge => enc.ccAe(),
+            Predicate.Eq => enc.ccE(), Predicate.Ne => enc.ccNe(),
+            _ => { return .Ok(false); },
+          };
+          if (side == 0) { cc = enc.invertCc(cc); }
+          try enc.aluRr64(out, Alu.Cmp, left, right);
+          jump = out.len();
+          try enc.jccRel8(out, cc, 0);
+          continue;
+        },
+        Operation.Store { offset, isVolatile, .. } => {
+          if (part == 0 || isVolatile || offset > 2147483647 || right == regNone()) { return .Ok(false); }
+          const address := X86Mem.baseDisp(right, @cast<i32>(offset));
+          const k := f.kindOf(ops[0]);
+          if (k.isVector() || k.isFloat()) { return .Ok(false); }
+          if (k.bits == 8 && f.isBits(ops[0])) {
+            _ := try enc.movMi8(out, address, @cast<u8>(f.constantOf(ops[0]).low));
+          } else if (left == regNone()) { return .Ok(false); }
+          else if (k.bits == 8) { _ := try enc.movMr8(out, address, left); }
+          else if (k.bits == 64) { _ := try enc.movMr64(out, address, left); }
+          else { return .Ok(false); }
+          continue;
+        },
+        _ => { return .Ok(false); },
+      }
+      values[next] = inst.result + 1;
+      next = (next + 1) % 7;
+    }
+  }
+  if (!f.result.isUnit()) {
+    try enc.movImm64(out, enc.rax(), f.constantOf(leaf.value).low);
+  }
+  // Keep the short branch and the frame's byte-sized unwind offsets in range.
+  if (jump == ~0usize || out.len() >= 96) { return .Ok(false); }
+  try enc.ret(out);
+  const end := out.len();
+  enc.patchRel8(out, jump, true, cc, end);
+  return .Ok(true);
 }
 
 // A call may reuse the incoming registers only if it forwards a prefix of

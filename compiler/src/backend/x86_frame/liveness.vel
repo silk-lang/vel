@@ -2211,10 +2211,17 @@ pub fn buildOrderAndIntervals(
     } else if (info.kind.form == Form.Float) {
       hasFloatOrVec = true;
     }
-    // Constants and arguments have no block definition. Their intervals
-    // use the back-edge rule, so they never need a block-use list.
+    // A deferred call can jump backward to a merge without forming a loop.
+    // In small acyclic functions, treat arguments as defined at entry so
+    // the predecessor walk extends them through the call only if needed.
+    // The blanket back-edge rule would keep even dying call operands live
+    // until the end of the deferred block.
     if (collectLive && (info.definition == Definition.Const || info.definition == Definition.Argument)) {
-      live[v].head = USIZE_MAX;
+      if (info.definition == Definition.Argument && anyDeferred && loopsHeader.len == 0 && blockCount <= 64) {
+        live[v].defBlock = 0;
+      } else {
+        live[v].head = USIZE_MAX;
+      }
     }
     sz := 0usize;
     if (info.definition != Definition.Const) {
@@ -2304,6 +2311,7 @@ pub fn buildOrderAndIntervals(
   hasMidBodyRspAdjust := function.resultClass == AbiValueClass.X87 || function.resultClass == AbiValueClass.VectorRegister;
   hasInlineAsm := false;
   hasAddress := false;
+  hasTrunc := false;
   hasMemory := false;
   hasCall := false;
   soleCall := ~0usize;
@@ -2339,7 +2347,7 @@ pub fn buildOrderAndIntervals(
   // In a short branchy function, preserving live values at conditional
   // calls can leave the common path free of callee saves. Bound the number
   // of sites so that computing the per-call save masks stays linear.
-  const considerLocalSaves := level == OptLevel.O3 && loopsHeader.len == 0 && switchCount == 0
+  const considerLocalSaves := (level == OptLevel.O3 || (level == OptLevel.O2 && predStart.len() > blockCount)) && loopsHeader.len == 0 && switchCount == 0
     && hasBranch && blockCount >= 4 && blockCount <= 64;
   allowColdCallSave := isOpt && (loopsHeader.len != 0 || considerLocalSaves);
 
@@ -2738,6 +2746,7 @@ pub fn buildOrderAndIntervals(
             }
           },
           Operation.Cast { operation } => {
+            if (operation == Cast.Trunc) { hasTrunc = true; }
             if (hasVec && operation == Cast.Bitcast && ops.len >= 1usize && inst.result != noVal) {
               if (valsPool[@cast<usize>(ops[0])].kind.isVector() && !supXmmVec) {
                 const rIdx := @cast<usize>(inst.result);
@@ -2816,7 +2825,7 @@ pub fn buildOrderAndIntervals(
           // RSP-relative locals require a fixed stack pointer through argument
           // setup. Restrict nonleaf frames to register-only scalar calls. The
           // safe-call check excludes byval arguments and runtime helper calls.
-          if (level == OptLevel.O3 && !hasMidBodyRspAdjust) {
+          if ((level == OptLevel.O3 || considerLocalSaves) && !hasMidBodyRspAdjust) {
             if (!isSafeCall || inst.kind.isVector() || inst.kind.bits > 64 || ops.len > 6) {
               hasMidBodyRspAdjust = true;
             } else {
@@ -2831,7 +2840,8 @@ pub fn buildOrderAndIntervals(
           }
           if (hasFloatOrVec) { try clobberXmmPoints.push(pt); }
         }
-        if (isOpt && hasSpecialEffects && !hasMidBodyRspAdjust && instMayAdjustRspRef(function, inst, ops, valsPool, instsPool, supXmmVec, supGprMask, features)) {
+        if ((isOpt || (blockCount == 1 && !hasCall)) && hasSpecialEffects && !hasMidBodyRspAdjust
+          && instMayAdjustRspRef(function, inst, ops, valsPool, instsPool, supXmmVec, supGprMask, features)) {
           hasMidBodyRspAdjust = true;
         }
       }
@@ -3010,6 +3020,7 @@ pub fn buildOrderAndIntervals(
   // At O0 the only address folds consume an Offset or Index in a Load
   // or Store. Keep the zero kind table and omit its payloads if impossible.
   if (isOpt || (hasMemory && hasAddress)) {
+    if (!isOpt && hasTrunc) { fusedTrunc = try Vec<u8>.zeroed(alloc, valueCount); }
     try fillMaxU64(&mut foldedAddrBase, valueCount);
     try fillMaxU64(&mut foldedAddrIndex, valueCount);
     try fillOneU8(&mut foldedAddrScale, valueCount);
@@ -3026,6 +3037,20 @@ pub fn buildOrderAndIntervals(
   plan.hasVaStart = hasVaStart;
   if (!hasMidBodyRspAdjust && !hasStackIncomingArgs && !usesFrameAddress && !hasReturnsTwice) {
     plan.soleCall = soleCall;
+  }
+  // At O2 limit local saves to calls on a conditional arm that rejoins
+  // the function. Avoid pushing save/restore pairs into the common path.
+  if (considerLocalSaves && level == OptLevel.O2 && coldCalls.len() <= 3) {
+    for (i := 0usize; i < coldCalls.len(); i++) {
+      const arm := instsPool[coldCalls.asSlice()[i].instId].block;
+      const lo := predStart.asSlice()[arm];
+      if (blocksPool[arm].exit != BlockExit.Jump || predStart.asSlice()[arm + 1] != lo + 1
+        || blocksPool[predList.asSlice()[lo]].exit != BlockExit.Branch) {
+        allowColdCallSave = false;
+        coldCalls.clear();
+        break;
+      }
+    }
   }
   // Stay with the ordinary allocation if entry calls are unavoidable, or
   // a call needs special stack handling. No call may be silently dropped

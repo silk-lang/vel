@@ -308,6 +308,76 @@ test "x86_frame loop liveness, call clobbers, callee-saved regs, and register sp
   }
 }
 
+test "x86_frame a deferred call saves only arguments needed after the call" {
+  const a := testAlloc();
+  const word := Kind.integer(64);
+  for (variant := 0usize; variant < 2; variant++) {
+    f := expectOk(SsaFunction.make(a, "deferred", 64));
+    x := expectOk(f.argument(word));
+    entry := expectOk(f.newBlock());
+    check := expectOk(f.newBlock());
+    slow := expectOk(f.newBlock());
+    merge := expectOk(f.newBlock());
+    result := expectOk(f.addParameter(merge, word));
+    empty: &[u64] = { .ptr = nullptr, .len = 0 };
+    f.startBlock(entry);
+    _ := expectOk(f.jumpWith(check, empty));
+    f.startBlock(check);
+    zero := expectOk(f.constant(word, 0));
+    cond := expectOk(f.compare(Predicate.Ult, zero, x));
+    direct: [1]u64 = { zero };
+    _ := expectOk(f.branchWith(cond, slow, empty, merge, direct[..]));
+    f.startBlock(slow);
+    args: [1]u64 = { x };
+    callId := f.instructionCount();
+    y := expectOk(f.call("work", args[..], word));
+    viaCall: [1]u64 = { y };
+    _ := expectOk(f.jumpWith(merge, viaCall[..]));
+    f.startBlock(merge);
+    out := result;
+    if (variant == 1) { out = expectOk(f.binary(Binary.Add, result, x)); }
+    _ := expectOk(f.ret(out));
+    _ := expectOk(f.finish());
+
+    fp := expectOk(plan(a, &f, OptLevel.O2));
+    expectEqual(fp.blockOrder.asSlice()[3], slow);
+    expectTrue(fp.coldCallSaveMask.len() > callId);
+    if (variant == 0) {
+      expectEqual(fp.coldCallSaveMask.asSlice()[callId], 0u8);
+      expectEqual(fp.callerSaveOffset, 0i32);
+    } else {
+      expectTrue(fp.coldCallSaveMask.asSlice()[callId] != 0);
+      expectTrue(fp.callerSaveOffset <= -48);
+    }
+  }
+}
+
+test "x86_frame permits a folded argument field guard before the prologue" {
+  const a := testAlloc();
+  const word := Kind.integer(32);
+  f := expectOk(SsaFunction.make(a, "field_guard", 64));
+  ptr := expectOk(f.argument(Kind.address(64)));
+  entry := expectOk(f.newBlock());
+  done := expectOk(f.newBlock());
+  work := expectOk(f.newBlock());
+  f.startBlock(entry);
+  field := expectOk(f.offset(ptr, 8));
+  before := expectOk(f.load(word, field, 0, 4));
+  zero := expectOk(f.constant(word, 0));
+  cond := expectOk(f.compare(Predicate.Eq, before, zero));
+  _ := expectOk(f.branchIf(cond, done, work));
+  f.startBlock(done);
+  _ := expectOk(f.ret(zero));
+  f.startBlock(work);
+  args: [1]u64 = { ptr };
+  _ := expectOk(f.call("update", args[..], Kind.unit()));
+  after := expectOk(f.load(word, field, 0, 4));
+  _ := expectOk(f.ret(after));
+  _ := expectOk(f.finish());
+  fp := expectOk(plan(a, &f, OptLevel.O2));
+  expectEqual(fp.shrinkWrapLeafBlock, done);
+}
+
 test "x86_frame guarded fallback saves live caller registers at the call" {
   const a := testAlloc();
   const word := Kind.integer(64);

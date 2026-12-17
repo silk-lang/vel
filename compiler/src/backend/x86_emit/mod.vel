@@ -60,7 +60,7 @@ pub fn emit(a: AllocRef, function: &SsaFunction, symbol: &[u8], exported: &[u8],
 pub fn emitWithSeen(a: AllocRef, function: &SsaFunction, symbol: &[u8], exported: &[u8], seenSymbol: &[u8], level: OptLevel) -> Result<Function, ObjectError>;
 pub fn emitWithSlots(a: AllocRef, function: &SsaFunction, symbol: &[u8], exported: &[u8], seenSymbol: &[u8], level: OptLevel, wantSlots: bool, slotOffsets: &mut Vec<i32>) -> Result<Function, ObjectError>;
 fn prepareEmitter(em: &mut xst.Emitter, function: &SsaFunction, symbol: &[u8], wantSlots: bool, slotOffsets: &mut Vec<i32>) -> Result<bool, AllocError>;
-fn emitBody(em: &mut xst.Emitter, function: &SsaFunction, seenSymbol: &[u8], deferred: usize, retry: &mut bool) -> Result<bool, AllocError>;
+fn emitBody(em: &mut xst.Emitter, function: &SsaFunction, seenSymbol: &[u8], deferred: usize, retry: &mut bool, debugOffsets: &mut [i32]) -> Result<bool, AllocError>;
 
 /// Emits x86-64 Linux ELF64 machine code for `function` under `symbol` (and optional `exported`
 /// C alias) at optimization `level` (`OptLevel`), without a `silk_seen` entry store.
@@ -226,8 +226,20 @@ fn emitPlanned(
     .Err(e) => { return .Err(ObjectError.Alloc(e)); },
   };
   const deferred := tryDefer && !wantSlots && seenSymbol.len == 0 ? guardCallBlock(&em, function) : ~0usize;
+  // A shared early return can precede the frame without changing the
+  // original block layout. Only framed code records absolute unwind offsets.
+  if (level.isSpeed() && !wantSlots && seenSymbol.len == 0 && em.code.len() == 0
+    && deferred == ~0usize && em.frame.shrinkWrapLeafBlock == ~0usize && !em.frame.omitFramePointer
+    && em.frame.savedCount > 0 && !em.frame.exposesFrame && !em.frame.hasDynamicSlot
+    && !em.frame.hasVaStart && !em.frame.hasInlineAsm && !xst.isNakedFunction(function)) {
+    match linear.guardedReturn(&mut em.code, function) {
+      .Ok(matched) => { if (!matched) { em.code.clear(); } },
+      .Err(e) => { return .Err(ObjectError.Alloc(e)); },
+    };
+  }
   retry := false;
-  const align32 := match emitBody(&mut em, function, seenSymbol, deferred, &mut retry) {
+  const start := wantSlots ? slotOffsets.len() - em.frame.slotOffsets.len() : slotOffsets.len();
+  const align32 := match emitBody(&mut em, function, seenSymbol, deferred, &mut retry, slotOffsets.asMutSlice()[start..]) {
     .Ok(al) => al,
     .Err(e) => {
       if (em.hasUnsupported) {
@@ -471,7 +483,7 @@ fn guardCallBlock(em: &xst.Emitter, function: &SsaFunction) -> usize {
   return ~0usize;
 }
 
-fn emitBody(em: &mut xst.Emitter, function: &SsaFunction, seenSymbol: &[u8], deferred: usize, retry: &mut bool) -> Result<bool, AllocError> {
+fn emitBody(em: &mut xst.Emitter, function: &SsaFunction, seenSymbol: &[u8], deferred: usize, retry: &mut bool, debugOffsets: &mut [i32]) -> Result<bool, AllocError> {
   const a := em.alloc;
   const naked := xst.isNakedFunction(function);
   didShrinkWrap := false;
@@ -578,7 +590,7 @@ fn emitBody(em: &mut xst.Emitter, function: &SsaFunction, seenSymbol: &[u8], def
       em.frame.omitFramePointer = true;
     }
     try xst.emitPrologue(em, function);
-    try xmem.emitIncomingParams(em, function);
+    try xmem.emitIncomingParams(em, function, debugOffsets);
     if (em.frame.hoistedSym0 != ~0usize && em.frame.hoistedSymReg0 != xf.regNone()) {
       const sym := em.frame.hoistedSym0;
       const reg := em.frame.hoistedSymReg0;
@@ -690,7 +702,10 @@ fn emitBody(em: &mut xst.Emitter, function: &SsaFunction, seenSymbol: &[u8], def
     if (b == deferred) {
       // Prologue offsets occupy one byte in the unwind record. Re-emit with
       // an ordinary entry frame if the frameless prefix is too large.
-      if (off > 251) { *retry = true; return .Ok(false); }
+      if (off > 251) {
+        *retry = true;
+        return .Ok(false);
+      }
       em.frame.omitFramePointer = false;
       try xst.emitPrologue(em, function);
     }
@@ -1042,6 +1057,42 @@ test "x86_emit counted loop phis, branch fusion, switch jump table, and relaxBra
   while (ji < jSl.len) {
     expectTrue(jSl[ji].targetCodeOffset < fnSw.code.len());
     ji = ji + 1usize;
+  }
+}
+
+test "x86_emit guarded C store shares a return only for a replayable guard and a plain leaf" {
+  const a := testAlloc();
+  const k := Kind.integer(64);
+  for (variant := 0usize; variant < 4; variant++) {
+    f := expectOk(SsaFunction.new(a, "guarded", 64));
+    f.setCallingConvention(CallingConvention.C, false, AbiExtension.None);
+    ptr := expectOk(f.argument(Kind.address(64)));
+    n := expectOk(f.argument(k));
+    f.setResult(Kind.unit());
+    entry := expectOk(f.newBlock());
+    slow := expectOk(f.newBlock());
+    leaf := expectOk(f.newBlock());
+    f.startBlock(entry);
+    if (variant == 2) { _ := expectOk(f.store(n, ptr, 16, 8)); }
+    x := variant == 1 ? expectOk(f.loadVolatile(k, ptr, 0, 8)) : expectOk(f.load(k, ptr, 0, 8));
+    small := expectOk(f.compare(Predicate.Ult, x, n));
+    _ := expectOk(f.branchIf(small, leaf, slow));
+    f.startBlock(slow);
+    args: [1]u64 = { ptr };
+    _ := expectOk(f.call("grow", &args, Kind.unit()));
+    _ := expectOk(f.jump(leaf));
+    f.startBlock(leaf);
+    // Rejecting the leaf must also discard the partially emitted guard.
+    if (variant == 3) { _ := expectOk(f.storeVolatile(n, ptr, 8, 8)); }
+    else { _ := expectOk(f.store(n, ptr, 8, 8)); }
+    _ := expectOk(f.ret(none()));
+    _ := expectOk(f.finish());
+    emitted := expectOk(emit(a, &f, "guarded", "", OptLevel.O2));
+    at := @cast<usize>(emitted.unwind.pushRbpEnd);
+    expectTrue(emitted.unwind.hasFramePointer && at > 0);
+    expectEqual(emitted.code.asBytes()[at - 1], 0x55u8);
+    if (variant == 0) { expectTrue(at > 1 && emitted.code.asBytes()[at - 2] == 0xC3); }
+    else { expectEqual(at, 1usize); }
   }
 }
 

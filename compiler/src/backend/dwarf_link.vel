@@ -5,7 +5,7 @@
 //! After `driver.elf_link` has linked `-g` units: [`DebugImage.addUnit`] each unit's
 //! [`DwarfUnit`], then [`DebugImage.finish`] appends `.debug_info`, `.debug_abbrev`, `.debug_str`
 //! and `.debug_line` to the image. The linker itself carries its input objects' sections with
-//! [`withDebugSections`]. A function's address is the value of its link symbol in the
+//! [`withObjectDebugSections`]. A function's address is the value of its link symbol in the
 //! image's `.symtab`; a function the image has no symbol for is left out, and so is one that an
 //! earlier unit already describes (an inline function two units define).
 //!
@@ -203,18 +203,16 @@ fn pushSection(
   return pushU64(out, entrySize);
 }
 
-/// ELF64 `image` with `.debug_info`, `.debug_abbrev`, `.debug_str` and `.debug_line` set to the
-/// given bytes: four new sections, or the image's own four made to point at the new bytes. The
-/// sections are not loaded, so everything the image had stays where it was; the new bytes, and
-/// a new section name table and section header table, go at the end. A plain copy of `image`
-/// when it has no section headers to extend.
-pub fn withDebugSections(
+/// As `withDebugSections`, with an optional DWARF v4 range list for fresh object links.
+/// The Direct debug pass can later extend the four core tables without moving this list.
+pub fn withObjectDebugSections(
   a: AllocRef,
   image: &[u8],
   info: &[u8],
   abbrev: &[u8],
   strings: &[u8],
   line: &[u8],
+  ranges: &[u8],
 ) -> Result<ByteBuf, AllocError> {
   if (image.len < 64) {
     return ByteBuf.fromSlice(a, image);
@@ -237,7 +235,7 @@ pub fn withDebugSections(
   const oldLine := headerNamed(image, ".debug_line");
   const extend := oldInfo != USIZE_MAX && oldAbbrev != USIZE_MAX && oldStrings != USIZE_MAX && oldLine != USIZE_MAX;
 
-  out := try ByteBuf.withCapacity(a, image.len + info.len + abbrev.len + strings.len + line.len);
+  out := try ByteBuf.withCapacity(a, image.len + info.len + abbrev.len + strings.len + line.len + ranges.len);
   try out.pushBytes(image);
   // The four sections' bytes.
   const infoAt := out.len();
@@ -262,6 +260,9 @@ pub fn withDebugSections(
     return .Ok(out);
   }
 
+  const rangesAt := out.len();
+  try out.pushBytes(ranges);
+
   // The section name table again, with the new names after the old ones.
   const namesAt := out.len();
   try out.pushBytes(subslice(image, oldNamesAt, oldNamesSize));
@@ -277,9 +278,14 @@ pub fn withDebugSections(
   const lineName := out.len() - namesAt;
   try out.pushStr(".debug_line");
   try out.push(0);
+  const rangesName := out.len() - namesAt;
+  if (ranges.len != 0) {
+    try out.pushStr(".debug_ranges");
+    try out.push(0);
+  }
   const namesSize := out.len() - namesAt;
 
-  // The section header table again, with the name table moved and four more entries.
+  // The section header table again, with the name table moved and the new entries.
   while (out.len() % 8 != 0) {
     try out.push(0);
   }
@@ -292,9 +298,28 @@ pub fn withDebugSections(
   // SHF_MERGE | SHF_STRINGS, entries of one byte.
   try pushSection(&mut out, stringsName, 0x30, stringsAt, strings.len, 1);
   try pushSection(&mut out, lineName, 0, lineAt, line.len, 0);
+  if (ranges.len != 0) {
+    try pushSection(&mut out, rangesName, 0, rangesAt, ranges.len, 0);
+  }
   patchU64(&mut out, 0x28, @cast<u64>(tableAt));
-  writeU16Le(out.asMutBytes(), 0x3C, @cast<u16>(shnum + 4));
+  writeU16Le(out.asMutBytes(), 0x3C, @cast<u16>(shnum + (ranges.len == 0 ? 4 : 5)));
   return .Ok(out);
+}
+
+/// ELF64 `image` with `.debug_info`, `.debug_abbrev`, `.debug_str` and `.debug_line` set to the
+/// given bytes: four new sections, or the image's own four made to point at the new bytes. The
+/// sections are not loaded, so everything the image had stays where it was; the new bytes, and
+/// a new section name table and section header table, go at the end. A plain copy of `image`
+/// when it has no section headers to extend.
+pub fn withDebugSections(
+  a: AllocRef,
+  image: &[u8],
+  info: &[u8],
+  abbrev: &[u8],
+  strings: &[u8],
+  line: &[u8],
+) -> Result<ByteBuf, AllocError> {
+  return withObjectDebugSections(a, image, info, abbrev, strings, line, "");
 }
 
 impl DebugImage {
@@ -665,6 +690,7 @@ test "backend.dwarf_link DebugImage multi-unit linking, dedup, and extending pre
     .vars = Vec<VarDesc>.new(a),
     .symbol = expectOk(ByteBuf.fromStr(a, "foo")),
     .lines = Vec<LineRow>.new(a),
+    .cachedProgram = ByteBuf.new(a),
   };
   spMissing: SubprogramDesc = {
     .name = expectOk(ByteBuf.fromStr(a, "missing")),
@@ -676,6 +702,7 @@ test "backend.dwarf_link DebugImage multi-unit linking, dedup, and extending pre
     .vars = Vec<VarDesc>.new(a),
     .symbol = expectOk(ByteBuf.fromStr(a, "missing")),
     .lines = Vec<LineRow>.new(a),
+    .cachedProgram = ByteBuf.new(a),
   };
   _ := expectOk(unit1.subprograms.push(spFoo1));
   _ := expectOk(unit1.subprograms.push(spMissing));
@@ -693,6 +720,7 @@ test "backend.dwarf_link DebugImage multi-unit linking, dedup, and extending pre
     .vars = Vec<VarDesc>.new(a),
     .symbol = expectOk(ByteBuf.fromStr(a, "foo")),
     .lines = Vec<LineRow>.new(a),
+    .cachedProgram = ByteBuf.new(a),
   };
   spBar: SubprogramDesc = {
     .name = expectOk(ByteBuf.fromStr(a, "bar")),
@@ -704,6 +732,7 @@ test "backend.dwarf_link DebugImage multi-unit linking, dedup, and extending pre
     .vars = Vec<VarDesc>.new(a),
     .symbol = expectOk(ByteBuf.fromStr(a, "bar")),
     .lines = Vec<LineRow>.new(a),
+    .cachedProgram = ByteBuf.new(a),
   };
   _ := expectOk(unit2.subprograms.push(spFoo2));
   _ := expectOk(unit2.subprograms.push(spBar));

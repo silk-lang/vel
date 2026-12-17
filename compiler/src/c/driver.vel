@@ -2526,6 +2526,7 @@ fn runLlvmBackend<'a>(
         }
         debug = try LLVM.debugInfo(
           a,
+          target,
           merged.asBytes(),
           files.asSlice(),
           build.workingDir,
@@ -2632,6 +2633,7 @@ fn runLlvmBackend<'a>(
         }
         debug = try LLVM.debugInfo(
           a,
+          target,
           fragSlice[k].asBytes(),
           files.asSlice(),
           build.workingDir,
@@ -3029,9 +3031,12 @@ fn computeUnitFlagsHash(
   direct: bool,
 ) -> ContentHash {
   stream := ContentHash.stream();
-  tag: &[u8] = "cc-unit-flags-v10";
+  tag: &[u8] = "cc-unit-flags-v27";
   stream.append(tag);
   if (direct) { stream.appendStr(OC.nativeRevision()); }
+  if (!direct && (opts.optLevel == CcOptLevel.O2 || opts.optLevel == CcOptLevel.O3)) {
+    stream.appendStr("llvm-state-inline-v2");
+  }
   stream.appendWord(paths.digest.high, 8);
   stream.appendWord(paths.digest.low, 8);
   stream.appendWord(@cast<u64>(forcedSlice.len), 4);
@@ -3054,6 +3059,7 @@ fn computeUnitFlagsHash(
   stream.appendByte(featBits);
   stream.appendByte(feats.fpContract);
   stream.appendByte(opts.debugLevel);
+  if (direct && opts.debugLevel > 0) { stream.appendStr("dwarf-lines-v2"); }
   warnBits: u8 = 0;
   if (opts.suppressWarnings) { warnBits = warnBits | 1; }
   if (opts.warningsAsErrors) { warnBits = warnBits | 2; }
@@ -4699,6 +4705,9 @@ fn runCompileCommand(
   flagsStream.appendWord(unitFlagsHash.low, 8);
   ltoByte: u8 = (opts.lto == CcLto.Thin) ? 1 : ((opts.lto == CcLto.Full) ? 2 : 0);
   flagsStream.appendByte(ltoByte);
+  if (useLlvm && opts.debugLevel > 0 && resolvedTarget.id() == TargetId.X8664UnknownLinuxGnu) {
+    flagsStream.appendStr("llvm-dwarf4");
+  }
   libSliceForKey := opts.linkLibs.asSlice();
   lki: usize = 0;
   while (lki < libSliceForKey.len) {

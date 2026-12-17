@@ -803,7 +803,12 @@ fn registerUnitSymbols(
       try tab.relocSymbols.reserve(rels.len);
       r: usize = 0;
       while (r < rels.len) {
-        if (!rels[r].targetLocal && rels[r].symbol.len() > 0) {
+        const distance := @cast<usize>(rels[r].previousSymbol);
+        if (distance != 0 && distance <= r) {
+          // First uses precede all repeats in the same kept section.
+          const id := tab.relocSymbols.asSlice()[tab.relocSymbols.len() - distance];
+          try tab.relocSymbols.push(id);
+        } else if (!rels[r].targetLocal && rels[r].symbol.len() > 0) {
           const id := try symIntern(tab, replace(&mut rels[r].symbol, ByteBuf.new(a)));
           try tab.relocSymbols.push(@cast<u32>(id));
         } else {
@@ -3326,6 +3331,7 @@ fn emitLinkedImage(
     dAbbrev := ByteBuf.new(a);
     dStrings := ByteBuf.new(a);
     dLine := ByteBuf.new(a);
+    dRanges := ByteBuf.new(a);
     du: usize = 0;
     while (du < units.len && du < placeMut.len) {
       const d := &units[du].debug;
@@ -3334,10 +3340,12 @@ fn emitLinkedImage(
         const abbrevBase := dAbbrev.len();
         const stringsBase := dStrings.len();
         const lineBase := dLine.len();
+        const rangesBase := dRanges.len();
         try dInfo.pushBytes(d.info.asBytes());
         try dAbbrev.pushBytes(d.abbrev.asBytes());
         try dStrings.pushBytes(d.strings.asBytes());
         try dLine.pushBytes(d.line.asBytes());
+        try dRanges.pushBytes(d.ranges.asBytes());
         const secP := placeMut[du].asSlice();
         const dRelocs := d.relocs.asSlice();
         dr: usize = 0;
@@ -3355,11 +3363,13 @@ fn emitLinkedImage(
               DebugSection.Abbrev => abbrevBase,
               DebugSection.Strings => stringsBase,
               DebugSection.Line => lineBase,
+              DebugSection.Ranges => rangesBase,
             };
             value = rel.value + @cast<u64>(baseOff);
           }
           const at := @cast<usize>(rel.offset);
           match rel.within {
+            DebugSection.Ranges => { putDebugValue(&mut dRanges, rangesBase + at, rel.width, value); },
             DebugSection.Line => { putDebugValue(&mut dLine, lineBase + at, rel.width, value); },
             _ => { putDebugValue(&mut dInfo, infoBase + at, rel.width, value); },
           };
@@ -3368,13 +3378,14 @@ fn emitLinkedImage(
       du = du + 1;
     }
     if (dInfo.len() != 0) {
-      out = try dwarf_link.withDebugSections(
+      out = try dwarf_link.withObjectDebugSections(
         a,
         out.asBytes(),
         dInfo.asBytes(),
         dAbbrev.asBytes(),
         dStrings.asBytes(),
-        dLine.asBytes()
+        dLine.asBytes(),
+        dRanges.asBytes()
       );
     }
   }

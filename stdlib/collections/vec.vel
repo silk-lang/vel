@@ -268,10 +268,15 @@ impl<T> Vec<T> {
     static if (Type.sizeOf<T>() > 0) {
       unsafe {
         const dst := @cast<*T>(self._storage.ptr) + self._storage.len;
-        i: usize = 0;
-        while (i < count) {
-          *(dst + i) = val;
-          i += 1;
+        static if (Type.sizeOf<T>() == 1) {
+          const byte := *@cast<*const u8>(&val);
+          _ := @memset(@cast<*void>(dst), @cast<i32>(byte), count);
+        } else {
+          i: usize = 0;
+          while (i < count) {
+            *(dst + i) = val;
+            i += 1;
+          }
         }
       }
     }

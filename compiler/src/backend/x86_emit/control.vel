@@ -265,6 +265,14 @@ pub fn findFusedBranchInst(em: &xst.Emitter, function: &SsaFunction, blockIdx: u
             if (ops.len >= 2) {
               const opKind := function.value(ops[0]).kind;
               const okCmp := !opKind.isVector() && ((opKind.isFloat() && xf.isSingleCcFloatPred(predicate)) || (!opKind.isFloat() && opKind.bits <= 64));
+              // A final ordered equality or unordered inequality needs two
+              // branches. An edge without arguments needs no moves.
+              if (opKind.isFloat() && !opKind.isVector()
+                && (opKind.bits == 32 || opKind.bits == 64)
+                && (predicate == Predicate.Oeq || predicate == Predicate.Une)
+                && blk.edges.len() == 2 && blk.edges.at(0).arguments.len() == 0 && blk.edges.at(1).arguments.len() == 0) {
+                return instIdx;
+              }
               if (okCmp) {
                 return instIdx;
               }
@@ -1080,7 +1088,7 @@ fn analyzeSwitchTable(
     });
   }
   const span := maxCase - minCase + 1;
-  if (@cast<u64>(cases.len) * 2 < span && !(cases.len >= 8 && span <= 128 && @cast<u64>(cases.len) * 10 >= span)) {
+  if (!xf.switchTableDenseEnough(cases.len, span)) {
     return .Ok(xst.SwitchPlan {
       .ok = false, .minCase = 0, .spanU = 0usize, .slotEdges = Vec<usize>.new(em.alloc),
       .checked = true, .constAltVal = none(), .defaultInTable = false, .defaultReachable = true,
@@ -3161,7 +3169,17 @@ pub fn emitExit(em: &mut xst.Emitter, function: &SsaFunction, blockIdx: usize, n
             } else if (function.value(cmpOps[0]).kind.isFloat()) {
               em.lastCmpStartOff = ~0usize;
               em.lastCmpEndOff = ~0usize;
-              trueCc = try xarith.emitScalarFloatCmpFlags(em, function, predicate, cmpOps[0], cmpOps[1]);
+              if (predicate == Predicate.Oeq || predicate == Predicate.Une) {
+                // UCOMI sets both PF and ZF on unordered input. Route NaNs
+                // first, then let the ordinary ZF branch handle ordered inputs.
+                const swap := xst.isFoldedMemLoad(em, cmpOps[0]);
+                _ := try xarith.emitScalarFloatCmpFlags(em, function, Predicate.Ueq,
+                  cmpOps[swap ? 1 : 0], cmpOps[swap ? 0 : 1]);
+                try xst.emitJccBlock(em, enc.ccP(), edges[predicate == Predicate.Oeq ? 1 : 0].block);
+                trueCc = predicate == Predicate.Oeq ? enc.ccE() : enc.ccNe();
+              } else {
+                trueCc = try xarith.emitScalarFloatCmpFlags(em, function, predicate, cmpOps[0], cmpOps[1]);
+              }
             } else {
               trueCc = try xarith.emitScalarIntCmpFlags(em, function, predicate, cmpOps[0], cmpOps[1]);
             }

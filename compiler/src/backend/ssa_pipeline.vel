@@ -53,6 +53,9 @@ import backend.ssa_function {
   Operation,
   Predicate,
   SsaFunction,
+  expectNone,
+  expectTrue as likelyTrue,
+  expectFalse as likelyFalse,
 }
 pub import backend.ssa_function { OptLevel as Level, OptLevel, SsaTarget }
 import backend.ssa_graph { SsaGraph }
@@ -513,7 +516,7 @@ pub fn expandInlineCopies(function: &mut SsaFunction, level: Level, skipped: &Sk
     copyCap = copyLimit(OptLevel.Os);
   }
   if (runs(mask, Pass.CopyExpansion)) {
-    _ := try ssa_memory.expandCopies(function, copyCap);
+    _ := try ssa_memory.expandBeforeInlining(function, copyCap);
   }
   return .Ok(mask);
 }
@@ -884,7 +887,11 @@ pub fn prepareWithTables(
       }
       dirty = true;
     }
-    if (try ssa_idioms.vectorizeFloat64Slp(function, &graph)) {
+    // A packed store to a returned aggregate can force an intermediate slot
+    // when an importing function reads individual fields. Let LLVM do SLP
+    // after importing the scalar body instead.
+    const indirectResult := target == SsaTarget.Generic && function.arguments.len() != 0 && function.argumentAbi(0).sret;
+    if (!indirectResult && try ssa_idioms.vectorizeFloat64Slp(function, &graph)) {
       if (verify) { _ := try ssa_verification.verify(a, function, "v2f64 SLP vectorization"); }
       if (runs(mask, Pass.DeadCode)) {
         _ := try ssa_dead_code.eliminate(function, &graph);
@@ -1034,6 +1041,10 @@ pub fn prepareWithTables(
   if (isSpeed && runs(mask, Pass.ControlFlow) && try ssa_control_flow.sinkOffsets(function, &graph)) {
     if (verify) { _ := try ssa_verification.verify(a, function, "offset sinking"); }
   }
+  if (isSpeed && target == SsaTarget.X86 && (graph.hasBackEdge() || function.result.isFloat())
+    && runs(mask, Pass.ControlFlow) && try ssa_control_flow.splitFloatLoads(function, &graph)) {
+    if (verify) { _ := try ssa_verification.verify(a, function, "floating load splitting"); }
+  }
   if (isSpeed && runs(mask, Pass.ControlFlow) && try ssa_control_flow.layoutBlocks(function, &graph)) {
     if (verify) { _ := try ssa_verification.verify(a, function, "loop-aware block layout"); }
   }
@@ -1064,6 +1075,111 @@ pub fn prepareWasm(
   const speed := level == Level.O3 && function.addressBits == 32;
   return prepareWithData(function, level, skipped, false, !(speed && simd), globalRo, localRo,
     !speed ? SsaTarget.Generic : simd ? SsaTarget.WasmSimd : SsaTarget.WasmScalar);
+}
+
+// A second update to the same accumulator is often cheaper in a
+// register. Limit the exception to a single direct local store.
+fn singleLocalUpdate(f: &SsaFunction, ids: &[usize]) -> bool {
+  found := false;
+  for (i: usize = 0; i < ids.len; i++) {
+    const inst := f.instructionRef(ids[i]);
+    if (inst.removed) { continue; }
+    if let Operation.Store { offset, isVolatile, .. } = inst.operation {
+      if (found || isVolatile || offset != 0) { return false; }
+      const addr := f.producerOf(f.operandsOfInst(inst)[1]);
+      if (addr == ~0usize) { return false; }
+      if let Operation.SlotAddress { .. } = f.instructionRef(addr).operation {
+        found = true;
+      } else { return false; }
+    }
+  }
+  return found;
+}
+
+/// LLVM's fast register allocator spills block arguments at every edge.
+/// Keep locals on the stack on branch-heavy O0 paths and in small loops
+/// with separate body and step blocks and just one local update per body.
+/// Otherwise each iteration spills the accumulator across the step.
+pub fn promoteForLlvmDebug(f: &SsaFunction) -> bool {
+  if (f.blockCount() > 5) { return false; }
+  if (f.symbolCount() != 0 || f.heldCount() > 64) { return true; }
+  for (i: usize = 0; i < f.blockCount(); i++) {
+    const header := f.block(i);
+    if (header.exit != BlockExit.Branch) { continue; }
+    const arms := header.edges.asSlice();
+    for (j: usize = 0; j < arms.len; j++) {
+      const body := f.block(arms[j].block);
+      if (body.exit != BlockExit.Jump) { continue; }
+      const step := f.block(body.edges.asSlice()[0].block);
+      if (step.exit != BlockExit.Jump || step.edges.asSlice()[0].block != i) { continue; }
+      if (singleLocalUpdate(f, body.instructions.asSlice())) { return false; }
+    }
+  }
+  return true;
+}
+
+/// Keep the common arithmetic path together in large numeric functions.
+/// Exact zero tests often guard a degenerate input or a zero divisor.
+/// Only add layout hints, leaving the FP comparison and NaN handling intact.
+pub fn hintFloatGuards(f: &mut SsaFunction) {
+  if (f.blockCount() < 32 || f.strictFloat) { return; }
+  // An isolated test can be a configuration switch. Wait for a second
+  // guard before giving either branch a default prediction.
+  first := ~0usize;
+  pending := expectNone;
+  for (b := 0usize; b < f.blockCount(); b++) {
+    const block := f.block(b);
+    if (block.exit != BlockExit.Branch || block.expected != expectNone) { continue; }
+    const id := f.producerOf(block.value);
+    if (id == ~0usize) { continue; }
+    if let Operation.Compare { predicate } = f.instructionRef(id).operation {
+      if (predicate != Predicate.Oeq && predicate != Predicate.Une) { continue; }
+      const ops := f.operandsOf(id);
+      const kind := f.kindOf(ops[0]);
+      if (kind.isVector() || !kind.isFloat() || (kind.bits != 32 && kind.bits != 64)) { continue; }
+      if ((f.isBits(ops[1]) && f.constantOf(ops[1]).low == 0)
+        || (f.isBits(ops[0]) && f.constantOf(ops[0]).low == 0)) {
+        const direction := predicate == Predicate.Oeq ? likelyFalse : likelyTrue;
+        if (first == ~0usize) {
+          first = b;
+          pending = direction;
+          continue;
+        }
+        if (pending != expectNone) {
+          f.setBranchExpectation(first, pending);
+          pending = expectNone;
+        }
+        f.setBranchExpectation(b, direction);
+      }
+    }
+  }
+}
+
+/// Small byte readers benefit from unrolling and load fusion before LLVM
+/// splits the shift chain. Leave general loop optimization to LLVM.
+pub fn byteReader(f: &SsaFunction) -> bool {
+  if (f.heldCount() > 64 || f.symbolCount() != 0 || !f.result.isInteger()
+    || f.result.bits < 16 || f.result.bits > 64 || f.hasIndirectBranch()) { return false; }
+  byte := false;
+  shift := false;
+  merge := false;
+  for (i: usize = 0; i < f.instructionCount(); i++) {
+    const inst := f.instructionRef(i);
+    if (inst.removed) { continue; }
+    match inst.operation {
+      Operation.Binary { operation } => {
+        if (operation == Binary.Shl) { shift = true; }
+        if (operation == Binary.Or) { merge = true; }
+      },
+      Operation.Load { isVolatile, .. } => {
+        if (isVolatile) { return false; }
+        if (inst.kind.isInteger() && inst.kind.bits == 8) { byte = true; }
+      },
+      Operation.Store { .. } | Operation.Call { .. } => { return false; },
+      _ => {},
+    };
+  }
+  return byte && shift && merge;
 }
 
 /// Runs the SSA optimization passes of `level` on `function`, which `SsaFunction.finish`
