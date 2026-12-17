@@ -1,0 +1,220 @@
+OK       clos__k01_capture
+OK       clos__k02_fnonce_drop
+OK       clos__k03_recursion_fnptr
+OK       coll__c01_vec_sort
+OK       coll__c02_vec_ops
+OK       coll__c03_deque
+OK       coll__c04_btree
+OK       coll__c05_hashmap_sorted
+OK       coll__c06_heap
+OK       fmt__f01_debug_struct
+OK       fmt__f02_debug_enum
+OK       fmt__f03_debug_str
+OK       fmt__f04_width
+OK       fmt__f05_float
+OK       fmt__f06_capture
+OK       fmt__f07_display_impl
+OK       fmt__f08_ints_fmt
+OK       fmt__f09_nested_pretty
+OK       int__i01_wrapping
+OK       int__i02_euclid
+OK       int__i03_casts
+OK       int__i04_128
+OK       int__i05_parse
+OK       int__i06_overflow_panic
+OK       int__i07_divzero
+OK       int__i08_mul_overflow
+OK       int__i09_shift_overflow
+OK       int__i10_neg_overflow
+OK       int__i11_sub_underflow
+OK       int__i12_bitops
+OK       int__i13_float_ops
+OK       int__i14_parse_err_debug
+OK       int__i15_neg_literals
+OK       int__i16_divrem_overflow
+OK       iter__t01_adapters
+OK       iter__t02_collect
+OK       iter__t03_custom_iter
+OK       neg__n001_e0308_ret                      rustc=error[E0308] vel=error[E0308]
+OK       neg__n002_e0308_if                       rustc=error[E0308] vel=error[E0308]
+OK       neg__n003_e0308_arg                      rustc=error[E0308] vel=error[E0308]
+OK       neg__n004_e0599                          rustc=error[E0599] vel=error[E0599]
+OK       neg__n006_e0425                          rustc=error[E0425] vel=error[E0425]
+OK       neg__n007_e0425_fn                       rustc=error[E0425] vel=error[E0425]
+OK       neg__n008_e0433                          rustc=error[E0433] vel=error[E0433]
+OK       neg__n009_e0412                          rustc=error[E0425] vel=error[E0425]
+OK       neg__n010_e0277_bound                    rustc=error[E0277] vel=error[E0277]
+OK       neg__n011_e0277_add                      rustc=error[E0277] vel=error[E0277]
+OK       neg__n012_e0277_index                    rustc=error[E0277] vel=error[E0277]
+OK       neg__n013_e0061                          rustc=error[E0061] vel=error[E0061]
+OK       neg__n014_e0061_method                   rustc=error[E0061] vel=error[E0061]
+OK       neg__n015_e0369                          rustc=error[E0369] vel=error[E0369]
+OK       neg__n016_e0369_eq                       rustc=error[E0369] vel=error[E0369]
+OK       neg__n017_e0384                          rustc=error[E0384] vel=error[E0384]
+OK       neg__n018_e0596                          rustc=error[E0596] vel=error[E0596]
+OK       neg__n019_e0596_ref                      rustc=error[E0596] vel=error[E0596]
+OK       neg__n020_e0597                          rustc=error[E0597] vel=error[E0597]
+OK       neg__n021_e0499                          rustc=error[E0499] vel=error[E0499]
+OK       neg__n022_e0502                          rustc=error[E0502] vel=error[E0502]
+OK       neg__n023_e0382                          rustc=error[E0382] vel=error[E0382]
+OK       neg__n025_e0004                          rustc=error[E0004] vel=error[E0004]
+OK       neg__n026_e0004_int                      rustc=error[E0004] vel=error[E0004]
+OK       neg__n027_e0023                          rustc=error[E0023] vel=error[E0023]
+OK       neg__n028_e0026                          rustc=error[E0026] vel=error[E0026]
+OK       neg__n029_e0027                          rustc=error[E0027] vel=error[E0027]
+OK       neg__n030_e0063                          rustc=error[E0063] vel=error[E0063]
+OK       neg__n031_e0560                          rustc=error[E0560] vel=error[E0560]
+OK       neg__n032_e0609                          rustc=error[E0609] vel=error[E0609]
+OK       neg__n033_e0614                          rustc=error[E0614] vel=error[E0614]
+OK       neg__n034_e0618                          rustc=error[E0618] vel=error[E0618]
+OK       neg__n035_e0040                          rustc=error[E0040] vel=error[E0040]
+OK       neg__n036_e0117                          rustc=error[E0117] vel=error[E0117]
+OK       neg__n037_e0119                          rustc=error[E0119] vel=error[E0119]
+OK       neg__n038_e0046                          rustc=error[E0046] vel=error[E0046]
+OK       neg__n039_e0053                          rustc=error[E0053] vel=error[E0053]
+OK       neg__n040_e0195                          rustc=error[E0195] vel=error[E0195]
+OK       neg__n041_e0106                          rustc=error[E0106] vel=error[E0106]
+OK       neg__n042_e0106_struct                   rustc=error[E0106] vel=error[E0106]
+OK       neg__n044_e0373_thread                   rustc=error[E0373] vel=error[E0373]
+OK       neg__n046_e0505                          rustc=error[E0505] vel=error[E0505]
+OK       neg__n047_e0507                          rustc=error[E0507] vel=error[E0507]
+OK       neg__n048_e0507_deref                    rustc=error[E0507] vel=error[E0507]
+OK       neg__n049_e0716                          rustc=error[E0716] vel=error[E0716]
+OK       neg__n050_e0716_b                        rustc=error[E0716] vel=error[E0716]
+OK       neg__n051_e0308_match                    rustc=error[E0308] vel=error[E0308]
+OK       neg__n052_e0308_unit                     rustc=error[E0308] vel=error[E0308]
+OK       neg__n053_e0282                          rustc=error[E0282] vel=error[E0282]
+OK       neg__n054_e0282_collect                  rustc=error[E0283] vel=error[E0283]
+OK       neg__n055_e0423                          rustc=error[E0423] vel=error[E0423]
+OK       neg__n056_e0432                          rustc=error[E0432] vel=error[E0432]
+OK       neg__n057_e0603                          rustc=error[E0603] vel=error[E0603]
+OK       neg__n058_e0616                          rustc=error[E0616] vel=error[E0616]
+OK       neg__n059_e0624                          rustc=error[E0624] vel=error[E0624]
+OK       neg__n060_e0015                          rustc=error[E0015] vel=error[E0015]
+OK       neg__n061_e0133                          rustc=error[E0133] vel=error[E0133]
+OK       neg__n062_e0200                          rustc=error[E0200] vel=error[E0200]
+OK       neg__n063_e0204                          rustc=error[E0204] vel=error[E0204]
+OK       neg__n064_e0267                          rustc=error[E0267] vel=error[E0267]
+OK       neg__n065_e0268                          rustc=error[E0268] vel=error[E0268]
+OK       neg__n066_e0381                          rustc=error[E0381] vel=error[E0381]
+OK       neg__n067_e0381_cond                     rustc=error[E0381] vel=error[E0381]
+OK       neg__n068_e0434                          rustc=error[E0434] vel=error[E0434]
+OK       neg__n069_e0435                          rustc=error[E0435] vel=error[E0435]
+OK       neg__n070_e0451                          rustc=error[E0451] vel=error[E0451]
+OK       neg__n071_e0499_loop                     rustc=error[E0499] vel=error[E0499]
+OK       neg__n072_e0502_iter                     rustc=error[E0502] vel=error[E0502]
+OK       neg__n073_e0506                          rustc=error[E0506] vel=error[E0506]
+OK       neg__n074_e0515                          rustc=error[E0515] vel=error[E0515]
+OK       neg__n075_e0515_local                    rustc=error[E0515] vel=error[E0515]
+OK       neg__n076_e0521                          rustc=error[E0521] vel=error[E0521]
+OK       neg__n077_lifetime_err                   rustc=error vel=error
+OK       neg__n078_e0594                          rustc=error[E0594] vel=error[E0594]
+OK       neg__n079_e0594_field                    rustc=error[E0594] vel=error[E0594]
+OK       neg__n080_e0596_closure                  rustc=error[E0596] vel=error[E0596]
+OK       neg__n081_e0599_assoc                    rustc=error[E0599] vel=error[E0599]
+OK       neg__n082_e0600                          rustc=error[E0600] vel=error[E0600]
+OK       neg__n083_e0604                          rustc=error[E0606] vel=error[E0606]
+OK       neg__n084_e0605                          rustc=error[E0605] vel=error[E0605]
+OK       neg__n085_e0606                          rustc=error[E0606] vel=error[E0606]
+OK       neg__n086_e0607                          rustc=error[E0607] vel=error[E0607]
+OK       neg__n087_e0608                          rustc=error[E0608] vel=error[E0608]
+OK       neg__n088_e0610                          rustc=error[E0610] vel=error[E0610]
+OK       neg__n089_e0689                          rustc=error[E0689] vel=error[E0689]
+OK       neg__n090_e0716_method                   rustc=error[E0716] vel=error[E0716]
+OK       neg__n091_e0382_closure                  rustc=error[E0382] vel=error[E0382]
+OK       neg__n092_e0382_partial                  rustc=error[E0382] vel=error[E0382]
+OK       neg__n093_e0382_method                   rustc=error[E0382] vel=error[E0382]
+OK       neg__n094_e0502_closure                  rustc=error[E0502] vel=error[E0502]
+OK       neg__n095_e0277_size                     rustc=error[E0277] vel=error[E0277]
+OK       neg__n096_e0277_send                     rustc=error[E0277] vel=error[E0277]
+OK       neg__n097_e0277_qmark                    rustc=error[E0277] vel=error[E0277]
+OK       neg__n098_e0277_iter                     rustc=error[E0277] vel=error[E0277]
+OK       neg__n099_e0308_struct_field             rustc=error[E0308] vel=error[E0308]
+OK       neg__n100_e0599_iter_method              rustc=error[E0599] vel=error[E0599]
+OK       neg__n101_e0502_fmt_args                 rustc=error[E0502] vel=error[E0502]
+OK       neg__n102_e0277_exactsize                rustc=error[E0277] vel=error[E0277]
+OK       neg__n104_e0308_array_cmp                rustc=error[E0308] vel=error[E0308]
+OK       neg__n105_priv_p01                       rustc=error[E0616] vel=error[E0616]
+OK       neg__n106_priv_p02                       rustc=error[E0624] vel=error[E0624]
+OK       neg__n107_priv_p03                       rustc=error[E0451] vel=error[E0451]
+OK       neg__n108_priv_p07                       rustc=error[E0616] vel=error[E0616]
+OK       neg__n109_priv_p10                       rustc=error[E0451] vel=error[E0451]
+OK       neg__n110_priv_p11                       rustc=error[E0027] vel=error[E0027]
+OK       neg__n111_priv_p12                       rustc=error[E0027] vel=error[E0027]
+OK       neg__n112_priv_p16                       rustc=error[E0027] vel=error[E0027]
+OK       neg__n113_priv_p28                       rustc=error[E0451] vel=error[E0451]
+OK       panic__x01_index
+OK       panic__x02_unwrap_none
+OK       panic__x03_unwrap_err
+OK       panic__x04_expect
+OK       panic__x05_panic_fmt
+OK       panic__x06_refcell
+OK       panic__x07_slice_range
+OK       panic__x08_str_boundary
+OK       panic__x09_expect_none
+OK       panic__x10_unreachable
+OK       panic__x11_todo_assert
+OK       panic__x12_assert_plain
+OK       panic__x13_assert_eq_dbg
+OK       panic__x14_catch_unwind
+OK       panic__x15_drop_on_panic
+OK       panic__x16_process_exit
+OK       panic__x17_main_result
+OK       panic__x18_main_result_str
+OK       panic__x19_ok_or
+OK       panic__x20_array_oob_const
+OK       panic__x21_vec_remove
+OK       panic__x22_div_overflow
+OK       panic__x23_rem_zero
+OK       panic__x24_nested_panic_msg
+OK       panic__x25_borrow_mut_twice
+OK       panic__x26_slice_msgs
+OK       panic__x27_str_msgs
+OK       panic__x28_range_msgs
+OK       panic__x29_unreachable_msgs
+OK       panic__x30_refcell_msgs
+OK       pat__p01_match
+OK       pat__p02_bindings
+OK       priv__v_p04
+OK       priv__v_p05
+OK       priv__v_p06
+OK       priv__v_p08
+OK       priv__v_p09
+OK       priv__v_p13
+OK       priv__v_p14
+OK       priv__v_p15
+OK       priv__v_p17
+OK       priv__v_p19
+OK       priv__v_p20
+OK       priv__v_p21
+OK       priv__v_p22
+OK       priv__v_p23
+OK       priv__v_p24
+OK       priv__v_p25
+OK       priv__v_p27
+OK       smart__m01_rc
+OK       smart__m02_drop_order
+OK       smart__m03_box_dyn
+OK       smart__m04_refcell_graph
+OK       smart__m05_mem
+OK       smart__m06_option_vec_new
+OK       str__s01_chars
+OK       str__s02_split
+OK       str__s03_find
+OK       str__s04_bytes_str
+OK       str__s05_fmt_string_ops
+OK       traits__r01_dyn
+OK       traits__r02_generic
+OK       traits__r03_ops
+OK       traits__r04_derive_ord
+OK       traits__r05_deref
+OK       traits__r06_static_dispatch
+OK       traits__r07_generic_struct
+OK       traits__r08_assoc
+OK       traits__r09_default_assoc_const
+MISMATCH neg__n005_e0599_trait_not_impl           rustc=error[E0277] vel=error[E0599]
+MISMATCH neg__n024_e0382_loop                     rustc=error[E0382] vel=error[E0381]
+MISMATCH neg__n043_e0373                          rustc=error[E0373] vel=error[E0597]
+MISMATCH neg__n045_e0503                          rustc=error[E0503] vel=error[E0502]
+MISMATCH neg__n103_e0034                          rustc=error[E0034] vel=accept
+OK=214 MISMATCH=5 RUSTC-FAIL=0

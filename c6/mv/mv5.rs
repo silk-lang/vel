@@ -1,0 +1,1 @@
+fn take(s: (String, String)) {} fn main() { let t = (String::new(), String::new()); for _ in 0..2 { drop(t.0); } let mut v = vec![String::new()]; loop { let x = v; v = Vec::new(); if x.len() > 0 { break; } } let s = String::new(); while true { take((s, String::new())); } }

@@ -1,0 +1,1 @@
+#[derive(Clone, Copy)] struct P { x: i32 } fn main() { let mut p = P { x: 1 }; let r = &mut p.x; let c = p; *r = 3; let mut t = (1, 2); let s = &mut t.0; let u = t.1; let w = t; *s = u; let _ = w; let _ = c; }
