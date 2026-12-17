@@ -10028,16 +10028,19 @@ impl TypeckEngine {
               tfIdx: usize = 0usize;
               for (ni: usize = 0usize; ni < nrGa.len() && tfIdx < tfGa.len(); ni++) {
                 const ng := nrGa.asSlice()[ni];
-                if (ng.kind == GenericArgKind.TypeArg) {
-                  while (tfIdx < tfGa.len() && tfGa.asSlice()[tfIdx].kind != GenericArgKind.TypeArg
-                    && tfGa.asSlice()[tfIdx].kind != GenericArgKind.ConstArg) {
-                    tfIdx += 1usize;
-                  }
-                  if (tfIdx < tfGa.len() && tfGa.asSlice()[tfIdx].kind == GenericArgKind.TypeArg) {
-                    _ := try ctx.infer.unify(&out.types, ng.ty, tfGa.asSlice()[tfIdx].ty);
-                    tfIdx += 1usize;
-                  }
+                if (ng.kind == GenericArgKind.RegionArg) { continue; }
+                while (tfIdx < tfGa.len() && tfGa.asSlice()[tfIdx].kind == GenericArgKind.RegionArg) {
+                  tfIdx += 1usize;
                 }
+                if (tfIdx >= tfGa.len()) { break; }
+                const tg := tfGa.asSlice()[tfIdx];
+                if (ng.kind == GenericArgKind.TypeArg && tg.kind == GenericArgKind.TypeArg) {
+                  _ := try ctx.infer.unify(&out.types, ng.ty, tg.ty);
+                } else if (ng.kind == GenericArgKind.ConstArg && tg.kind == GenericArgKind.ConstArg) {
+                  // `S::<3>` fixes the constructor's const argument as well.
+                  _ := try ctx.infer.unifyConstVals(&ng.constVal, &tg.constVal);
+                }
+                tfIdx += 1usize;
               }
               nr.genericArgs = try resolveGenericArgsWithDefaults(self._alloc, &ctx.infer, &mut out.types, nr.genericArgs, false);
               nr.ty = try out.types.mkAdt(nr.defId, nr.genericArgs);
