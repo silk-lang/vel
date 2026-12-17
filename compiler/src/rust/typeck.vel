@@ -12276,8 +12276,9 @@ impl TypeckEngine {
       || dn.kind == TyKind.FnPtr;
     const sScalar := sIsInt || sIsFloat || sn.kind == TyKind.Char || sn.kind == TyKind.Bool || sn.kind == TyKind.RawPtr
       || sn.kind == TyKind.FnPtr || sn.kind == TyKind.FnDef || sn.kind == TyKind.Ref;
-    if (dScalar && sIsInt && dn.kind == TyKind.Char) {
-      _ := try ctx.emitErr(fnRes, diags, DiagCode.InvalidCharCast, span, "only `u8` can be cast as `char`, not this integer type");
+    if (dn.kind == TyKind.Char && sScalar && sn.kind != TyKind.Ref) {
+      // rustc: any scalar but `u8` (and `char`) cast to `char`, floats, `bool` and pointers included.
+      _ := try ctx.emitErr(fnRes, diags, DiagCode.InvalidCharCast, span, "only `u8` can be cast as `char`, not this type");
     } else if (dScalar && sIsInt && dn.kind == TyKind.Bool) {
       _ := try ctx.emitErr(fnRes, diags, DiagCode.CastToBool, span, "cannot cast an integer to `bool`");
     } else if (dScalar && sScalar) {
