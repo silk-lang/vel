@@ -6559,6 +6559,17 @@ impl TraitEnv {
         const ga := astArena.genericArgs.asSlice()[@cast<usize>(aIds[ai])];
         match ga.kind {
           .Type(tyAst) => {
+            // A path to a const parameter (`H<M>`) is a const argument.
+            if let .GenericParam { defId, index, isConst } = resMap.getTyRes(tyAst) {
+              if (isConst) {
+                const slot := match scope.lookupParamSlot(defId) {
+                  .Some(sl) => sl,
+                  .None => index,
+                };
+                try argsVec.push(GenericArg.ofConst(ConstVal.fromParam(types.tyUsize, slot)));
+                continue;
+              }
+            }
             try argsVec.push(GenericArg.ofType(try self.lowerTyAst(
               astArena, tyAst, resMap, tokens, sourceMap, interner, types, adts, layoutEng, constInterp, diags, scope
               )));
