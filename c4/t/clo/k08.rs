@@ -1,0 +1,1 @@
+struct S<F: FnMut() -> i32> { f: F } impl<F: FnMut() -> i32> S<F> { fn go(&mut self) -> i32 { (self.f)() } } fn main() { let mut n = 0; let mut s = S { f: || { n += 1; n } }; println!("{} {}", s.go(), s.go()); }

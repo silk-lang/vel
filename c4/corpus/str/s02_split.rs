@@ -1,0 +1,31 @@
+fn main() {
+    let s = "a,b,,c,";
+    println!("{:?}", s.split(',').collect::<Vec<_>>());
+    println!("{:?}", s.split_terminator(',').collect::<Vec<_>>());
+    println!("{:?}", s.rsplit(',').collect::<Vec<_>>());
+    println!("{:?}", s.splitn(2, ',').collect::<Vec<_>>());
+    println!("{:?}", s.rsplitn(2, ',').collect::<Vec<_>>());
+    println!("{:?}", s.split_once(','));
+    println!("{:?}", s.rsplit_once(','));
+    println!("{:?}", "  a  b \t c\n".split_whitespace().collect::<Vec<_>>());
+    println!("{:?}", "  a  b ".split(' ').collect::<Vec<_>>());
+    println!("{:?}", "line1\nline2\r\nline3\n".lines().collect::<Vec<_>>());
+    println!("{:?}", "abc1def2ghi".split(|c: char| c.is_ascii_digit()).collect::<Vec<_>>());
+    println!("{:?}", "aXbYc".split(&['X', 'Y'][..]).collect::<Vec<_>>());
+    println!("{:?}", "a--b--c".split("--").collect::<Vec<_>>());
+    println!("{:?}", "".split(',').collect::<Vec<_>>());
+    println!("{:?}", "abc".split("").collect::<Vec<_>>());
+    println!("{:?}", "a,b;c".split_inclusive(|c| c == ',' || c == ';').collect::<Vec<_>>());
+    println!("{:?}", "Mary had a lamb".matches('a').count());
+    println!("{:?}", "abcabc".match_indices("bc").collect::<Vec<_>>());
+    println!("{:?}", "one two".split_at(3));
+    println!("{:?}", "a b c".splitn(5, ' ').collect::<Vec<_>>());
+    println!("{:?}", "xxaxx".trim_matches('x'));
+    println!("{:?}", "  pad  ".trim_start());
+    println!("{:?}", "  pad  ".trim_end());
+    println!("{:?}", "\t\n x \u{3000}".trim());
+    println!("{:?}", "prefix_body".strip_prefix("prefix_"));
+    println!("{:?}", "body.rs".strip_suffix(".txt"));
+    println!("{:?}", "123abc".trim_start_matches(char::is_numeric));
+    println!("{:?}", "aaa".trim_end_matches("a"));
+}

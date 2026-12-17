@@ -1,0 +1,37 @@
+use std::hint::black_box as bb;
+use std::panic::catch_unwind as cu;
+use std::panic::AssertUnwindSafe as A;
+fn main() {
+    std::panic::set_hook(Box::new(|i| eprintln!("{} @{}", i.payload_as_str().unwrap_or("?"), i.location().map(|l| if l.file().contains("/") || l.file().starts_with("<") { "lib".to_string() } else { format!("{}:{}", l.line(), l.column()) }).unwrap_or_default())));
+    let s = "aé€😀z";
+    let long = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghij€klm";
+    let _ = cu(|| s[bb(0)..bb(20)].len());
+    let _ = cu(|| s[bb(20)..bb(2)].len());
+    let _ = cu(|| s[bb(20)..bb(30)].len());
+    let _ = cu(|| s[bb(3)..bb(1)].len());
+    let _ = cu(|| s[bb(2)..].len());
+    let _ = cu(|| s[..bb(2)].len());
+    let _ = cu(|| s[bb(4)..bb(5)].len());
+    let _ = cu(|| s[bb(1)..bb(5)].len());
+    let _ = cu(|| s[bb(8)..].len());
+    let _ = cu(|| s[..=bb(11)].len());
+    let _ = cu(|| s[..=bb(usize::MAX)].len());
+    let _ = cu(|| s[bb(30)..].len());
+    let _ = cu(|| long[bb(300)..].len());
+    let _ = cu(|| long[bb(261)..].len());
+    let _ = cu(|| long[bb(5)..bb(1)].len());
+    let _ = cu(|| "".len() + s[bb(0)..=bb(0)].len());
+    let mut st = String::from(s);
+    let _ = cu(A(|| st.insert(bb(2), 'x')));
+    let _ = cu(A(|| st.insert(bb(99), 'x')));
+    let _ = cu(A(|| st.truncate(bb(2))));
+    let _ = cu(A(|| st.split_off(bb(2))));
+    let _ = cu(A(|| st.remove(bb(2))));
+    let _ = cu(A(|| st.remove(bb(99))));
+    let _ = cu(A(|| { st.drain(bb(2)..); }));
+    let _ = cu(A(|| { st.drain(bb(99)..); }));
+    let _ = cu(A(|| st.replace_range(bb(2).., "")));
+    let _ = cu(A(|| s.split_at(bb(2)).0.len()));
+    let _ = cu(A(|| s.split_at(bb(99)).0.len()));
+    let _ = cu(A(|| s.char_indices().count() + s.is_char_boundary(bb(99)) as usize));
+}

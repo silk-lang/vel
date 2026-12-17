@@ -1,0 +1,1 @@
+fn main() { let x: Option<i32> = None; let e: Result<i32, &str> = x.ok_or("missing"); println!("{:?}", e); let y: i32 = e.unwrap_or_default(); println!("{y}"); let z: Result<u32, String> = Err("zz".into()); z.unwrap(); }

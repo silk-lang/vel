@@ -1,0 +1,1 @@
+fn main() { let mut a = 1; let s = &a; let r = &s; println!("{}", r); a = 2; println!("{}", a); let mut b = 3; let t = &mut b; let u = &*t; println!("{}", u); *t = 4; let mut c = String::from("c"); let rc = &mut c; let rr = &rc; println!("{}", rr); *rc = String::from("d"); println!("{} {}", c, b); }

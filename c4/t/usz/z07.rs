@@ -1,0 +1,2 @@
+trait T { fn f(x: [u8]); }
+fn main() {}

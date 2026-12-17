@@ -1,0 +1,1 @@
+fn main() { let x = 2i32; let r = &x; println!("{} {} {} {}", 1i32 + r, r + 1, r + r, 5.0f64 * &2.0); let mut a = 3u8; a += &4; println!("{}", a); let v = [1, 2]; let s: i32 = v.iter().fold(0, |acc, x| acc + x); println!("{}", s); }

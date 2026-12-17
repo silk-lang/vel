@@ -1,0 +1,1 @@
+trait Tk { fn tk<U: IntoIterator>(self, u: U) -> U::IntoIter; } impl Tk for u8 { fn tk<U: IntoIterator>(self, u: U) -> U::IntoIter { u.into_iter() } } fn main() { let mut z = 1u8.tk(5..10); println!("{}", z.next().unwrap() * 2); }

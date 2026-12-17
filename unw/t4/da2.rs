@@ -1,0 +1,62 @@
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct P { x: i32, y: i32 }
+struct T(i32, i32);
+fn main() {
+    let mut a = 1;
+    let mut b = 2;
+    (a, b) = (b, a);
+    println!("{} {}", a, b);
+    let mut s = [0; 2];
+    [s[0], s[1]] = [7, 8];
+    let (mut x, mut y);
+    P { x, y } = P { x: 5, y: 6 };
+    println!("{} {}", x, y);
+    (x, _) = (9, 10);
+    (.., y) = (1, 2, 11);
+    println!("{:?} {} {}", s, x, y);
+    let arr = [1, 2, 3, 4, 5];
+    let (mut f, mut l);
+    [f, .., l] = arr;
+    println!("{} {}", f, l);
+    let mut m = 0;
+    [_, m, ..] = arr;
+    println!("{}", m);
+    ((a, b), x) = ((100, 200), 300);
+    println!("{} {} {}", a, b, x);
+    T(a, b) = T(b, a);
+    println!("{} {}", a, b);
+    let mut p = P { x: 0, y: 0 };
+    (p.x, p.y) = (3, 4);
+    println!("{:?}", p);
+    let mut q = P { x: 0, y: 0 };
+    P { y: q.x, x: q.y } = p;
+    println!("{:?}", q);
+    let mut v = vec![0, 0, 0];
+    (v[0], v[2]) = (10, 30);
+    println!("{:?}", v);
+    let mut bx = Box::new(0);
+    let r = &mut b;
+    (*bx, *r) = (55, 66);
+    println!("{} {}", bx, b);
+    P { x, .. } = P { x: 77, y: 0 };
+    println!("{}", x);
+    _ = x + 1;
+    (_, _) = (1, 2);
+    let mut fib = (0u64, 1u64);
+    for _ in 0..10 { (fib.0, fib.1) = (fib.1, fib.0 + fib.1); }
+    println!("{:?}", fib);
+    let (mut lo, mut hi);
+    (lo, hi) = (1..5).fold((i32::MAX, i32::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
+    println!("{} {}", lo, hi);
+    let mut t3 = (0, 0, 0);
+    (t3.0, .., t3.2) = (1, 2, 3);
+    println!("{:?}", t3);
+    let mut sl = [0; 4];
+    [sl[0], .., sl[3]] = [9, 8, 7, 6];
+    println!("{:?}", sl);
+    let mut ss = (String::new(), String::new());
+    (ss.1, ss.0) = (String::from("one"), String::from("two"));
+    println!("{:?}", ss);
+    let z = { (a, b) = (b, a); a + b };
+    println!("{} {}", z, a);
+}

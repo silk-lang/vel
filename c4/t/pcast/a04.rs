@@ -1,0 +1,1 @@
+fn main() { let a = [1u8, 2, 3]; let s: &[u8] = &a; let p = s as *const [u8]; let q = p as *const u8; let r = p as *const [i8]; let t = p as *mut [u8]; unsafe { println!("{} {:?} {}", *q, &*r, (&*t).len()); } let st = "hey"; let sp = st as *const str as *const [u8]; unsafe { println!("{:?}", &*sp); } }

@@ -1,0 +1,34 @@
+fn main() {
+    let x = 2.7f64;
+    println!("{} {} {} {}", x.floor(), x.ceil(), x.round(), x.trunc());
+    println!("{} {} {}", (-2.5f64).round(), 2.5f64.round(), (-0.4f64).round());
+    println!("{} {}", 2.5f64.round_ties_even(), 3.5f64.round_ties_even());
+    println!("{} {}", x.fract(), (-x).fract());
+    println!("{} {} {}", 9f64.sqrt(), (-1f64).sqrt().is_nan(), 2f64.powi(10));
+    println!("{} {}", 2f64.powf(0.5), 1f64.exp());
+    println!("{} {}", std::f64::consts::E.ln(), 100f64.log10());
+    println!("{} {}", 8f64.log2(), 8f64.log(2.0));
+    println!("{} {} {}", f64::NAN.max(1.0), 1.0f64.min(f64::NAN), (-0.0f64).max(0.0));
+    println!("{} {}", 3.0f64.hypot(4.0), 1.0f64.atan2(1.0));
+    println!("{} {}", 0.5f64.sin(), 0.5f64.cos());
+    println!("{} {}", 1.5f64.mul_add(2.0, 0.5), (-3.0f64).abs());
+    println!("{} {}", 1.0f64.copysign(-0.0), (-5.0f64).signum());
+    println!("{} {}", f64::NAN.signum().is_nan(), 0.0f64.signum());
+    println!("{} {} {}", f64::NAN == f64::NAN, f64::NAN < 1.0, 0.0 == -0.0);
+    println!("{:?}", 1.0f64.partial_cmp(&f64::NAN));
+    println!("{:?}", (-0.0f64).total_cmp(&0.0));
+    println!("{} {}", 1.0f64.to_bits(), f32::from_bits(0x3f800000));
+    println!("{} {}", f64::EPSILON, f32::EPSILON);
+    println!("{} {}", 1e308f64 * 10.0, -1e308f64 * 10.0);
+    println!("{} {}", 0.1f32 + 0.2f32, 0.1f32 * 3.0);
+    println!("{} {}", (2.0f64).recip(), 180f64.to_radians());
+    println!("{} {}", 1.0f64.is_finite(), f64::INFINITY.is_infinite());
+    println!("{} {}", 1e-310f64.is_normal(), 1e-310f64.is_subnormal());
+    println!("{}", 5e-324f64 / 2.0);
+    println!("{}", 2.0f64.clamp(0.0, 1.0));
+    let mut v = vec![3.5, -1.0, f64::INFINITY, 0.0, -0.0];
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!("{:?}", v);
+    v.sort_by(f64::total_cmp);
+    println!("{:?}", v);
+}

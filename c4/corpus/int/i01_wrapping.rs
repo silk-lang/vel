@@ -1,0 +1,32 @@
+fn main() {
+    println!("{} {} {}", 250u8.wrapping_add(10), 0u8.wrapping_sub(1), 200u8.wrapping_mul(3));
+    println!("{} {}", i8::MIN.wrapping_neg(), i8::MIN.wrapping_abs());
+    println!("{} {}", i32::MIN.wrapping_div(-1), i32::MIN.wrapping_rem(-1));
+    println!("{:?} {:?} {:?}", 250u8.checked_add(10), 5u8.checked_sub(6), i32::MIN.checked_div(-1));
+    println!("{:?} {:?}", 5u32.checked_div(0), 7i64.checked_rem(0));
+    println!("{} {} {}", 250u8.saturating_add(10), 5u8.saturating_sub(6), i8::MIN.saturating_sub(1));
+    println!("{} {}", i16::MAX.saturating_mul(2), (-5i32).saturating_pow(31));
+    println!("{:?} {:?}", 250u8.overflowing_add(10), i32::MAX.overflowing_mul(2));
+    println!("{:?} {:?}", 1u64.overflowing_shl(65), (-1i8).overflowing_shr(9));
+    println!("{} {}", 1u32.wrapping_shl(33), 0x80u8.wrapping_shr(9));
+    println!("{:?} {:?}", 1u16.checked_shl(16), 1u16.checked_shl(15));
+    println!("{} {}", 2i32.pow(10), 3u64.pow(40));
+    println!("{:?} {:?}", 2i32.checked_pow(31), 2i32.checked_pow(30));
+    println!("{} {}", 10i32.wrapping_pow(10), (-2i64).pow(63));
+    println!("{} {}", u8::MAX.count_ones(), 0u32.count_zeros());
+    println!("{} {} {}", 1u32.leading_zeros(), 0u64.leading_zeros(), (-1i16).leading_zeros());
+    println!("{} {} {}", 8u32.trailing_zeros(), 0u8.trailing_zeros(), u128::MAX.trailing_ones());
+    println!("{} {}", 0x12345678u32.rotate_left(8), 0x12u8.rotate_right(4));
+    println!("{:#x} {:#x}", 0x1234u16.swap_bytes(), 0x12345678u32.to_be());
+    println!("{} {}", 0b1011u8.reverse_bits(), 1u32.reverse_bits());
+    println!("{} {}", 17u32.is_power_of_two(), 17u32.next_power_of_two());
+    println!("{:?}", u8::MAX.checked_next_power_of_two());
+    println!("{} {} {}", (-7i32).abs(), (-7i32).signum(), 0i32.signum());
+    println!("{} {}", (-7i32).unsigned_abs(), i64::MIN.unsigned_abs());
+    println!("{} {}", 10u32.abs_diff(3), (-5i32).abs_diff(10));
+    println!("{} {}", 7u32.div_ceil(2), 16u64.ilog2());
+    println!("{} {}", 1000u32.ilog10(), 81u32.ilog(3));
+    println!("{:?}", 0u32.checked_ilog2());
+    println!("{} {}", 17u32.isqrt(), 1i32.min(2).max(-3));
+    println!("{}", 5i32.clamp(-1, 3));
+}

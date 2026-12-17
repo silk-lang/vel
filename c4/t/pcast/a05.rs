@@ -1,0 +1,1 @@
+fn main() { let x = 7i32; let p = &x as *const i32; let q = p as *const u8 as *const i64 as *const i32; let n = p as usize; let back = n as *const i32; unsafe { println!("{} {} {}", *q, *back, std::ptr::eq(p, back)); } }

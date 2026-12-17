@@ -1,0 +1,1 @@
+fn main() { let z = std::hint::black_box(0i32); let mut x = 5i32; let r = std::panic::catch_unwind(move || { x /= z; x }); println!("{:?}", r.is_err()); let mut y = i32::MIN; let m = std::hint::black_box(-1); let r = std::panic::catch_unwind(move || { y %= m; y }); println!("{:?}", r.is_err()); }

@@ -1,0 +1,1 @@
+struct I(u8); impl Iterator for I { type Item = u8; fn next(&mut self) -> Option<u8> { if self.0 < 3 { self.0 += 1; Some(self.0) } else { None } } } fn main() { println!("{:?}", I(0).collect::<Vec<_>>()); }

@@ -1,0 +1,1 @@
+struct S; impl std::ops::Add for S { type Output = S; fn add(self, _: S) -> S { S } } impl Drop for S { fn drop(&mut self) {} } impl std::str::FromStr for S { type Err = (); fn from_str(_: &str) -> Result<S, ()> { Ok(S) } } fn main() { let _ = S + S; }
