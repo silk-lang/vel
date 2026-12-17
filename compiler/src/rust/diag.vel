@@ -60,6 +60,8 @@ pub enum DiagCode : u16 {
   UnsafeImplOfSafeTrait = 199,
   UnsafeTraitImplNotUnsafe = 200,
   CopyImplNonCopyField = 204,
+  /// An impl of a foreign trait with a type parameter not covered by a local type.
+  OrphanUncoveredParam = 210,
   BreakInsideClosure = 267,
   BreakOutsideLoop = 268,
   AssocTypeMismatch = 271,

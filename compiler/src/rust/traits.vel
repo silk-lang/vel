@@ -840,6 +840,13 @@ pub owned struct InferTable {
   nextEpoch: u32,
 };
 
+fn vecContainsU32(xs: &[u32], x: u32) -> bool {
+  for (i: usize = 0; i < xs.len; i++) {
+    if (xs[i] == x) { return true; }
+  }
+  return false;
+}
+
 fn constValCompat(a: &ConstVal, b: &ConstVal) -> bool {
   if (a.kind == ConstValKind.Infer || b.kind == ConstValKind.Infer
     || a.kind == ConstValKind.Error || b.kind == ConstValKind.Error) {
@@ -8594,6 +8601,8 @@ impl TraitEnv {
     const imps := self.impls.asSlice();
 
     // 1. Orphan rule check on all local impls (defId.krate == 0).
+    // Like rustc, an impl that fails it is not checked for overlap.
+    orphanFailed := Vec<u32>.new(self._alloc);
     for (i: usize = 0; i < imps.len; i++) {
       const imp := &imps[i];
       if (imp.defId.krate != 0u32) { continue; }
@@ -8613,13 +8622,21 @@ impl TraitEnv {
         // Local trait: always satisfies orphan rules!
         continue;
       }
-      if (!self.satisfiesOrphanRule(types, imp.selfTy, imp.traitArgs)) {
+      const orphan := self.orphanCheck(types, imp.selfTy, imp.traitArgs);
+      if (orphan != 1i8) {
         ok = false;
-        _ := try diags.emitError(
-          DiagCode.OrphanImpl,
-          imp.span,
-          "only traits defined in the current crate can be implemented for types defined outside of the crate"
-        );
+        try orphanFailed.push(imp.implId);
+        if (orphan < 0i8) {
+          _ := try diags.emitError(
+            DiagCode.OrphanUncoveredParam, imp.span, "type parameter must be used as an argument to some local type"
+          );
+        } else {
+          _ := try diags.emitError(
+            DiagCode.OrphanImpl,
+            imp.span,
+            "only traits defined in the current crate can be implemented for types defined outside of the crate"
+          );
+        }
       }
     }
 
@@ -8648,6 +8665,9 @@ impl TraitEnv {
         for (bIdx: usize = aIdx + 1usize; bIdx < cs.len; bIdx++) {
           const impB := &imps[@cast<usize>(cs[bIdx])];
           if (impA.defId.krate != 0u32 && impB.defId.krate != 0u32) {
+            continue;
+          }
+          if (vecContainsU32(orphanFailed.asSlice(), impA.implId) || vecContainsU32(orphanFailed.asSlice(), impB.implId)) {
             continue;
           }
           if (try self.implsOverlap(types, impA, impB)) {
@@ -8750,19 +8770,23 @@ impl TraitEnv {
   /// RFC 2451 orphan check: at least one uncovered local type constructor appears before
   /// any uncovered type parameter in `[selfTy, ...traitArgs]`, unwrapping fundamental types.
   fn satisfiesOrphanRule(self: &Self, types: &TypeArena, selfTy: TyId, traitArgs: GenericArgs) -> bool {
+    return self.orphanCheck(types, selfTy, traitArgs) == 1i8;
+  }
+
+  /// RFC 2451's orphan check: `1` when a local type comes first, `-1` when an uncovered type
+  /// parameter comes before any local type (`E0210`), `0` with no local type (`E0117`).
+  fn orphanCheck(self: &Self, types: &TypeArena, selfTy: TyId, traitArgs: GenericArgs) -> i8 {
     // Check Self first, then trait type arguments in order.
     const selfRes := self.checkOrphanTy(types, selfTy, 0u32);
-    if (selfRes == 1i8) { return true; }
-    if (selfRes < 0i8) { return false; }
+    if (selfRes != 0i8) { return selfRes; }
     const sl := types.genericArgsSlice(traitArgs);
     for (i: usize = 0; i < sl.len; i++) {
       if (sl[i].kind == GenericArgKind.TypeArg) {
         const r := self.checkOrphanTy(types, sl[i].ty, 0u32);
-        if (r == 1i8) { return true; }
-        if (r < 0i8) { return false; }
+        if (r != 0i8) { return r; }
       }
     }
-    return false;
+    return 0i8;
   }
 
   // Returns: `1` = found local type, `-1` = hit uncovered type parameter, `0` = remote concrete only.
@@ -8789,14 +8813,7 @@ impl TraitEnv {
         }
         return 0i8;
       }
-      // Inside a remote non-fundamental ADT, check args for local types ONLY if no earlier uncovered param.
-      const ga := types.genericArgsSlice(n.args);
-      for (i: usize = 0; i < ga.len; i++) {
-        if (ga[i].kind == GenericArgKind.TypeArg) {
-          const r := self.checkOrphanTy(types, ga[i].ty, depth + 1u32);
-          if (r != 0i8) { return r; }
-        }
-      }
+      // A remote non-fundamental ADT is not local, and covers the parameters inside it.
       return 0i8;
     }
     if (n.kind == TyKind.Opaque || n.kind == TyKind.Foreign || n.kind == TyKind.FnDef) {
@@ -12187,7 +12204,8 @@ test "rust.traits GAT impl override, FnOnce::Output supertrait projection, Sized
   expectFalse(osRes.isObjectSafe);
   expectEqual(diags.errorCount, 1u32);
 
-  // 4. RFC 2451 orphan check: `impl ExtTrait for ExtBox<LocalTy>` is ALLOWED!
+  // 4. RFC 2451 orphan check: `impl ExtTrait for ExtBox<LocalTy>` is `E0117`, as rustc rejects
+  // `impl Display for Vec<Local>`: a remote non-fundamental ADT is not local, whatever its arguments.
   const adtLocal := findAdtDefByName(&env, &interner, "LocalTy");
   const tyLocal := expectOk(types.mkAdt(adtLocal, GenericArgs.empty()));
   const extBoxLocalArgs := expectOk(types.internGenericArgs([1]GenericArg { GenericArg.ofType(tyLocal) }[0..1]));
@@ -12208,7 +12226,8 @@ test "rust.traits GAT impl override, FnOnce::Output supertrait projection, Sized
     .span = Span.empty(),
   }));
   const cohRes := expectOk(env.checkCoherence(&mut types, &mut diags));
-  expectTrue(cohRes);
+  expectFalse(cohRes);
+  expectEqual(diags.diags.asSlice()[diags.diags.len() - 1usize].code, DiagCode.OrphanImpl);
 }
 
 test "rust.traits Iterator IntoIterator projection, impl ambiguity, and specialization binding commit" {
