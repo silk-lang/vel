@@ -4510,3 +4510,19 @@ test "ModuleCases floatMinMaxBuiltins" {
   bytes := expectOk(fs.readFile(a, wasm.asStr()));
   check(countSubstr(bytes.asStr(), "fminf") == 0, "MinMax.2: no fminf import in the wasm guest");
 }
+
+test "ModuleCases unbracedLocalDeclarationBodies" {
+  a := testAlloc();
+  vel := compilerUnderTest(a);
+  dir := expectOk(tempDir());
+  root := expectOk(ByteBuf.fromStr(a, dir.path()));
+  rootBytes := root.asStr();
+  mainPath := expectOk(path.join(a, rootBytes, "main.vel"));
+  _ := expectOk(fs.writeFile(a, mainPath.asStr(),
+    "fn g(i: usize, n: &mut usize) -> usize { *n = *n + i; return i; }\nfn main() -> i32 {\n  n: usize = 0;\n  for (i: usize = 0; i < 4; i++) _ := g(i, &mut n);\n  if (n != 6) return 1;\n  j: usize = 0;\n  while (j++ < 2) x := g(10, &mut n);\n  if (n != 26) return 2;\n  if (n == 26) _ := g(1, &mut n); else _ := g(100, &mut n);\n  if (n != 27) return 3;\n  return 0;\n}\n"));
+  exe := expectOk(path.join(a, rootBytes, "app"));
+  args: [4]str = { "--no-cache", "-o", exe.asStr(), mainPath.asStr() };
+  built := invoke(a, vel.asStr(), "", args[..], rootBytes);
+  if (!checkCommand(&built, "UnbracedDecl.1: a local declaration can be an unbraced loop or if body")) { return; }
+  check(runBinaryExitCode(a, &exe) == 0, "UnbracedDecl.2: the unbraced declarations run once per iteration");
+}
