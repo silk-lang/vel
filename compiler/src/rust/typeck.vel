@@ -7879,9 +7879,9 @@ impl TypeckEngine {
         const es := astArena.patList(elems);
         const r := resMap.getPatRes(patId);
         nr := NodeResolution.empty();
-        if let .Def { defId, .. } = r {
-          if (Type.isVariant(&out.traitEnv.getTyAlias(defId), .Some)) {
-            // `Alias(..)` or `Alias::Variant(..)`.
+        if let .Def { defId, kind } = r {
+          if (kind == DefKind.Enum || Type.isVariant(&out.traitEnv.getTyAlias(defId), .Some)) {
+            // `Alias(..)`, `Alias::Variant(..)`, or `Enum::Missing(..)`.
             nr = try self.resolvePathPat(astArena, path, defId, innerExpected, pn.span, resMap, diags, out, ctx, fnRes);
           } else {
             nr = try self.resolveVariantOrCtorPat(defId, innerExpected, pn.span, resMap, diags, out, ctx, fnRes);
@@ -8024,7 +8024,7 @@ impl TypeckEngine {
     fnRes: &mut FnTypeckResult,
   ) -> Result<bool, AllocError> {
     _ := self;
-    if (!nr.defId.isValid()) { return .Ok(true); }
+    if (!nr.defId.isValid()) { return .Ok(false); }
     const isVariant := nr.kind == NodeResolutionKind.EnumVariant;
     names := Vec<SymbolId>.new(self._alloc);
     if let .Some(adt) = out.traitEnv.getAdt(nr.defId) {
@@ -8664,6 +8664,11 @@ impl TypeckEngine {
                 }
               }
               ctx.infer.rollback(pSnap);
+            }
+            if (adt.adtKind == meta.AdtKind.Enum) {
+              // `Enum::Missing(..)` or `Enum::Missing { .. }`.
+              _ := try ctx.emitErr(fnRes, diags, DiagCode.MethodNotFound, span, "no variant found for enum");
+              return .Ok(NodeResolution.empty());
             }
           }
         }
@@ -14727,6 +14732,7 @@ impl TypeckEngine {
       _ := try ctx.emitErr(fnRes, diags, DiagCode.MissingStructFields, span, "union literal must initialize exactly one field");
     }
 
+    unknownField := false;
     for (i: usize = 0; i < fs.len; i++) {
       const fe := astArena.fieldExprs.asSlice()[@cast<usize>(fs[i])];
       fExpTy := NO_TY;
@@ -14756,7 +14762,12 @@ impl TypeckEngine {
         }
       }
       if (!found && adtDef.isValid()) {
-        _ := try ctx.emitErr(fnRes, diags, DiagCode.UnknownField, fe.span, "struct has no field with this name");
+        if (isEnumVar) {
+          _ := try ctx.emitErr(fnRes, diags, DiagCode.UnknownVariantField, fe.span, "variant has no field with this name");
+        } else {
+          _ := try ctx.emitErr(fnRes, diags, DiagCode.UnknownField, fe.span, "struct has no field with this name");
+        }
+        unknownField = true;
         fExpTy = out.types.tyError;
       }
       if (fe.expr != ast.NO_ID) {
@@ -14777,7 +14788,7 @@ impl TypeckEngine {
         astArena, rest, adtTy, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
       );
       _ := try self.coerceOrUnify(rest, restTy, adtTy, span, diags, out, ctx, fnRes);
-    } else if (!isUnion) {
+    } else if (!isUnion && !unknownField) {
       for (ei: usize = 0; ei < seenFields.len(); ei++) {
         if (!seenFields.asSlice()[ei]) {
           _ := try ctx.emitErr(fnRes, diags, DiagCode.MissingStructFields, span, "missing fields in struct initializer");

@@ -106,6 +106,7 @@ pub enum DiagCode : u16 {
   StructVariantAsValue = 533,
   InvalidAttr = 539,
   FeatureOnStable = 554,
+  UnknownVariantField = 559,
   UnknownField = 560,
   BreakWithValueUnsupported = 571,
   ReturnOutsideFn = 572,
