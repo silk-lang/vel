@@ -297,6 +297,7 @@ pub enum BuiltinTraitKind : u8 {
   Display = 65,
   Hash = 66,
   ToString = 67,
+  FnPtr = 68,
 };
 
 impl BuiltinTraitKind {
@@ -388,6 +389,7 @@ pub struct WellKnownTraits {
   pub traitDispatchFromDyn: DefId,
   pub traitPointee: DefId,
   pub traitDiscriminantKind: DefId,
+  pub traitFnPtr: DefId,
   pub traitFuture: DefId,
   pub traitIntoFuture: DefId,
   pub traitDefault: DefId,
@@ -491,6 +493,7 @@ impl WellKnownTraits {
       .traitDispatchFromDyn = inv,
       .traitPointee = inv,
       .traitDiscriminantKind = inv,
+      .traitFnPtr = inv,
       .traitFuture = inv,
       .traitIntoFuture = inv,
       .traitDefault = inv,
@@ -582,6 +585,7 @@ impl WellKnownTraits {
     else if (text.eq(lang, "dispatch_from_dyn")) { self.traitDispatchFromDyn = defId; }
     else if (text.eq(lang, "pointee_trait")) { self.traitPointee = defId; }
     else if (text.eq(lang, "discriminant_kind")) { self.traitDiscriminantKind = defId; }
+    else if (text.eq(lang, "fn_ptr_trait")) { self.traitFnPtr = defId; }
     else if (text.eq(lang, "future_trait")) { self.traitFuture = defId; }
     else if (text.eq(lang, "into_future_trait")) { self.traitIntoFuture = defId; }
     else if (text.eq(lang, "default")) { self.traitDefault = defId; }
@@ -776,6 +780,7 @@ impl WellKnownTraits {
     if (traitDefId.equals(self.traitDispatchFromDyn)) { return BuiltinTraitKind.DispatchFromDyn; }
     if (traitDefId.equals(self.traitPointee)) { return BuiltinTraitKind.Pointee; }
     if (traitDefId.equals(self.traitDiscriminantKind)) { return BuiltinTraitKind.DiscriminantKind; }
+    if (traitDefId.equals(self.traitFnPtr)) { return BuiltinTraitKind.FnPtr; }
     if (traitDefId.equals(self.traitFuture)) { return BuiltinTraitKind.Future; }
     if (traitDefId.equals(self.traitIntoFuture)) { return BuiltinTraitKind.IntoFuture; }
     if (traitDefId.equals(self.traitDefault)) { return BuiltinTraitKind.Default; }
@@ -10232,6 +10237,13 @@ impl TraitSolver {
           : SolveOutcome.unimplemented());
       }
       return .Ok(SolveOutcome.unimplemented());
+    }
+
+    // `FnPtr`: implemented for every function pointer type.
+    if (kind == BuiltinTraitKind.FnPtr) {
+      return .Ok(n.kind == TyKind.FnPtr
+        ? SolveOutcome.proven(ImplSourceKind.Builtin, NO_TRAIT_IDX, NO_TY)
+        : SolveOutcome.unimplemented());
     }
 
     // `Pointee` (all types implement `Pointee`!) and `DiscriminantKind` (all types implement `DiscriminantKind`!).
