@@ -9326,12 +9326,17 @@ impl TypeckEngine {
             }
           }
         }
-        // A path to a constant item may be repeated whatever its type (`[CONST; n]`).
+        // A path to a constant item, or an inline `const` block, may be repeated whatever its type
+        // (`[CONST; n]`, `[const { None }; n]`).
         elemIsConstItem := false;
         elemCur := elem;
         while (elemCur != ast.NO_ID) {
           match astArena.exprs.asSlice()[@cast<usize>(elemCur)].kind {
             .Paren { inner } => { elemCur = inner; },
+            .ConstBlock { .. } => {
+              elemIsConstItem = true;
+              elemCur = ast.NO_ID;
+            },
             .Path(_) => {
               if let .Def { kind, .. } = resMap.getExprRes(elemCur) {
                 elemIsConstItem = kind == DefKind.Const || kind == DefKind.AssocConst;
