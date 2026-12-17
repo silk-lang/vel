@@ -5383,6 +5383,22 @@ impl TypeckEngine {
           }
         }
       }
+      // So is a projection on them in the type of the expression that needs the bound (the
+      // `Result<F, <F as FromStr>::Err>` of `"5".parse()`).
+      for (ei: usize = 0; ei < fnRes.exprTypes.slotCount() && !projAmbiguous && !vars.isEmpty(); ei++) {
+        if (!fnRes.exprTypes.slotOccupied(ei)) { continue; }
+        const eSpan := astArena.exprs.asSlice()[@cast<usize>(*fnRes.exprTypes.slotKey(ei))].span;
+        if (eSpan.fileId != aSpan.fileId || eSpan.start < aSpan.start || eSpan.end > aSpan.end) { continue; }
+        const eTy := try ctx.infer.resolveTy(self._alloc, &mut out.types, *fnRes.exprTypes.slotVal(ei), false);
+        if (!traits.tyHasProjection(&out.types, eTy)) { continue; }
+        eVars := Vec<TyId>.new(self._alloc);
+        _ := try collectInferTyVars(&out.types, eTy, &mut eVars, 0u32);
+        for (a: usize = 0; a < eVars.len() && !projAmbiguous; a++) {
+          for (b: usize = 0; b < vars.len(); b++) {
+            if (eVars.asSlice()[a] == vars.asSlice()[b]) { projAmbiguous = true; }
+          }
+        }
+      }
       if (!ambiguityToBinding) {
         const isSized := rem[ambiguousIdx].traitDefId.equals(out.traitEnv.wellKnown.traitSized);
         // rustc: a path to a trait's item whose `Self` stays unknown is E0790.
