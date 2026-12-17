@@ -8677,6 +8677,56 @@ impl TraitEnv {
     return .Ok(ok);
   }
 
+  /// Inherent impls that may apply to the same type must not both define an item of one name in
+  /// one namespace (`E0592`), within one impl or across overlapping impls.
+  pub fn checkInherentOverlap(
+    self: &Self,
+    types: &mut TypeArena,
+    interner: &IdentInterner,
+    diags: &mut DiagBag,
+  ) -> Result<bool, AllocError> {
+    const imps := self.impls.asSlice();
+    local := Vec<u32>.new(self._alloc);
+    for (i: usize = 0; i < imps.len; i++) {
+      if (!imps[i].traitDefId.isValid() && imps[i].defId.krate == 0u32 && !imps[i].isNegative) {
+        try local.push(@cast<u32>(i));
+      }
+    }
+    const ls := local.asSlice();
+    for (ai: usize = 0; ai < ls.len; ai++) {
+      const impA := &imps[@cast<usize>(ls[ai])];
+      for (bi: usize = ai; bi < ls.len; bi++) {
+        const impB := &imps[@cast<usize>(ls[bi])];
+        if (bi != ai && !impA.headKey.isAny() && !impB.headKey.isAny() && !impA.headKey.equals(impB.headKey)) { continue; }
+        overlapKnown := bi == ai;
+        overlaps := bi == ai;
+        const itA := impA.assocItems.asSlice();
+        const itB := impB.assocItems.asSlice();
+        for (x: usize = 0; x < itA.len; x++) {
+          if (itA[x].name == NO_SYMBOL) { continue; }
+          const aType := itA[x].kind == meta.AssocItemKind.AssocType;
+          for (y: usize = (bi == ai) ? x + 1usize : 0usize; y < itB.len; y++) {
+            if (itB[y].name != itA[x].name || (itB[y].kind == meta.AssocItemKind.AssocType) != aType) { continue; }
+            if (!overlapKnown) {
+              overlapKnown = true;
+              overlaps = try self.implsOverlap(types, impA, impB);
+            }
+            if (!overlaps) { continue; }
+            msg := try ByteBuf.fromStr(self._alloc, "duplicate definitions with name `");
+            try msg.pushBytes(interner.resolve(itA[x].name));
+            try msg.pushStr("`");
+            d := try Diag.create(self._alloc, DiagLevel.Error, DiagCode.DuplicateInherentItem, itB[y].span, msg.asStr());
+            if (!itA[x].span.isDummy()) {
+              _ := try d.addChild(self._alloc, DiagLevel.Note, itA[x].span, "other definition here", "other definition");
+            }
+            _ := try diags.emit(d);
+          }
+        }
+      }
+    }
+    return .Ok(true);
+  }
+
   fn isInherentSelfTyLocal(self: &Self, types: &TypeArena, selfTy: TyId) -> bool {
     if (selfTy == NO_TY) { return false; }
     const n := types.node(selfTy);
@@ -8766,6 +8816,7 @@ impl TraitEnv {
     const ps := imp.generics.params.asSlice();
     const iaCopy := try Vec<GenericArg>.fromSlice(self._alloc, types.genericArgsSlice(impArgs));
     const iaSl := iaCopy.asSlice();
+    solver := TraitSolver.new(self._alloc);
     for (pi: usize = 0; pi < ps.len && pi < iaSl.len; pi++) {
       if (!ps[pi].isType || ps[pi].hasMaybeSized || iaSl[pi].kind != GenericArgKind.TypeArg) {
         continue;
@@ -8775,12 +8826,18 @@ impl TraitEnv {
       if (pKind == TyKind.Dynamic || pKind == TyKind.Slice || pKind == TyKind.Str) {
         return .Ok(true);
       }
+      // A struct with an unsized tail (`CStr`) is not `Sized` either.
+      if (pKind == TyKind.Adt) {
+        const snap := infer.snapshot();
+        const res := try solver.solveTrait(self, types, infer, otherEnvId, self.wellKnown.traitSized, pTy, GenericArgs.empty());
+        infer.rollback(snap);
+        if (res.status == SolveStatus.Unimplemented) { return .Ok(true); }
+      }
     }
     const bs := imp.generics.bounds.asSlice();
     if (bs.len == 0) {
       return .Ok(false);
     }
-    solver := TraitSolver.new(self._alloc);
     for (bi: usize = 0; bi < bs.len; bi++) {
       const b := bs[bi];
       if (!b.traitDefId.isValid()) {
@@ -8794,8 +8851,24 @@ impl TraitEnv {
       if (sn.kind == TyKind.Param || (sn.kind == TyKind.Infer && sn.inferKind == InferTyKind.TyVar)) {
         continue;
       }
-      if (b.traitDefId.equals(self.wellKnown.traitSized)
-        && sn.kind != TyKind.Dynamic && sn.kind != TyKind.Slice && sn.kind != TyKind.Str) {
+      const isSizedBound := b.traitDefId.equals(self.wellKnown.traitSized);
+      if (isSizedBound && sn.kind != TyKind.Dynamic && sn.kind != TyKind.Slice && sn.kind != TyKind.Str && sn.kind != TyKind.Adt) {
+        continue;
+      }
+      // Like rustc's coherence, an unmet bound separates the impls only when an upstream crate
+      // cannot add the impl: the trait is local or `Sized`, the orphan rules let this crate
+      // implement it, or a negative impl rules it out.
+      if (!isSizedBound && b.traitDefId.krate != 0u32 && !self.satisfiesOrphanRule(types, bSelf, bArgs)) {
+        negCands := Vec<u32>.new(self._alloc);
+        _ := try self.implIndex.collectTraitCandidates(types, b.traitDefId, bSelf, &mut negCands);
+        for (ci: usize = 0; ci < negCands.len(); ci++) {
+          const nImp := &self.impls.asSlice()[@cast<usize>(negCands.asSlice()[ci])];
+          if (!nImp.isNegative) { continue; }
+          const nSnap := infer.snapshot();
+          const matched := try solver.tryMatchImpl(self, types, infer, otherEnvId, nImp, bSelf, bArgs, 0u32);
+          infer.rollback(nSnap);
+          if (matched.isProven()) { return .Ok(true); }
+        }
         continue;
       }
       const snap := infer.snapshot();

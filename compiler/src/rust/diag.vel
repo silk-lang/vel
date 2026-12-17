@@ -108,6 +108,8 @@ pub enum DiagCode : u16 {
   UnknownField = 560,
   BreakWithValueUnsupported = 571,
   ReturnOutsideFn = 572,
+  /// Inherent impls that may overlap define an item of the same name.
+  DuplicateInherentItem = 592,
   CannotAssignImmutablePlace = 594,
   CannotBorrowAsMutable = 596,
   DoesNotLiveLongEnough = 597,

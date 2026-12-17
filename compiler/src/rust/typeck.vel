@@ -4206,6 +4206,7 @@ impl TypeckEngine {
     _ := try registerKeptTraitDefaults(self._alloc, out);
     const cohOk := try out.traitEnv.checkCoherence(&mut out.types, diags);
     _ := cohOk;
+    _ := try out.traitEnv.checkInherentOverlap(&mut out.types, interner, diags);
     if (diags.hasErrors()) { out.hasErrors = true; }
 
     // Register ADT / type names in constInterp for const evaluation inside expressions.
