@@ -5301,7 +5301,10 @@ fn resolveExpr(
       }
     },
     .ConstBlock { body } => {
+      // Like an array length, an inline `const { .. }` cannot read the enclosing fn's locals.
+      try r.constCtxRibStarts.push(r.ribs.len());
       _ := try resolveExpr(r, arena, tokens, interner, cfgEnv, diags, resMap, fromModIdx, body);
+      _ := r.constCtxRibStarts.pop();
     },
     .AsyncBlock { body, .. } => {
       _ := try resolveExpr(r, arena, tokens, interner, cfgEnv, diags, resMap, fromModIdx, body);
