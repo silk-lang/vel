@@ -777,6 +777,21 @@ impl DiagBag {
     return .Ok(true);
   }
 
+  /// Moves the last diagnostic before the first one from index `from` on that lies in the same
+  /// file at or after the end of `span`.
+  pub fn moveLastBeforeLaterSpan(self: &mut Self, from: usize, span: Span) -> Result<bool, AllocError> {
+    const n := self.diags.len();
+    if (n == 0usize || from + 1usize >= n) { return .Ok(true); }
+    for (i: usize = from; i + 1usize < n; i++) {
+      const s := self.diags.asSlice()[i].span;
+      if (s.fileId == span.fileId && s.start >= span.end) {
+        if let .Some(d) = self.diags.pop() { try self.diags.insert(i, d); }
+        return .Ok(true);
+      }
+    }
+    return .Ok(true);
+  }
+
   pub fn emitSimple(
     self: &mut Self,
     level: DiagLevel,
