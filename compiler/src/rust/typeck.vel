@@ -3234,6 +3234,10 @@ fn ownTypeOrConstParamCount(g: &GenericParamsInfo) -> usize {
   return n;
 }
 
+fn ownLifetimeParamCount(g: &GenericParamsInfo) -> usize {
+  return g.params.len() - ownTypeOrConstParamCount(g);
+}
+
 /// Compares the own type and const parameters of a trait item and its implementation, as
 /// rustc does before comparing signatures: their total number (E0049, once per kind whose number
 /// differs), `impl Trait` against named parameters (E0643), and type against const parameters
@@ -3339,6 +3343,13 @@ fn checkImplFnSigsAgainstTrait(
         for (ti: usize = 0; ti < tItems.len; ti++) {
           if (tItems[ti].kind == meta.AssocItemKind.AssocType && tItems[ti].name == iItems[ii].name) {
             if (try checkImplItemGenericParams(&tItems[ti].generics, &iItems[ii].generics, iItems[ii].span, diags)) {
+              lifetimeErr = true;
+            } else if (ownLifetimeParamCount(&tItems[ti].generics) != ownLifetimeParamCount(&iItems[ii].generics)) {
+              // `type A<'a>` in the trait implemented as `type A` (or the reverse).
+              _ := try diags.emitError(
+                DiagCode.LifetimeParamsMismatch, iItems[ii].span,
+                "lifetime parameters or bounds on associated type do not match the trait declaration"
+              );
               lifetimeErr = true;
             }
             break;
