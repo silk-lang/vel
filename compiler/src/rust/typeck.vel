@@ -2338,6 +2338,8 @@ owned struct MethodCandResult {
   vtableSlot: u32,
   hasSelf: bool,
   recvTakesRef: bool,
+  /// Another trait in scope has an applicable method of the same name (E0034).
+  multiTrait: bool,
 };
 
 fn emptyMethodCand(a: AllocRef) -> MethodCandResult {
@@ -2363,6 +2365,7 @@ fn emptyMethodCand(a: AllocRef) -> MethodCandResult {
     .vtableSlot = 0u32,
     .hasSelf = false,
     .recvTakesRef = true,
+    .multiTrait = false,
   };
 }
 
@@ -13071,6 +13074,17 @@ impl TypeckEngine {
       _ := try ctx.emitErr(fnRes, diags, DiagCode.ExplicitDestructorCall, span, "explicit use of destructor method");
       return .Ok(out.types.tyUnit);
     }
+    if (cand.found && cand.multiTrait) {
+      _ := try ctx.emitErr(fnRes, diags, DiagCode.MultipleApplicableItems, span, "multiple applicable items in scope");
+      for (i: usize = 0; i < argIds.len; i++) {
+        if (!checkedArgsAlready) {
+          _ := try self.checkExprWithExpected(
+            astArena, argIds[i], NO_TY, resMap, tokens, sourceMap, interner, diags, out, ctx, fnRes
+          );
+        }
+      }
+      return .Ok(out.types.tyError);
+    }
     if (cand.found) {
       const ci := chosenCi;
       const step := chosenStep;
@@ -13547,6 +13561,74 @@ impl TypeckEngine {
     return res;
   }
 
+  /// Whether a trait after `ti` in scope (other than `trDef`) has a method `methodName` with the same
+  /// receiver form that applies to `candRecv`; rustc reports that ambiguity as E0034.
+  fn otherTraitMethodApplies(
+    self: &Self,
+    ti: usize,
+    trDef: DefId,
+    methodName: SymbolId,
+    selfIsRef: bool,
+    selfIsMutRef: bool,
+    candRecv: TyId,
+    traitScope: Option<&[DefId]>,
+    stepIsParamOrDyn: bool,
+    out: &mut CrateTypeckResult,
+    ctx: &mut FnCheckCtx,
+  ) -> Result<bool, AllocError> {
+    const sc := match traitScope {
+      .Some(s) => s,
+      .None => { return .Ok(false); },
+    };
+    const trCount := out.traitEnv.traits.len();
+    for (tj: usize = ti + 1usize; tj < trCount; tj++) {
+      otherDef := DefId.invalid();
+      {
+        const tr := &out.traitEnv.traits.asSlice()[tj];
+        if (tr.defId.equals(trDef)) { continue; }
+        for (ai: usize = 0; ai < tr.assocItems.len(); ai++) {
+          const item := &tr.assocItems.asSlice()[ai];
+          if (item.kind == meta.AssocItemKind.AssocFn && item.name == methodName) {
+            if let .Some(fsig) = &item.fnSig {
+              if (fsig.hasSelf && !fsig.paramTys.isEmpty()) {
+                const spN := *out.types.node(fsig.paramTys.asSlice()[0]);
+                const oIsRef := spN.kind == TyKind.Ref;
+                const oIsMut := oIsRef && spN.mutability == Mutability.Mut;
+                if (oIsRef == selfIsRef && oIsMut == selfIsMutRef) {
+                  otherDef = tr.defId;
+                }
+              }
+            }
+            break;
+          }
+        }
+      }
+      if (!otherDef.isValid()) { continue; }
+      inScope := false;
+      for (si: usize = 0; si < sc.len; si++) {
+        if (sc[si].equals(otherDef)) {
+          inScope = true;
+          break;
+        }
+      }
+      if (!inScope && !stepIsParamOrDyn) { continue; }
+      const snap := ctx.infer.snapshot();
+      oArgs := GenericArgs.empty();
+      if let .Some(tr) = out.traitEnv.getTrait(otherDef) {
+        oArgs = try self.freshArgsForAdt(&mut ctx.infer, &mut out.types, &tr.generics);
+      }
+      const oSol := try out.traitSolver.solveTrait(
+        &out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, otherDef, candRecv, oArgs
+      );
+      ctx.infer.rollback(snap);
+      if (oSol.isProven() && (inScope || oSol.sourceKind == traits.ImplSourceKind.ParamBound
+        || oSol.sourceKind == traits.ImplSourceKind.TraitObject)) {
+        return .Ok(true);
+      }
+    }
+    return .Ok(false);
+  }
+
   fn findTraitMethodCandidateOnStep(
     self: &Self,
     stepTy: TyId,
@@ -13909,6 +13991,9 @@ impl TypeckEngine {
           }
 
           if (sol.isProven()) {
+            const otherApplies := try self.otherTraitMethodApplies(
+              ti, trDef, methodName, selfIsRef, selfIsMutRef, candRecv, traitScope, stepIsParamOrDyn, out, ctx
+            );
             if let .Some(fsig) = out.traitEnv.getFn(mDef) {
               const pCopy := try Vec<TyId>.fromSlice(self._alloc, fsig.paramTys.asSlice());
               const psCopy := try Vec<GenericParamInfo>.fromSlice(self._alloc, fsig.generics.params.asSlice());
@@ -13946,6 +14031,7 @@ impl TypeckEngine {
               cand.isUnsafe = isUns;
               cand.hasSelf = true;
               cand.recvTakesRef = selfIsRef || ri > 0usize;
+              cand.multiTrait = otherApplies;
               for (pi: usize = 0; pi < pCopy.len(); pi++) {
                 const sub := try traits.substTyWithSelfAndRegions(
                   self._alloc, &mut out.types, pCopy.asSlice()[pi], candRecv, fullArgs, 1u32
