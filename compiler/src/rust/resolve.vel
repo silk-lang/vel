@@ -1986,6 +1986,30 @@ fn declareFieldDefs(
   return .Ok(true);
 }
 
+/// Visibility of a tuple struct's constructor: like rustc, the narrowest of the struct's and its
+/// fields' visibilities (`pub struct S(i32)` has a constructor private to its module).
+fn ctorVisFromFields(r: &Resolver, resMap: &ResMap, vis: ResolvedVis, structDefIdx: u32) -> ResolvedVis {
+  cur := vis;
+  const ds := resMap.defs.asSlice();
+  for (i: usize = @cast<usize>(structDefIdx) + 1usize; i < ds.len; i++) {
+    if (ds[i].kind != DefKind.Field || ds[i].parentDefIdx != structDefIdx) {
+      continue;
+    }
+    const fv := ds[i].vis;
+    if (fv.kind == ResolvedVisKind.VisPublic) {
+      continue;
+    }
+    if (cur.kind == ResolvedVisKind.VisPublic || cur.kind == ResolvedVisKind.VisCrate) {
+      if (fv.kind != ResolvedVisKind.VisCrate) { cur = fv; }
+      continue;
+    }
+    if (fv.kind != ResolvedVisKind.VisCrate && r.isModDescendantOrSelf(fv.scopeModIdx, cur.scopeModIdx)) {
+      cur = fv;
+    }
+  }
+  return cur;
+}
+
 fn declareItemAssocItems(
   r: &mut Resolver,
   arena: &ast.AstArena,
@@ -2447,12 +2471,13 @@ fn resolveItemDecl(
       });
       _ := try declareFieldDefs(r, arena, tokens, interner, cfgEnv, diags, resMap, modIdx, dIdx, fields);
       if (kind == ast.VariantDataKind.Unit || kind == ast.VariantDataKind.Tuple) {
+        const ctorVis := ctorVisFromFields(r, resMap, vis, dIdx);
         const cIdx := try resMap.allocDef(LocalDefInfo {
           .defIdx = 0,
           .parentDefIdx = dIdx,
           .modIdx = modIdx,
           .kind = DefKind.Ctor,
-          .vis = vis,
+          .vis = ctorVis,
           .name = name,
           .itemId = itemId,
           .assocItemId = ast.NO_ID,
@@ -2467,7 +2492,7 @@ fn resolveItemDecl(
           .name = name,
           .kind = DefKind.Ctor,
           .defId = DefId.local(cIdx),
-          .vis = vis,
+          .vis = ctorVis,
           .isGlob = false,
           .isImport = false,
           .isAmbiguous = false,
