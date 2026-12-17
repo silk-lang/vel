@@ -4481,3 +4481,32 @@ test "ModuleCases importedFloatLeavesAndPackedStores" {
   check(containsSubstr(ir, "@llvm.sqrt.f64"), "FloatLeaf.3: the dump shows the square root intrinsic");
   check(countSubstr(ir, "call double @vel_3std4math__sqrt") == 0, "FloatLeaf.3: std.math.sqrt is inlined into its importer");
 }
+
+// fmin and fmax follow C (a NaN operand yields the other one) and build without
+// libm, so a WebAssembly guest has no env.fminf import to satisfy.
+test "ModuleCases floatMinMaxBuiltins" {
+  a := testAlloc();
+  vel := compilerUnderTest(a);
+  dir := expectOk(tempDir());
+  root := expectOk(ByteBuf.fromStr(a, dir.path()));
+  rootBytes := root.asStr();
+  mainPath := expectOk(path.join(a, rootBytes, "main.vel"));
+  _ := expectOk(fs.writeFile(a, mainPath.asStr(),
+    "import std.math\nimport std.math.single\nimport std.num { f64IsNan }\npub export fn pick(a: f32, b: f32) -> f32 { return single.min(a, b); }\nfn nan() -> f64 { z: f64 = 0.0; return z / z; }\nfn main() -> i32 {\n  n := nan();\n  if (math.min(n, 2.0) != 2.0 || math.min(3.0, n) != 3.0 || math.max(n, 2.0) != 2.0) return 1;\n  if (math.min(1.0, 2.0) != 1.0 || math.max(1.0, 2.0) != 2.0 || !f64IsNan(math.min(n, n))) return 2;\n  nf: f32 = @cast<f32>(n);\n  if (single.min(nf, 5.0f) != 5.0f || single.max(-1.0f, nf) != -1.0f || single.max(-1.0f, 4.0f) != 4.0f) return 3;\n  return 0;\n}\n"));
+  configs: [4]str = { "--backend=direct", "-O0", "--backend=llvm", "-O3" };
+  for (i: usize = 0; i < 2; i++) {
+    exe := expectOk(path.join(a, rootBytes, i == 0 ? "app_direct" : "app_llvm"));
+    args: [6]str = { configs[2 * i], configs[2 * i + 1], "--no-cache", "-o", exe.asStr(), mainPath.asStr() };
+    built := invoke(a, vel.asStr(), "", args[..], rootBytes);
+    if (!checkCommand(&built, "MinMax.1: native build succeeds")) { return; }
+    check(runBinaryExitCode(a, &exe) == 0, "MinMax.1: NaN operands yield the other operand");
+  }
+  wasm := expectOk(path.join(a, rootBytes, "guest.wasm"));
+  wasmArgs: [10]str = {
+    "--backend=direct", "--target", "wasm32-unknown-unknown", "--cfg", "wasmHostImports", "-O3", "--no-cache", "-o", wasm.asStr(), mainPath.asStr()
+  };
+  guest := invoke(a, vel.asStr(), "", wasmArgs[..], rootBytes);
+  if (!checkCommand(&guest, "MinMax.2: wasm guest builds")) { return; }
+  bytes := expectOk(fs.readFile(a, wasm.asStr()));
+  check(countSubstr(bytes.asStr(), "fminf") == 0, "MinMax.2: no fminf import in the wasm guest");
+}
