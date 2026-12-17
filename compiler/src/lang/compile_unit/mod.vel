@@ -1261,7 +1261,7 @@ fn emitA64ComplexDivHelper(
   bits: usize,
 ) -> Result<Option<A64Function>, AllocError> {
   f := try buildComplexDivHelperSsa(a, sym, bits);
-  skipped := Skipped.none(a);
+  skipped := ssa_pipeline.skippedFromEnv(a);
   _ := try ssa_pipeline.prepare(&mut f, Level.O0, &skipped, true, false);
   emptyExp: &[u8] = "";
   return match aarch64_emit.emit(a, &f, sym, emptyExp) {
@@ -2332,7 +2332,7 @@ fn emitSynthetics(
   stageSsa := cfg.stagesSsa();
   isA64 := target.id() == Id.Aarch64AppleDarwin;
   isX86 := target.id() == Id.X8664UnknownLinuxGnu;
-  skipped := Skipped.none(a);
+  skipped := ssa_pipeline.skippedFromEnv(a);
   items := syn.asMutSlice();
   i: usize = 0;
   while (i < items.len) {
@@ -2651,7 +2651,7 @@ pub fn finishMixedCallers(
   a: AllocRef, unit: &mut CompiledUnit, records: &[u8], target: &CTarget, errors: &mut ByteBuf,
 ) -> Result<bool, AllocError> {
   const arm := target.id() == Id.Aarch64AppleDarwin;
-  const skipped := Skipped.none(a);
+  const skipped := ssa_pipeline.skippedFromEnv(a);
   empty: &[DataObject] = { .ptr = nullptr, .len = 0 };
   while (unit.opt.pendingC.len() != 0) {
     f := match unit.opt.pendingC.pop() { .Some(fnBody) => fnBody, .None => { break; } };
@@ -2833,7 +2833,7 @@ fn runPrepare(worker: WorkerContext) -> bool {
     q := &*@cast<*const PrepareQueue<'static>>(worker.context);
     objects: &[DataObject] = { .ptr = q.objects, .len = q.objectCount };
     tables: &[DataObject] = { .ptr = q.tables, .len = q.tableCount };
-    skipped := Skipped.none(q.alloc);
+    skipped := ssa_pipeline.skippedFromEnv(q.alloc);
     const jobs := q.jobs.asSlice();
     while (true) {
       i := q.next.fetchAdd(1, Ordering.Relaxed);
@@ -2989,7 +2989,7 @@ fn runLower(worker: WorkerContext) -> bool {
     q := &*@cast<*const LowerQueue<'static>>(worker.context);
     ctx := q.ctx;
     a := ctx.alloc;
-    skipped := Skipped.none(a);
+    skipped := ssa_pipeline.skippedFromEnv(a);
     dump := ByteBuf.new(a);
     facts := match LS.linkFactsOf(a, ctx.parsed.typed.decls.asSlice()) {
       .Ok(v) => v, .Err(_) => { return false; },
@@ -3101,7 +3101,7 @@ fn emitUnitWhole<'a>(
   stageSsa := cfg.stagesSsa();
   decls := parsed.typed.decls.asSlice();
   bodyRecs := parsed.typed.bodies.asSlice();
-  skipped := Skipped.none(a);
+  skipped := ssa_pipeline.skippedFromEnv(a);
 
   // With `-g`, places name a chunk instance; each instance's file is `instanceFiles` (one-based
   // into `opt.llvmFiles`).
@@ -4565,7 +4565,7 @@ fn emitUnitDirectBodies(
   errorDetail: &mut ByteBuf,
 ) -> Result<bool, AllocError> {
   bodyRecs := parsed.typed.bodies.asSlice();
-  skipped := Skipped.none(a);
+  skipped := ssa_pipeline.skippedFromEnv(a);
   x86FeatStr := (cfg.x86Features != 0)
   ? try x86_frame.formatFeatures(a, cfg.x86Features)
   : ByteBuf.new(a);
