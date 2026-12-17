@@ -7880,7 +7880,12 @@ impl TypeckEngine {
         const r := resMap.getPatRes(patId);
         nr := NodeResolution.empty();
         if let .Def { defId, .. } = r {
-          nr = try self.resolveVariantOrCtorPat(defId, innerExpected, pn.span, resMap, diags, out, ctx, fnRes);
+          if (Type.isVariant(&out.traitEnv.getTyAlias(defId), .Some)) {
+            // `Alias(..)` or `Alias::Variant(..)`.
+            nr = try self.resolvePathPat(astArena, path, defId, innerExpected, pn.span, resMap, diags, out, ctx, fnRes);
+          } else {
+            nr = try self.resolveVariantOrCtorPat(defId, innerExpected, pn.span, resMap, diags, out, ctx, fnRes);
+          }
         } else if let .SelfTy { defId, isImpl } = r {
           adtDef := defId;
           if (isImpl) {
@@ -14594,6 +14599,22 @@ impl TypeckEngine {
     }
     varIdx := NO_TRAIT_IDX;
     isEnumVar := false;
+    // `Alias { .. }` and `Alias::Variant { .. }`: the alias names the ADT it expands to.
+    aliasArgs := false;
+    if (adtDef.isValid()) {
+      if let .Some(ta) = out.traitEnv.getTyAlias(adtDef) {
+        if (ta.ty != NO_TY) {
+          const taArgs := try self.freshArgsForAdt(&mut ctx.infer, &mut out.types, &ta.generics);
+          const subTa := try traits.substTy(self._alloc, &mut out.types, ta.ty, taArgs);
+          const normTa := try out.traitSolver.normalizeTy(&out.traitEnv, &mut out.types, &mut ctx.infer, ctx.paramEnvId, subTa);
+          if (out.types.node(normTa).kind == TyKind.Adt) {
+            adtDef = out.types.node(normTa).defId;
+            instArgs = out.types.node(normTa).args;
+            aliasArgs = true;
+          }
+        }
+      }
+    }
 
     if (adtDef.isValid()) {
       if (adtDef.krate == 0u32 && @cast<usize>(adtDef.index) < resMap.defs.len()) {
@@ -14645,7 +14666,7 @@ impl TypeckEngine {
     }
 
     if (adtDef.isValid()) {
-      if (pathId != ast.NO_ID) {
+      if (pathId != ast.NO_ID && !aliasArgs) {
         const segs := astArena.pathSegList(astArena.paths.asSlice()[@cast<usize>(pathId)].segs);
         if (segs.len > 0) {
           const idxSeg := (isEnumVar && segs.len >= 2) ? (segs.len - 2usize) : (segs.len - 1usize);
