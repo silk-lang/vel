@@ -2640,6 +2640,18 @@ fn tyHasParamDepth(types: &TypeArena, ty: TyId, depth: u32) -> bool {
   return false;
 }
 
+/// Layout's mask of `?Sized` type parameters: bit `i` for parameter index `i`.
+fn maybeUnsizedParamMask(gp: &GenericParamsInfo) -> u64 {
+  mask: u64 = 0u64;
+  const ps := gp.params.asSlice();
+  for (i: usize = 0; i < ps.len; i++) {
+    if (ps[i].isType && ps[i].hasMaybeSized && ps[i].index < 64u32) {
+      mask |= 1u64 << @cast<u64>(ps[i].index);
+    }
+  }
+  return mask;
+}
+
 /// Checks whether `ty` mentions `TyKind.Param` at index `0` (`Self` inside a trait).
 fn tyMentionsParam0(types: &TypeArena, ty: TyId, depth: u32) -> bool {
   if (ty == NO_TY || depth > 128u32 || (types.tyFlags(ty) & TY_FLAG_PARAM) == 0u8) { return false; }
@@ -4070,6 +4082,7 @@ impl TraitEnv {
       self.wellKnown.registerTypeByNameIfUnbound(interner.resolve(defMeta.name), defId);
       if (am.adtKind == meta.AdtKind.Struct) {
         reprSpec = self.applyWellKnownStructRepr(defId, defMeta.name, interner, layoutFields.len(), reprSpec);
+        reprSpec.maybeUnsizedParams = maybeUnsizedParamMask(&gpInfo);
         _ := adts.registerStruct(defId, defMeta.name, reprSpec, layoutFields.asSlice());
       } else if (am.adtKind == meta.AdtKind.Union) {
         _ := adts.registerUnion(defId, defMeta.name, reprSpec, layoutFields.asSlice());
@@ -5367,7 +5380,8 @@ impl TraitEnv {
           try layoutFields.push(layout.AdtFieldDef { .name = fd.name, .ty = fTy });
         }
         rawRepr := parseReprFromAst(astArena, tokens, interner, it.attrs);
-        const reprSpec := self.applyWellKnownStructRepr(defId, name, interner, layoutFields.len(), rawRepr);
+        reprSpec := self.applyWellKnownStructRepr(defId, name, interner, layoutFields.len(), rawRepr);
+        reprSpec.maybeUnsizedParams = maybeUnsizedParamMask(&gpInfo);
         _ := adts.registerStruct(defId, name, reprSpec, layoutFields.asSlice());
         self.syncWellKnownAdtToRegistry(adts, defId, name, interner, &reprSpec, layoutFields.len());
         const isNonEx := hasSimpleAttr(astArena, interner, it.attrs, interner.wk.attrNonExhaustive);
