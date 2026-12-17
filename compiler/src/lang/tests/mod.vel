@@ -606,6 +606,9 @@ test "ModuleCases borrowCheckCore diagnostics" {
   reject(a, "unsafe fn danger() -> i32 { return 1; }\nfn f() -> i32 { return danger(); }\n", DiagCode.UnsafeOperationRequired, "V0083: reject calling unsafe fn outside unsafe");
   reject(a, "extern fn ext_fn() -> i32;\nfn f() -> i32 { return ext_fn(); }\n", DiagCode.UnsafeOperationRequired, "V0083: reject calling extern fn outside unsafe");
   reject(a, "owned struct T { v: i32, }\nfn f() -> i32 { t: T = {}; return t.v; }\n", DiagCode.UnsafeOperationRequired, "V0083: reject C23 {} on !isZeroable owned struct outside unsafe");
+  // A block result that names a block local stays live for a store through a reference.
+  _ := checkModule(a, "block_result_store", 1, false, "struct W<'a> { s: &'a [i32] }\nfn h(w: &mut W, p: *const i32, n: usize) { w.s = unsafe { v: &[i32] = {.ptr = p, .len = n}; v }; }\n", &empty, true);
+  reject(a, "struct W<'a> { s: &'a [i32] }\nfn h(w: &mut W) { w.s = unsafe { a2: [2]i32 = {}; v: &[i32] = &a2; v }; }\n", DiagCode.BorrowEscapesScope, "V0072: reject storing a block local's borrow through a reference");
   // `None` is tag 0, so an implicitly zeroed `Option<&T>` field is `.None`.
   _ := checkModule(a, "zero_option", 1, false, "struct Frame<'a> { width: usize, host: Option<&'a i32> }\nfn f() { frame: Frame = {12}; }\n", &empty, true);
   reject(a, "fn f(x: &i32) { refs: [2]&i32 = { x }; }\n", DiagCode.UnsafeOperationRequired, "V0083: partial array leaves a null checked reference");
