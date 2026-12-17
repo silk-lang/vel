@@ -375,6 +375,8 @@ test "ModuleCases taggedEnumsAndMatch diagnostics" {
   reject(a, "fn f(o: Option<i32>) -> i32 { if let .Some(const x) = o { x = 2; return x; } return 0; }\n", DiagCode.AssignToConst, "S5: reject write to const if let binding");
   reject(a, "owned struct Box { v: i32; };\nfn f(o: Option<Box>) -> i32 {\n  if let .Some(b) = o { _ := b.v; }\n  if let .Some(b2) = o { return b2.v; }\n  return 0;\n}\n", DiagCode.UseAfterMove, "S5: reject use-after-move after owned if let");
   reject(a, "fn f(opt: &mut Option<i32>) -> i32 {\n  if let .Some(x) = opt {\n    *opt = Option<i32>.None;\n    return *x;\n  }\n  return 0;\n}\n", DiagCode.BorrowConflict, "S5: reject mutating scrutinee while &mut if let binding is live");
+  empty := noImports(a);
+  _ := checkModule(a, "enum_conditional", 1, false, "enum M { A, B, C }\nfn f(g: M, c: bool) -> bool { m := c ? M.A : g; return m == .C; }\n", &empty, true);
 }
 
 test "ModuleCases genericsAndMonoCache diagnostics" {
