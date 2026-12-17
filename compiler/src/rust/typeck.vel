@@ -10602,9 +10602,11 @@ impl TypeckEngine {
       ctx.infer.rollback(snap);
     }
 
-    // 3. Fallback: search traits implemented by `selfTy` (or `ParamEnv` bounds on `selfTy`)!
+    // 3. Fallback: search traits implemented by `selfTy` (or `ParamEnv` bounds on `selfTy`)! Like
+    // rustc, only traits in scope count, besides the bounds of a type parameter.
     ambTrDef := DefId.invalid();
     ambTrArgs := GenericArgs.empty();
+    const pathTraitScope := resMap.traitScopeOf(exprId);
     const trCount := out.traitEnv.traits.len();
     for (ti: usize = 0; ti < trCount; ti++) {
       foundAssoc := false;
@@ -10621,6 +10623,19 @@ impl TypeckEngine {
             break;
           }
         }
+      }
+      inScope := true;
+      if let .Some(sc) = pathTraitScope {
+        inScope = false;
+        for (si: usize = 0; si < sc.len; si++) {
+          if (sc[si].equals(trDef)) {
+            inScope = true;
+            break;
+          }
+        }
+      }
+      if (foundAssoc && !inScope && out.types.node(ctx.infer.shallowResolve(&out.types, selfTy)).kind != TyKind.Param) {
+        foundAssoc = false;
       }
       if (foundAssoc) {
         const isConvAssoc := (trDef.equals(out.traitEnv.wellKnown.traitFrom)
@@ -12987,7 +13002,7 @@ impl TypeckEngine {
       for (ci: usize = 0; ci < chain.len(); ci++) {
         const step := chain.asSlice()[ci];
         const probe := try self.findTraitMethodCandidateOnStep(
-          step.ty, method, tfArgs, emptyPreArgs[0..0], span, out, ctx, false, stepCanMove.asSlice()[ci]
+          step.ty, method, tfArgs, emptyPreArgs[0..0], resMap.traitScopeOf(exprId), span, out, ctx, false, stepCanMove.asSlice()[ci]
         );
         if (probe.ambiguous) { break; }
         if (probe.found) {
@@ -13003,7 +13018,7 @@ impl TypeckEngine {
       for (ci: usize = 0; ci < chain.len(); ci++) {
         const step := chain.asSlice()[ci];
         const probe := try self.findTraitMethodCandidateOnStep(
-          step.ty, method, tfArgs, emptyPreArgs[0..0], span, out, ctx, true, stepCanMove.asSlice()[ci]
+          step.ty, method, tfArgs, emptyPreArgs[0..0], resMap.traitScopeOf(exprId), span, out, ctx, true, stepCanMove.asSlice()[ci]
         );
         if (probe.ambiguous) { break; }
         if (probe.found) {
@@ -13027,7 +13042,7 @@ impl TypeckEngine {
       for (ci: usize = 0; ci < chain.len(); ci++) {
         const step := chain.asSlice()[ci];
         const probe := try self.findTraitMethodCandidateOnStep(
-          step.ty, method, tfArgs, preArgTys.asSlice(), span, out, ctx, false, stepCanMove.asSlice()[ci]
+          step.ty, method, tfArgs, preArgTys.asSlice(), resMap.traitScopeOf(exprId), span, out, ctx, false, stepCanMove.asSlice()[ci]
         );
         if (probe.found) {
           cand = probe;
@@ -13040,7 +13055,7 @@ impl TypeckEngine {
         for (ci: usize = 0; ci < chain.len(); ci++) {
           const step := chain.asSlice()[ci];
           const probe := try self.findTraitMethodCandidateOnStep(
-            step.ty, method, tfArgs, preArgTys.asSlice(), span, out, ctx, true, stepCanMove.asSlice()[ci]
+            step.ty, method, tfArgs, preArgTys.asSlice(), resMap.traitScopeOf(exprId), span, out, ctx, true, stepCanMove.asSlice()[ci]
           );
           if (probe.found) {
             cand = probe;
@@ -13233,7 +13248,24 @@ impl TypeckEngine {
       _ := try ctx.emitErr(fnRes, diags, DiagCode.AmbiguousNumericMethod, span, "can't call method on ambiguous numeric type");
       return .Ok(out.types.tyError);
     }
-    _ := try ctx.emitErr(fnRes, diags, DiagCode.MethodNotFound, span, "no method named found for receiver type");
+    // A trait out of scope that provides the method gets rustc's help to import it.
+    outOfScopeTrait := false;
+    if let .Some(_) = resMap.traitScopeOf(exprId) {
+      for (ci: usize = 0; ci < chain.len() && !outOfScopeTrait; ci++) {
+        const snap := ctx.infer.snapshot();
+        const probe := try self.findTraitMethodCandidateOnStep(
+          chain.asSlice()[ci].ty, method, tfArgs, emptyPreArgs[0..0], .None, span, out, ctx, true, true
+        );
+        ctx.infer.rollback(snap);
+        outOfScopeTrait = probe.found || probe.ambiguous;
+      }
+    }
+    fnRes.hasErrors = true;
+    d := try Diag.create(self._alloc, DiagLevel.Error, DiagCode.MethodNotFound, span, "no method named found for receiver type");
+    if (outOfScopeTrait) {
+      _ := try d.addHelp(self._alloc, span, "items from traits can only be used if the trait is in scope");
+    }
+    try diags.emit(d);
     return .Ok(out.types.tyError);
   }
 
@@ -13521,6 +13553,7 @@ impl TypeckEngine {
     methodName: SymbolId,
     tfArgs: GenericArgs,
     preArgTys: &[TyId],
+    traitScope: Option<&[DefId]>,
     span: Span,
     out: &mut CrateTypeckResult,
     ctx: &mut FnCheckCtx,
@@ -13597,6 +13630,20 @@ impl TypeckEngine {
           }
         }
         if (!foundName) { continue; }
+        // rustc considers only traits in scope at the call, except for the bounds of a type
+        // parameter and the traits of a trait object.
+        inScope := true;
+        if let .Some(sc) = traitScope {
+          inScope = false;
+          for (si: usize = 0; si < sc.len; si++) {
+            if (sc[si].equals(trDef)) {
+              inScope = true;
+              break;
+            }
+          }
+        }
+        const stepIsParamOrDyn := stepNode.kind == TyKind.Param || stepNode.kind == TyKind.Dynamic;
+        if (!inScope && !stepIsParamOrDyn) { continue; }
 
         // Pass 0 checks movable by-value (`!selfIsRef` or `stepIsRef`) when `canMoveRecv`;
         // pass 1 checks `&self`/`&mut self`; pass 2 is non-movable by-value fallback for `!Copy` behind `&T`.
@@ -13843,7 +13890,7 @@ impl TypeckEngine {
           // Several impls may apply to this receiver (`x.bitor(8)` on `i32`): like rustc's probe, this
           // autoref step is the method's, and the arguments select the impl. Stop here, without trying
           // a later autoref (`&i32`), so the caller probes again with the argument types.
-          if (!sol.isProven() && sol.status == traits.SolveStatus.Ambiguous && preArgTys.len == 0usize) {
+          if (!sol.isProven() && sol.status == traits.SolveStatus.Ambiguous && preArgTys.len == 0usize && inScope) {
             methodTakesArgs := false;
             if let .Some(fsig) = out.traitEnv.getFn(mDef) {
               methodTakesArgs = fsig.paramTys.len() > 1usize;
@@ -13854,6 +13901,11 @@ impl TypeckEngine {
               amb.ambiguous = true;
               return .Ok(amb);
             }
+          }
+          if (sol.isProven() && !inScope && sol.sourceKind != traits.ImplSourceKind.ParamBound
+            && sol.sourceKind != traits.ImplSourceKind.TraitObject) {
+            ctx.infer.rollback(snap);
+            continue;
           }
 
           if (sol.isProven()) {
@@ -14189,7 +14241,7 @@ impl TypeckEngine {
       found := (try self.findInherentMethodCandidateOnStep(stepTy, field, GenericArgs.empty(), span, out, ctx)).found;
       if (!found) {
         const tCand := try self.findTraitMethodCandidateOnStep(
-          stepTy, field, GenericArgs.empty(), emptyPreArgs[0..0], span, out, ctx, false, false
+          stepTy, field, GenericArgs.empty(), emptyPreArgs[0..0], resMap.traitScopeOf(exprId), span, out, ctx, false, false
         );
         found = tCand.found || tCand.ambiguous;
       }
