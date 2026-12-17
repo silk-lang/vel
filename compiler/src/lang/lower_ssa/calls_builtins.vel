@@ -56,6 +56,7 @@ import lang.lower_ssa.state {
   isAggregateType,
   isComplexType,
   isFloatCType,
+  definesCallee,
   isLocallyDefinedFunc,
   isPlannedTempDropExpr,
   isPointerLikeArg,
@@ -794,7 +795,7 @@ pub fn lowerCall(
       const rn := session.types.node(uqRet);
       const retMatch := rn.kind == TypeKind.Scalar
         && ((isSqrt64 && rn.scalar == ScalarKind.Double) || (isSqrt32 && rn.scalar == ScalarKind.Float));
-      if (retMatch && !isLocallyDefinedFunc(calleeEx.symIdent, unitDecls)) {
+      if (retMatch && !definesCallee(calleeEx.declId, calleeEx.symIdent, unitDecls)) {
         const argId := body.typed.callArgs.asSlice()[@cast<usize>(ex.rhs)];
         const argEx := body.typed.exprRef(argId);
         const argRaw := try ctx.callLowerExpr(argId, body, unitDecls, session, embedPool, idents);
@@ -825,7 +826,7 @@ pub fn lowerCall(
     } else if (sameBytesSsa(symBytes, memmoveSym)) {
       memKind = 2;
     }
-    if (memKind != 255 && !isLocallyDefinedFunc(calleeEx.symIdent, unitDecls)) {
+    if (memKind != 255 && !definesCallee(calleeEx.declId, calleeEx.symIdent, unitDecls)) {
       const aStart := @cast<usize>(ex.rhs);
       const cArgs := body.typed.callArgs.asSlice();
       if (aStart + 3usize <= cArgs.len) {

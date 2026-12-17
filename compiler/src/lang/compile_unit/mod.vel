@@ -2445,6 +2445,7 @@ fn scalarTag(op: Operation) -> u8 {
       Binary.And => 9, Binary.Or => 10, Binary.Xor => 11,
       _ => 0,
     },
+    Operation.SquareRoot => 12,
     _ => 0,
   };
 }
@@ -2548,6 +2549,7 @@ fn scalarOperation(tag: u8) -> Option<Operation> {
     9 => .Some(Operation.Binary { .operation = Binary.And }),
     10 => .Some(Operation.Binary { .operation = Binary.Or }),
     11 => .Some(Operation.Binary { .operation = Binary.Xor }),
+    12 => .Some(Operation.SquareRoot),
     _ => .None,
   };
 }
@@ -2578,9 +2580,13 @@ fn inlineScalarLeaves<'a>(f: &mut SsaFunction, deps: &DependencyView<'a>) -> Res
         };
         const op := match scalarOperation(leaf.opcode) { .Some(v) => v, .None => { continue; } };
         const args := f.operandsOfInst(inst);
-        const unary := leaf.opcode >= 3 && leaf.opcode <= 5;
+        // Square roots are the one floating-point leaf: `std.math.sqrt` and its single
+        // precision twin wrap the hardware instruction.
+        const root := leaf.opcode == 12;
+        const unary := root || (leaf.opcode >= 3 && leaf.opcode <= 5);
         const kind := inst.kind;
-        if (args.len != (unary ? 1usize : 2usize) || !kind.equals(Kind.integer(@cast<usize>(leaf.bits)))
+        const leafKind := root ? Kind.floating(@cast<usize>(leaf.bits)) : Kind.integer(@cast<usize>(leaf.bits));
+        if (args.len != (unary ? 1usize : 2usize) || !kind.equals(leafKind)
           || !f.kindOf(args[0]).equals(kind)) { continue; }
         if (!unary) {
           const rhs := args[1];
@@ -2684,7 +2690,8 @@ fn addSharedTables(a: AllocRef, f: &SsaFunction, localRo: &mut Vec<DataObject>, 
 
 fn canSummarize(cand: &InlineCandidate, scalarOps: bool) -> bool {
   return scalarOps && !cand.internal && cand.hint != InlineHint.Never &&
-    cand.function.heldCount() <= 32 && cand.function.result.isInteger() && !cand.function.result.isVector()
+    cand.function.heldCount() <= 32 && (cand.function.result.isInteger() || cand.function.result.isFloat())
+    && !cand.function.result.isVector()
     && (cand.function.result.bits == 32 || cand.function.result.bits == 64)
     && cand.function.arguments.len() <= 2 && !cand.function.hasIndirectBranch();
 }
@@ -3574,7 +3581,10 @@ fn emitUnitWhole<'a>(
         // it. LLVM handles optimization of the other functions as usual.
         const small := exported && !share && cand.hint != InlineHint.Never && cand.function.heldCount() <= 96;
         _ := try ssa_pipeline.prepare(&mut cand.function, share ? cfg.optLevel : small ? Level.O1 : Level.O0, &skipped, false, false);
-        if (share) {
+        // A one-instruction wrapper such as `std.math.sqrt` is cheapest as a compact leaf,
+        // which importers on either backend turn back into the instruction.
+        if (summarize && exported && try recordScalarLeaf(a, iface, &cand.function)) {
+        } else if (share) {
           if (cand.function.valueCount() > 255 && cand.function.heldCount() <= 96) {
             _ := try cand.function.pack();
           }
