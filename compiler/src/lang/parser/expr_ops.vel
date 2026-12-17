@@ -901,7 +901,10 @@ fn finishPipeIfaceMethodCall(
     Span.fromToken(mTok),
     allArgs.asSlice(),
     fullSpan,
-    session
+    session,
+    chunkPool,
+    embedPool,
+    idents
   );
 }
 
