@@ -528,7 +528,9 @@ const fn traceEdges<S, E, C, T, N, F>(
 /// One edge for each state that `ToAll` enters.
 const fn edgesToAll<S, E, T>(edges: StaticVec<Edge<E, T>>, from: usize, trigger: Trigger<E>, all: []const S) {
   for (var i = 0usize; i < all.len; i++) {
-    edges.push({ .from = from, .trigger = trigger, .goal = .To(@cast<usize>(Type.tagOf(all[i]))), .together = true })
+    edges.push({
+      .from = from, .trigger = trigger, .goal = .To(@cast<usize>(Type.tagOf(all[i]))), .together = true
+    })
   }
 }
 
@@ -695,7 +697,9 @@ pub const fn define<S, E, C = None, T = None, N = None>(chart: Chart<S, E, C, T,
   for (var i = 0usize; i <= count; i++) {
     const from = i == 0 ? count : order.get(i - 1)
     const node = checked[from].node
-    for (var k = 0usize; k < node.on.len; k++) { onEdges<S, E, C, T, N>(edges, checked, from, node.on[k].key, node.on[k].value) }
+    for (var k = 0usize; k < node.on.len; k++) {
+      onEdges<S, E, C, T, N>(edges, checked, from, node.on[k].key, node.on[k].value)
+    }
     for (var k = 0usize; k < node.after.len; k++) {
       thenEdges<S, E, C, T, N>(edges, checked, from, .After(node.after[k].delay), node.after[k].then)
     }
@@ -714,7 +718,9 @@ pub const fn define<S, E, C = None, T = None, N = None>(chart: Chart<S, E, C, T,
   var actors = StaticVec<Option<*fn(&mut Actor<S, E, C, T, N>, &T)>>.new()
   static if (Type.isEnum<T>()) {
     for (var i = 0usize; i < Type.variantCount<T>(); i++) { actors.push(.None) }
-    for (var i = 0usize; i < chart.actors.len; i++) { actors.set(@cast<usize>(chart.actors[i].key), .Some(chart.actors[i].value)) }
+    for (var i = 0usize; i < chart.actors.len; i++) {
+      actors.set(@cast<usize>(chart.actors[i].key), .Some(chart.actors[i].value))
+    }
   }
   return {
     .id = chart.id, .version = chart.version, .description = chart.description, .nodes = checked,
@@ -787,7 +793,6 @@ impl<S, E, C, T, N> Machine<S, E, C, T, N> {
 pub enum Entering { Initial, Shallow, Deep }
 
 // What a tree does with an actor whose types it does not know. See `Deeds`.
-
 pub fn _self<S, E, C, T, N>(actor: *void) -> &mut Actor<S, E, C, T, N> {
   return unsafe { &mut *@cast<*Actor<S, E, C, T, N>>(actor) }
 }
@@ -865,7 +870,9 @@ pub fn _closeRoom<S, E, C, T, N, P>(t: &mut Tree, room: *void, parent: u64) {
   const r = unsafe { &*@cast<*Room<S, E, C, T, N, P>>(room) }
   var told: Option<P> = .None
   match r.actor._status {
-    .Done => { match r.listen.done { .Some(f) => { told = .Some(f(&r.actor)) }, .None => {} } },
+    .Done => {
+      match r.listen.done { .Some(f) => { told = .Some(f(&r.actor)) }, .None => {} }
+    },
     .Failed(_) => {
       match r.listen.failed {
         .Some(f) => { told = .Some(f(&r.actor)) },
@@ -882,12 +889,19 @@ pub fn _closeRoom<S, E, C, T, N, P>(t: &mut Tree, room: *void, parent: u64) {
     },
     _ => {},
   }
-  match told { .Some(event) => { _ = t.mail(parent, r.actor._home.id, Type.id<P>(), unsafe { @cast<*const void>(&event) }) }, .None => {} }
+  match told {
+    .Some(event) => {
+      _ = t.mail(parent, r.actor._home.id, Type.id<P>(), unsafe { @cast<*const void>(&event) })
+    },
+    .None => {}
+  }
 }
 
 pub fn _freeRoom<S, E, C, T, N, P>(a: AllocRef, room: *void) {
   var heap = a
-  unsafe { destroy<Room<S, E, C, T, N, P>>(&mut heap, @cast<*Room<S, E, C, T, N, P>>(room)) }
+  unsafe {
+    destroy<Room<S, E, C, T, N, P>>(&mut heap, @cast<*Room<S, E, C, T, N, P>>(room))
+  }
 }
 
 /// What an actor emits is an event of its parent when both are of one type.
@@ -905,7 +919,11 @@ pub fn _hear<S, E, C, T, N, P>(room: *void, news: N) {
   }
   const t = r.actor._home.tree
   match told {
-    .Some(event) => { _ = unsafe { (*t).mail(r.parent, r.actor._home.id, Type.id<P>(), @cast<*const void>(&event)) } },
+    .Some(event) => {
+      _ = unsafe {
+        (*t).mail(r.parent, r.actor._home.id, Type.id<P>(), @cast<*const void>(&event))
+      }
+    },
     .None => {},
   }
 }
@@ -1076,7 +1094,9 @@ impl<S, E, C, T, N> Actor<S, E, C, T, N> {
       _ = valToBuf<X>(&mut text, &event)
       self._note(.Sent { .to = to.id }, text)
     }
-    const put = unsafe { (*self._home.tree).mail(to.id, from, Type.id<X>(), @cast<*const void>(&event)) }
+    const put = unsafe {
+      (*self._home.tree).mail(to.id, from, Type.id<X>(), @cast<*const void>(&event))
+    }
     if (!self._busy) { self._rest() }
     return put
   }

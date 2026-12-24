@@ -100,9 +100,13 @@ pub fn writeActions<E, T, N>(
     }
   }
   static if (Type.isEnum<N>()) {
-    for (var i = 0usize; i < news.len; i++) { try writeEvent(w, "@xstate.emit", Type.variantName<N>(@cast<TagOf<N>>(news[i]))) }
+    for (var i = 0usize; i < news.len; i++) {
+      try writeEvent(w, "@xstate.emit", Type.variantName<N>(@cast<TagOf<N>>(news[i])))
+    }
   }
-  for (var i = 0usize; i < sends.len; i++) { try writeEvent(w, "@xstate.raise", Type.variantName<E>(@cast<TagOf<E>>(sends[i]))) }
+  for (var i = 0usize; i < sends.len; i++) {
+    try writeEvent(w, "@xstate.raise", Type.variantName<E>(@cast<TagOf<E>>(sends[i])))
+  }
   return w.close(']')
 }
 

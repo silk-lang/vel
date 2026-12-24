@@ -217,7 +217,11 @@ pub fn read<S, E, C, T>(a: AllocRef, input: str) -> Result<Snapshot<S, E, C, T>,
     try coded<bool>(codec.decodeValue(&mut s, &mut saved))
     var due: Due<E> = .After { .node = Type.variantCount<S>(), .index = @cast<usize>(saved.index) }
     match saved.state {
-      .Some(name) => { due = .After { .node = try coded<usize>(stateNamed<S>(name)), .index = @cast<usize>(saved.index) } },
+      .Some(name) => {
+        due = .After {
+          .node = try coded<usize>(stateNamed<S>(name)), .index = @cast<usize>(saved.index)
+        }
+      },
       .None => {},
     }
     match saved.event { .Some(event) => { due = .Send(event) }, .None => {} }
@@ -229,7 +233,9 @@ pub fn read<S, E, C, T>(a: AllocRef, input: str) -> Result<Snapshot<S, E, C, T>,
     const own = try coded(codec.read(&mut s))
     if (own.kind != .Binary) { return .Err(.Codec(.TypeMismatch)) }
     var state = -1i32
-    match saved.state { .Some(name) => { state = @cast<i32>(try coded<usize>(stateNamed<S>(name))) }, .None => {} }
+    match saved.state {
+      .Some(name) => { state = @cast<i32>(try coded<usize>(stateNamed<S>(name))) }, .None => {}
+    }
     const name = match ByteBuf.fromSlice(a, saved.name) { .Ok(b) => b, .Err(_) => { return .Err(.OutOfMemory) } }
     match out.actors.push({
       .id = saved.id, .name = name, .task = saved.task, .run = saved.run, .place = saved.place, .state = state,

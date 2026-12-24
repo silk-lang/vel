@@ -356,7 +356,9 @@ const FOLDER = machine.define<Folder, Change, Files, Chore, Report>({
         .failed = |up| .Broke,
       })
     },
-    .Mirror = |m| { m.spawn(&UPLOAD, { .id = 50 }, { .name = "mirror", .done = |up| .Arrived(up.context.id) }) },
+    .Mirror = |m| {
+      m.spawn(&UPLOAD, { .id = 50 }, { .name = "mirror", .done = |up| .Arrived(up.context.id) })
+    },
   },
   .on = {
     .Moved(bytes) = |m| { m.context.moved = bytes },
@@ -367,7 +369,9 @@ const FOLDER = machine.define<Folder, Change, Files, Chore, Report>({
     .Broke = |m| { m.context.broken += 1 },
   },
   .states = {
-    .Ready = { .on = { .Add(id) = |m| { m.perform(.Upload(id)) }, .Start = .To(.Syncing) } },
+    .Ready = {
+      .on = { .Add(id) = |m| { m.perform(.Upload(id)) }, .Start = .To(.Syncing) }
+    },
     .Syncing = { .invoke = |m| .Mirror, .on = { .Stop = .To(.Ready), .Start = .To(.Closed) } },
     .Closed = { .final = true },
   },
@@ -390,7 +394,9 @@ test "std.machine spawns actors, hears what they emit and how they end" {
   expectTrue(folder.sendTo(first, .Acknowledged(60)))
   expectEqual(folder.context.moved, 60u32)
   expectEqual(folder.context.arrived, 1u32)
-  expectTrue(match folder.nextAction() { .Some(a) => match a { .Emit(r) => match r { .Total(n) => n == 1, _ => false }, _ => false }, .None => false })
+  expectTrue(match folder.nextAction() {
+    .Some(a) => match a { .Emit(r) => match r { .Total(n) => n == 1, _ => false }, _ => false }, .None => false
+  })
   expectFalse(folder.sendTo(first, .Reset))
   expectTrue(match folder.find<Chunk>("first") { .None => true, .Some(_) => false })
 }
@@ -487,7 +493,9 @@ const TEXT = machine.define<Text, Style>({
     .Plain = { .on = { .Loud = .ToAll({ .Bold, .Italic(12) }), .Lean = .To(.Italic(3)) } },
     .Styled = {
       .regions = {
-        .Weight = { .states = { .Regular = { .on = { .Lean = |m| .ToAll({ .Bold, .Upright }) } }, .Bold = {} } },
+        .Weight = {
+          .states = { .Regular = { .on = { .Lean = |m| .ToAll({ .Bold, .Upright }) } }, .Bold = {} }
+        },
         .Slant = { .states = { .Upright = {}, .Italic = {} } },
       },
     },

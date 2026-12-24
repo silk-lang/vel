@@ -2793,6 +2793,18 @@ test "ModuleCases taggedEnumsAndMatch" {
   }
   var fmtOpts = FormatOptions.defaults()
   var messyIfLet: str = "fn f(a: Option<i32>, b: &mut Option<i32>) {\nif   let   .Some( x )=a{\n_ = x\n}else   if   let   Option<i32>.Some( y )=&mut *b{\n*y=*y+1\n}else{\n_ = 0\n}\nwhile   let   .Some( z )=a{\nbreak\n}\n}\n"
+  // `&&` after a block or a name that is also a keyword stays one operator, a short `if` does not
+  // indent what follows, and a list of types is no comparison.
+  const settled: str = "fn f(a: bool, run: bool, p: *bool) -> i32 {\n"
+  "  if (unsafe { *p } && run && a) return 1\n"
+  "  const same = run && a\n"
+  "  const work = { .f = relay<A, B> }\n"
+  "  const list = Vec<*fn(&A)>.new(a)\n"
+  "  const both = pick<A, B>\n"
+  "  return same ? 1 : 0\n"
+  "}\n"
+  var settledOut = expectOk(Format.formatBytes(a, settled, FormatLang.Vel, &fmtOpts))
+  check(eq(settledOut.asStr(), settled), "S5: vel fmt leaves formatted operators, short ifs and type arguments alone")
   var fmtPass1 = expectOk(Format.formatBytes(a, messyIfLet, FormatLang.Vel, &fmtOpts))
   var fmtPass2 = expectOk(Format.formatBytes(a, fmtPass1.asStr(), FormatLang.Vel, &fmtOpts))
   if (!(containsSubstr(fmtPass1.asStr(), "if let .Some(x) = a {\n") && containsSubstr(fmtPass1.asStr(), "} else if let Option<i32>.Some(y) = &mut *b {\n") && containsSubstr(fmtPass1.asStr(), "while let .Some(z) = a {\n"))) {

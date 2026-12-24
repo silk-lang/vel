@@ -161,7 +161,9 @@ pub fn memberAt(d: &Document, o: Owner, index: usize) -> Option<Member> {
     if (!isIdent(d, j)) { return .None }
     // Commas between generic arguments do not end a field.
     const stop = o.isEnum ? end : endOf(d, j, true)
-    if (left == 0) { return .Some(Member { .file = o.file, .tok = j, .end = d.tokens.asSlice()[before(d, stop)].endOff }) }
+    if (left == 0) {
+      return .Some(Member { .file = o.file, .tok = j, .end = d.tokens.asSlice()[before(d, stop)].endOff })
+    }
     left--
     j = stop
     while (j < d.tokens.len() && !eq(word(d, j), ",") && !eq(word(d, j), "}")) { j = after(d, j) }
@@ -629,7 +631,9 @@ pub fn ownerOf(a: AllocRef, files: &[Document], file: usize, dot: usize) -> Resu
   _ = try at.envs.push(Env { .file = file, .name = d.tokens.len(), .firstArg = 0, .argCount = 0 })
   if (!isAccess(d, dot)) { return at.ownerAt(file, dot) }
   if let .Some(o) = try at.receiver(file, dot, 0) {
-    return .Ok(.Some(Owner { .file = o.file, .name = o.name, .isEnum = o.isEnum, .isValue = true, .env = o.env }))
+    return .Ok(.Some(Owner {
+      .file = o.file, .name = o.name, .isEnum = o.isEnum, .isValue = true, .env = o.env
+    }))
   }
   return .Ok(.None)
 }
