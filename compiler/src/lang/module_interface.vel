@@ -141,7 +141,7 @@ pub const MAGIC_MOD_IFACE: u32 = 0x46494D56
 /// v21 records the defining file and token positions of generic templates for diagnostics.
 /// v23 indexes the optional private codegen digest after the export offsets and adds paired
 /// doubles and early-return prefixes to native inline bodies.
-pub const MOD_IFACE_VERSION: u32 = 23
+pub const MOD_IFACE_VERSION: u32 = 24
 
 /// Sentinel for an absent type or tag index inside [`ExportedTypePool`].
 pub const NO_TYPE_IDX: u32 = ~0u32
@@ -1655,6 +1655,28 @@ fn exportConstValNode(
       .activeUnionMember = agv.activeUnionMember,
       .isUnion = agv.isUnion,
       .children = childIdxs,
+    })
+    return .Ok(idx)
+  }
+  if (Type.isVariant(cv, .Address)) {
+    // Importers read the rest of the value at compile time. At run time they use the object of
+    // the defining module, which holds the relocation.
+    var pv = &Type.payload(cv, .Address)
+    const tyIdx = try exportType(a, pv.ty, currentModulePath, types, target, pool, memo)
+    const idx = @cast<u32>(exportedConsts.len())
+    try exportedConsts.push(ExportedConstVal {
+      .kindTag = 6,
+      .typeIdx = tyIdx,
+      .uHi = 0,
+      .uLo = @cast<u64>(pv.addr.byteAddend),
+      .isSigned = pv.addr.isFunction,
+      .isFloat32 = false,
+      .bytes = try ByteBuf.fromSlice(a, pv.addr.symbolName.asBytes()),
+      .sliceElemTypeIdx = NO_TYPE_IDX,
+      .sliceIsConst = false,
+      .activeUnionMember = -1,
+      .isUnion = false,
+      .children = Vec<u32>.new(a),
     })
     return .Ok(idx)
   }
@@ -6338,6 +6360,9 @@ fn materializeConstVal<'a>(
       .isUnion = ec.isUnion,
       .ty = ty,
     }))
+  }
+  if (ec.kindTag == 6) {
+    return .Ok(.Some(try ConstVal.address(a, NO_INDEX, ec.bytes.asBytes(), @cast<i64>(ec.uLo), ec.isSigned, ty)))
   }
   return .Ok(.None)
 }

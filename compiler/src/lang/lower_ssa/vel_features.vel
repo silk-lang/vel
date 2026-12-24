@@ -578,6 +578,14 @@ pub fn traceFileSymbol(
   return LD.internStringLiteral(ctx._alloc, &mut ctx.localObjects, idents.spelling(ctx.funcName), 1)
 }
 
+/// `{ ptr: nullptr, len: 0 }` of slice type `ex.ty`.
+pub fn lowerEmptySlice(ctx: &mut SsaLowerer, ex: TypedExpr, session: &DeclSession) -> Result<u64, AllocError> {
+  const lay = try ctx.layoutOf(&session.types, ex.ty)
+  const slot = try ctx.f.slotOf(lay.size, lay.align)
+  try ctx.f.fill(slot, 0, lay.size)
+  return .Ok(slot)
+}
+
 /// Address of the thread-local `__vel_error_trace` (`len: u32` at 0, frames from 8, 16 bytes each:
 /// `file` at +0, `line` at +8, `kind` at +12).
 pub fn errorTraceAddr(ctx: &mut SsaLowerer) -> Result<u64, AllocError> {

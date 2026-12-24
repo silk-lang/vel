@@ -113,6 +113,17 @@ pub fn parseEnumVariantConstruct(
   embedPool: &EmbedPool,
   idents: &IdentTable,
 ) -> Result<u32, AllocError>
+pub fn finishEnumVariantValue(
+  p: &mut Parser,
+  unqTy: TypeId,
+  variantIdx: usize,
+  payloadInitId: u32,
+  payloadIsConst: bool,
+  payloadConstIdx: u32,
+  vSpan: Span,
+  fullSpan: Span,
+  session: &mut DeclSession,
+) -> Result<u32, AllocError>
 pub fn parseMatchArmBlock(
   p: &mut Parser,
   expectedTy: TypeId,
@@ -764,14 +775,8 @@ pub fn parseEnumVariantConstruct(
 
   const varSpec = &vs[foundVi]
   const pKind = varSpec.payloadKind
-  const varTagVal = varSpec.tagValue
-  const varTagUnsigned = varSpec.isUnsigned
-  const varUnionIdx = varSpec.unionFieldIndex
   const varPayloadTy = varSpec.payloadTy
   const varArity = varSpec.arity
-  const tagIntTy = rec.enumUnderlying
-  const outerFieldCount = rec.fields.len()
-  const payloadUnionTy = (outerFieldCount > 1) ? (rec.fields.asSlice()[1].ty) : (TypeId.invalid())
 
   var endSpan = vSpan
   var payloadInitId = NO_INIT
@@ -836,6 +841,28 @@ pub fn parseEnumVariantConstruct(
   if (hasError) {
     return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, unqTy, fullSpan)))
   }
+  return finishEnumVariantValue(p, unqTy, foundVi, payloadInitId, payloadIsConst, payloadConstIdx, vSpan, fullSpan, session)
+}
+
+/// Builds the value of variant `variantIdx` around an already checked payload initializer.
+pub fn finishEnumVariantValue(
+  p: &mut Parser,
+  unqTy: TypeId,
+  variantIdx: usize,
+  payloadInitId: u32,
+  payloadIsConst: bool,
+  payloadConstIdx: u32,
+  vSpan: Span,
+  fullSpan: Span,
+  session: &mut DeclSession,
+) -> Result<u32, AllocError> {
+  const rec = session.types.tagRecord(session.types.node(unqTy).tag)
+  const varSpec = &rec.variants.asSlice()[variantIdx]
+  const varTagVal = varSpec.tagValue
+  const varTagUnsigned = varSpec.isUnsigned
+  const varUnionIdx = varSpec.unionFieldIndex
+  const tagIntTy = rec.enumUnderlying
+  const payloadUnionTy = (rec.fields.len() > 1) ? (rec.fields.asSlice()[1].ty) : (TypeId.invalid())
 
   // Build __tag initializer expression + init.
   const tagCv = (varTagUnsigned) ? (ConstVal.fromUnsigned(varTagVal.toU128Bits(), tagIntTy)) : (ConstVal.fromSigned(varTagVal, tagIntTy))
