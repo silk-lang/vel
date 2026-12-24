@@ -15,16 +15,16 @@
 // }
 // ```
 //
-// Strings in what was read borrow from the bytes.
+// Strings in what was read borrow from the bytes. Actors that others spawned are part of the
+// record of the first one.
 import std.collections.bytes { ByteBuf }
-import std.collections.vec { Vec }
-import std.machine { Actor, Due, Machine, Snapshot, SnapshotError, StateRecord, Status, Timer }
+import std.machine { Actor, Machine, None, Snapshot, SnapshotError }
+import std.machine.record as record
 import std.mem.allocator { AllocRef }
-import std.msgpack as wire { Scanner }
-import std.schema.msgpack as codec { CodecError }
+
+pub import std.machine.record { Header }
 
 pub enum StoreError {
-  Codec(CodecError),
   Snapshot(SnapshotError),
   /// The record belongs to a machine with another id.
   OtherMachine,
@@ -34,121 +34,35 @@ pub enum StoreError {
   Unreadable,
 }
 
-/// The first value of every record.
-pub struct Header {
-  pub format: u32,
-  pub machine: str,
-  pub version: u32,
-  pub clock: u64,
-  pub lastId: u64,
-  pub states: u32,
-  pub timers: u32,
-}
-
-pub struct SavedTimer<S, E> {
-  pub id: u64,
-  pub at: u64,
-  /// The state with the `after` entry and which one it is, or the event to send. A timer of the
-  /// chart itself has neither.
-  pub state: Option<str>,
-  pub index: u32,
-  pub event: Option<E>,
-}
-
-pub const FORMAT: u32 = 2
-
-pub fn coded<T>(result: Result<T, CodecError>) -> Result<T, StoreError> {
-  return match result { .Ok(v) => .Ok(v), .Err(e) => .Err(.Codec(e)) }
-}
-
-/// Appends the actor to `out`, or nothing when that fails. Take every `nextAction` first.
-pub fn save<S, E, C, T>(actor: &Actor<S, E, C, T>, a: AllocRef, out: &mut ByteBuf) -> Result<bool, StoreError> {
+/// Appends the actor and those it spawned to `out`, or nothing when that fails. Take every
+/// `nextAction` first.
+pub fn save<S, E, C, T, N>(actor: &Actor<S, E, C, T, N>, a: AllocRef, out: &mut ByteBuf) -> Result<bool, StoreError> {
   const snapshot = match actor.snapshot(a) { .Ok(s) => s, .Err(e) => { return .Err(.Snapshot(e)) } }
   const start = out.len()
-  const result = write<S, E, C>(actor.machine().id, &snapshot, out)
-  match result { .Ok(_) => {}, .Err(_) => { out.truncate(start) } }
-  return coded<bool>(result)
-}
-
-pub fn write<S, E, C>(id: str, from: &Snapshot<S, E, C>, out: &mut ByteBuf) -> Result<bool, CodecError> {
-  const header: Header = {
-    .format = FORMAT, .machine = id, .version = from.version, .clock = from.clock, .lastId = from.lastId,
-    .states = @cast<u32>(from.states.len()), .timers = @cast<u32>(from.timers.len()),
+  match record.write<S, E, C, T>(actor.machine().id, &snapshot, out) {
+    .Ok(_) => { return .Ok(true) },
+    .Err(e) => {
+      out.truncate(start)
+      return .Err(.Snapshot(.Codec(e)))
+    },
   }
-  try codec.encodeValue(&header, out)
-  try codec.encodeValue(&from.status, out)
-  try codec.encodeValue(&from.context, out)
-  for (var i = 0usize; i < from.states.len(); i++) { try codec.encodeValue(&from.states.asSlice()[i], out) }
-  for (var i = 0usize; i < from.timers.len(); i++) {
-    const timer = from.timers.asSlice()[i]
-    var saved: SavedTimer<S, E> = { .id = timer.id, .at = timer.at, .state = .None, .index = 0, .event = .None }
-    match timer.due {
-      .Send(event) => { saved.event = .Some(event) },
-      .After { node, index } => {
-        saved.index = @cast<u32>(index)
-        if (node < Type.variantCount<S>()) { saved.state = .Some(Type.variantName<S>(@cast<TagOf<S>>(node))) }
-      },
-    }
-    try codec.encodeValue(&saved, out)
-  }
-  return .Ok(true)
 }
 
 pub fn peek(input: str) -> Result<Header, StoreError> {
-  var header: Header = {}
-  var s = Scanner.new(input)
-  match codec.decodeValue(&mut s, &mut header) { .Ok(_) => {}, .Err(_) => { return .Err(.Unreadable) } }
-  if (header.format != FORMAT) { return .Err(.Unreadable) }
-  return .Ok(header)
+  return match record.peek(input) { .Ok(header) => .Ok(header), .Err(_) => .Err(.Unreadable) }
 }
 
 /// Reads a record with the types it was written with, whatever machine and version it is from.
-pub fn read<S, E, C>(a: AllocRef, input: str) -> Result<Snapshot<S, E, C>, StoreError> {
+pub fn read<S, E, C, T = None>(a: AllocRef, input: str) -> Result<Snapshot<S, E, C, T>, StoreError> {
   _ = try peek(input)
-  var header: Header = {}
-  var s = Scanner.new(input)
-  try coded<bool>(codec.decodeValue(&mut s, &mut header))
-  var status: Status = .Running
-  try coded<bool>(codec.decodeValue(&mut s, &mut status))
-  var context: C = {}
-  try coded<bool>(codec.decodeValue(&mut s, &mut context))
-  var out: Snapshot<S, E, C> = {
-    .version = header.version, .status = status, .context = context, .clock = header.clock, .lastId = header.lastId,
-    .states = Vec<StateRecord<S>>.new(a), .timers = Vec<Timer<E>>.new(a),
-  }
-  for (var i = 0u32; i < header.states; i++) {
-    var record: StateRecord<S> = {}
-    try coded<bool>(codec.decodeValue(&mut s, &mut record))
-    match out.states.push(record) { .Ok(_) => {}, .Err(_) => { return .Err(.Snapshot(.OutOfMemory)) } }
-  }
-  for (var i = 0u32; i < header.timers; i++) {
-    var saved: SavedTimer<S, E> = {}
-    try coded<bool>(codec.decodeValue(&mut s, &mut saved))
-    var due: Due<E> = .After { .node = Type.variantCount<S>(), .index = @cast<usize>(saved.index) }
-    match saved.state {
-      .Some(name) => {
-        var node = 0usize
-        while (node < Type.variantCount<S>() && Type.variantName<S>(@cast<TagOf<S>>(node)) != name) { node++ }
-        if (node == Type.variantCount<S>()) { return .Err(.Codec(.UnknownVariant)) }
-        due = .After { .node = node, .index = @cast<usize>(saved.index) }
-      },
-      .None => {},
-    }
-    match saved.event { .Some(event) => { due = .Send(event) }, .None => {} }
-    match out.timers.push({ .id = saved.id, .at = saved.at, .due = due }) {
-      .Ok(_) => {},
-      .Err(_) => { return .Err(.Snapshot(.OutOfMemory)) },
-    }
-  }
-  if (s.pos != input.len) { return .Err(.Unreadable) }
-  return .Ok(out)
+  return match record.read<S, E, C, T>(a, input) { .Ok(s) => .Ok(s), .Err(e) => .Err(.Snapshot(e)) }
 }
 
 /// Continues a saved actor. See `Machine.resume` for what happens to its tasks.
-pub fn load<S, E, C, T>(a: AllocRef, machine: &Machine<S, E, C, T>, input: str) -> Result<Actor<S, E, C, T>, StoreError> {
+pub fn load<S, E, C, T, N>(a: AllocRef, machine: &Machine<S, E, C, T, N>, input: str) -> Result<Actor<S, E, C, T, N>, StoreError> {
   const header = try peek(input)
   if (header.machine != machine.id) { return .Err(.OtherMachine) }
   if (header.version != machine.version) { return .Err(.OtherVersion(header.version)) }
-  const snapshot = try read<S, E, C>(a, input)
+  const snapshot = try read<S, E, C, T>(a, input)
   return match machine.resume(a, &snapshot) { .Ok(actor) => .Ok(actor), .Err(e) => .Err(.Snapshot(e)) }
 }

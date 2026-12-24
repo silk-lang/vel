@@ -11,13 +11,15 @@
 // const path = try walk.path(a, walk.to(.Declined)?) // the shortest way to a declined card
 // ```
 //
-// Two situations are the same when their states, data, context and remaining times are.
-import std.collections.bytes { ByteBuf }
+// Two situations are the same when their states, data, context and remaining times are, for spawned
+// actors as well. The walk lets those run and hear their timers, and sends events to the first
+// actor only. A `Ref` in a context tells one spawned actor from the next, so a machine that keeps
+// refs and spawns in a circle has no end: pick the limit with care.
 import std.collections.vec { Vec }
-import std.hash { Hash128, hashBytes }
+import std.hash { Hash128 }
 import std.machine { Actor, Machine, Snapshot, SnapshotError }
+import std.machine.record { hashOf }
 import std.mem.allocator { AllocRef }
-import std.schema.msgpack as codec
 
 pub enum Step<E> {
   /// Where the walk began.
@@ -27,8 +29,8 @@ pub enum Step<E> {
   Wait,
 }
 
-pub owned struct Found<S, E, C> {
-  pub snapshot: Snapshot<S, E, C>,
+pub owned struct Found<S, E, C, T> {
+  pub snapshot: Snapshot<S, E, C, T>,
   /// The situation before the last step, as an index into `found`, and that step.
   pub previous: usize,
   pub step: Step<E>,
@@ -36,56 +38,29 @@ pub owned struct Found<S, E, C> {
   pub hash: Hash128,
 }
 
-pub owned struct Walk<S, E, C> {
+pub owned struct Walk<S, E, C, T> {
   /// Nearest first. The first one is the start.
-  pub found: Vec<Found<S, E, C>>,
+  pub found: Vec<Found<S, E, C, T>>,
   /// False when the walk stopped at its limit.
   pub isComplete: bool,
 }
 
-pub fn hashOf<S, E, C>(a: AllocRef, from: &Snapshot<S, E, C>) -> Result<Hash128, SnapshotError> {
-  var text = ByteBuf.new(a)
-  match encode<S, E, C>(from, &mut text) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory) } }
-  return .Ok(hashBytes(text.asBytes()))
-}
-
-pub fn encode<S, E, C>(from: &Snapshot<S, E, C>, out: &mut ByteBuf) -> Result<bool, codec.CodecError> {
-  try codec.encodeValue(&from.status, out)
-  try codec.encodeValue(&from.context, out)
-  for (var i = 0usize; i < from.states.len(); i++) {
-    var record = from.states.asSlice()[i]
-    record.task = record.task == 0 ? 0 : 1
-    try codec.encodeValue(&record, out)
-  }
-  for (var i = 0usize; i < from.timers.len(); i++) {
-    const timer = from.timers.asSlice()[i]
-    const left = timer.at - from.clock
-    try codec.encodeValue(&left, out)
-    match timer.due {
-      .Send(event) => { _ = try codec.encodeValue(&event, out) },
-      .After { node, index } => {
-        try codec.encodeValue(&node, out)
-        _ = try codec.encodeValue(&index, out)
-      },
-    }
-  }
-  return .Ok(true)
-}
-
 /// The actor's situation, with its tasks thrown away: the walk sends their results as events.
-pub fn settle<S, E, C, T>(a: AllocRef, actor: &mut Actor<S, E, C, T>) -> Result<Snapshot<S, E, C>, SnapshotError> {
+pub fn settle<S, E, C, T, N>(a: AllocRef, actor: &mut Actor<S, E, C, T, N>) -> Result<Snapshot<S, E, C, T>, SnapshotError> {
   while (match actor.nextAction() { .Some(_) => true, .None => false }) {}
+  const tree = actor.tree()
+  if (tree != nullptr) { unsafe { (*tree).dropWork() } }
   return actor.snapshot(a)
 }
 
 /// Finds up to `limit` situations.
-pub fn walk<S, E, C, T>(
-  a: AllocRef, machine: &Machine<S, E, C, T>, context: C, events: &[E], limit: usize,
-) -> Result<Walk<S, E, C>, SnapshotError> {
-  var out: Walk<S, E, C> = { .found = Vec<Found<S, E, C>>.new(a), .isComplete = true }
+pub fn walk<S, E, C, T, N>(
+  a: AllocRef, machine: &Machine<S, E, C, T, N>, context: C, events: &[E], limit: usize,
+) -> Result<Walk<S, E, C, T>, SnapshotError> {
+  var out: Walk<S, E, C, T> = { .found = Vec<Found<S, E, C, T>>.new(a), .isComplete = true }
   var actor = machine.start(a, context)
-  const start = try settle<S, E, C, T>(a, &mut actor)
-  const startHash = try hashOf<S, E, C>(a, &start)
+  const start = try settle<S, E, C, T, N>(a, &mut actor)
+  const startHash = try hashOf<S, E, C, T>(a, &start)
   match out.found.push({ .snapshot = start, .previous = 0, .step = .Start, .distance = 0, .hash = startHash }) {
     .Ok(_) => {},
     .Err(_) => { return .Err(.OutOfMemory) },
@@ -102,8 +77,8 @@ pub fn walk<S, E, C, T>(
       } else {
         match next.nextDeadline() { .Some(due) => { next.advanceTo(due) }, .None => { continue } }
       }
-      const snapshot = try settle<S, E, C, T>(a, &mut next)
-      const hash = try hashOf<S, E, C>(a, &snapshot)
+      const snapshot = try settle<S, E, C, T, N>(a, &mut next)
+      const hash = try hashOf<S, E, C, T>(a, &snapshot)
       var isKnown = false
       for (var i = 0usize; i < out.found.len() && !isKnown; i++) { isKnown = hash.eq(out.found.asSlice()[i].hash) }
       if (isKnown) { continue }
@@ -120,7 +95,7 @@ pub fn walk<S, E, C, T>(
   return .Ok(out)
 }
 
-impl<S, E, C> Walk<S, E, C> {
+impl<S, E, C, T> Walk<S, E, C, T> {
   /// The nearest situation in which a state is active.
   pub fn to(self: &Self, state: TagOf<S>) -> Option<usize> {
     for (var i = 0usize; i < self.found.len(); i++) {

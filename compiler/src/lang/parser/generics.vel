@@ -2064,8 +2064,33 @@ fn unifyGenericCallArgExpr(
   return .Ok(true)
 }
 
+/// The type of parameter `argIdx` for a `{ ... }` argument. The type variables bound so far must
+/// settle it: `patTypes` cannot, because a generic struct in it was laid out for the variables.
+fn literalArgType(
+  p: &mut Parser,
+  templateIdx: u32,
+  argIdx: usize,
+  patTypes: &[TypeId],
+  tvarSlice: &[TypeId],
+  bound: &[TypeId],
+  errSpan: Span,
+  session: &mut DeclSession,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<TypeId, AllocError> {
+  if (!isPunct(try C.peek(p, chunkPool, embedPool, idents), Tok.TK_LBRACE)) { return .Ok(TypeId.invalid()) }
+  if (patternUsesUnboundTVar(patTypes[argIdx], tvarSlice, bound, &session.types, 0)) { return .Ok(TypeId.invalid()) }
+  var known = try Vec<TypeId>.withCapacity(p.alloc, tvarSlice.len)
+  for (var i: usize = 0; i < tvarSlice.len; i++) { try known.push(bound[i].isValid() ? bound[i] : tvarSlice[i]) }
+  const params = try parseGenericCallPatternParams(p, templateIdx, known.asSlice(), errSpan, session, chunkPool, embedPool, idents)
+  return .Ok(argIdx < params.sigTypes.len() ? params.sigTypes.asSlice()[argIdx] : TypeId.invalid())
+}
+
 fn parseGenericCallParenArgs(
   p: &mut Parser,
+  templateIdx: u32,
+  errSpan: Span,
   patTypes: &[TypeId],
   tvarSlice: &[TypeId],
   bound: &mut Vec<TypeId>,
@@ -2087,6 +2112,9 @@ fn parseGenericCallParenArgs(
       const savedClos = p.hasExpectedClosureSig
       if (argIdx < patTypes.len) {
         _ = try setExpectedClosureFromPattern(p, patTypes[argIdx], tvarSlice, bound.asSlice(), session)
+        if (!p.expectedExprTy.isValid() && !p.hasExpectedClosureSig) {
+          p.expectedExprTy = try literalArgType(p, templateIdx, argIdx, patTypes, tvarSlice, bound.asSlice(), errSpan, session, chunkPool, embedPool, idents)
+        }
       } else {
         p.expectedExprTy = TypeId.invalid()
         p.hasExpectedClosureSig = false
@@ -2212,6 +2240,8 @@ pub fn parseAndInferGenericCallWithPreBound(
   if (parseParenArgs) {
     _ = try parseGenericCallParenArgs(
       p,
+      templateIdx,
+      errSpan,
       patTypes,
       tvarSlice,
       &mut bound,

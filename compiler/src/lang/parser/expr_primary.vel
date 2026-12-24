@@ -4554,6 +4554,13 @@ fn tryParsePrimaryVelBracedLit(
   var isBracedTarget = en.kind == TypeKind.Array
   if (en.kind == TypeKind.Tag) {
     const tr = session.types.tagRecord(en.tag)
+    // `{}` is the zero value of an enum too, its first variant.
+    if (tr.kind == TypeTagKind.Enum) {
+      const cp = TokenStream.save(&p.stream)
+      _ = try C.next(p, chunkPool, embedPool, idents)
+      isBracedTarget = isPunct(try C.peek(p, chunkPool, embedPool, idents), Tok.TK_RBRACE)
+      TokenStream.restore(&mut p.stream, cp)
+    }
     if ((tr.kind == TypeTagKind.Struct || tr.kind == TypeTagKind.Union)
       && !tr.isTaggedEnum
       && !Slices.isSliceFatPtrType(&session.types, expUnq)
@@ -4564,7 +4571,9 @@ fn tryParsePrimaryVelBracedLit(
       isBracedTarget = true
     }
   }
-  if (!isBracedTarget) {
+  // A read-only slice of constants, whose elements live as long as the program.
+  const isSlice = Slices.isSliceFatPtrType(&session.types, expUnq) && Slices.sliceIsConst(&session.types, expUnq)
+  if (!isBracedTarget && !isSlice) {
     return .Ok(.None)
   }
   const savedExpLit = p.expectedExprTy
@@ -4572,6 +4581,9 @@ fn tryParsePrimaryVelBracedLit(
   const initId = try Parser.parseInitializer(p, expUnq, false, false, session, chunkPool, embedPool, idents)
   p.expectedExprTy = savedExpLit
   const inNode = p.typed.getInit(initId)
+  if (isSlice && inNode.exprId != NO_EXPR) {
+    return .Ok(.Some(inNode.exprId))
+  }
   var ex = TT.makeExpr(ExprKind.CompoundLit, inNode.ty, inNode.span)
   ex.lhs = initId
   ex.isLvalue = true

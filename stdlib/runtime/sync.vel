@@ -765,7 +765,7 @@ impl<T> Queue<T> {
       const w = Runtime.preparePark()
       const item = self.tryTake()
       const now = Runtime.nowMs()
-      const found = match item { .Some(_) => true, .None => false }
+      const found = match &item { .Some(_) => true, .None => false }
       if (found || now >= until) {
         Runtime.cancelPark()
         return .Ok(item)

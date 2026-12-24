@@ -4,7 +4,7 @@
 // code does, including where it could not tell.
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
-import std.machine { Actor, Goal, Kind, Machine, Trigger }
+import std.machine as machines { Actor, Goal, Kind, Machine, Trigger }
 import std.machine.layout as layout { Edge, Graph, Node, Shape, Tone }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
@@ -58,6 +58,43 @@ pub fn writeNames<V>(out: &mut ByteBuf, prefix: str, tags: &[usize]) -> Result<b
   return .Ok(true)
 }
 
+/// Tasks, and after them those that the chart has an actor for.
+pub fn writeTasks<S, E, C, T, N>(
+  out: &mut ByteBuf, machine: &Machine<S, E, C, T, N>, prefix: str, spawning: str, tags: &[usize],
+) -> Result<bool, AllocError> {
+  static if (Type.isEnum<T>()) {
+    for (var pass = 0; pass < 2; pass++) {
+      var isFirst = true
+      for (var i = 0usize; i < tags.len; i++) {
+        const isActor = match machine.actors[tags[i]] { .Some(_) => true, .None => false }
+        if (isActor != (pass == 1)) { continue }
+        try out.pushStr(!isFirst ? ", " : (isActor ? spawning : prefix))
+        try out.pushStr(Type.variantName<T>(@cast<TagOf<T>>(tags[i])))
+        isFirst = false
+      }
+    }
+  }
+  return .Ok(true)
+}
+
+/// What a transition does besides moving.
+pub fn writeDeeds<S, E, C, T, N>(out: &mut ByteBuf, machine: &Machine<S, E, C, T, N>, e: &machines.Edge<E, T>) -> Result<bool, AllocError> {
+  try writeTasks<S, E, C, T, N>(out, machine, " / ", " spawns ", e.performs)
+  try writeNames<N>(out, " emits ", e.emits)
+  return writeNames<E>(out, " sends ", e.sends)
+}
+
+/// One line of a state for an entry or exit function.
+pub fn describeHook<S, E, C, T, N>(
+  g: &mut Graph, machine: &Machine<S, E, C, T, N>, node: usize, name: str, tasks: &[usize], news: &[usize],
+) -> Result<bool, AllocError> {
+  if (tasks.len + news.len == 0) { return .Ok(true) }
+  try g.text.pushStr(name)
+  try writeTasks<S, E, C, T, N>(&mut g.text, machine, " / ", " spawns ", tasks)
+  try writeNames<N>(&mut g.text, " emits ", news)
+  return g.addLine(node, .Task)
+}
+
 pub fn sameGoal(a: Goal, b: Goal) -> bool {
   return match a {
     .To(x) => match b { .To(y) => x == y, _ => false },
@@ -68,7 +105,7 @@ pub fn sameGoal(a: Goal, b: Goal) -> bool {
 }
 
 /// `active` marks the states of a running machine, and may be empty.
-pub fn describe<S, E, C, T>(a: AllocRef, machine: &Machine<S, E, C, T>, active: &[bool]) -> Result<Graph, AllocError> {
+pub fn describe<S, E, C, T, N>(a: AllocRef, machine: &Machine<S, E, C, T, N>, active: &[bool]) -> Result<Graph, AllocError> {
   var g = Graph.new(a)
   const root = machine.nodes.len - 1
   // Nodes keep their order in the listing, with the chart itself first.
@@ -90,18 +127,12 @@ pub fn describe<S, E, C, T>(a: AllocRef, machine: &Machine<S, E, C, T>, active: 
       try g.text.pushStr(info.node.description)
       try g.addLine(node, .Quiet)
     }
-    if (info.entryTasks.len > 0) {
-      try writeNames<T>(&mut g.text, "entry / ", info.entryTasks)
-      try g.addLine(node, .Task)
-    }
+    try describeHook<S, E, C, T, N>(&mut g, machine, node, "entry", info.entryTasks, info.entryNews)
     if (info.invokes.len > 0) {
-      try writeNames<T>(&mut g.text, "runs ", info.invokes)
+      try writeTasks<S, E, C, T, N>(&mut g.text, machine, "runs ", "runs ", info.invokes)
       try g.addLine(node, .Task)
     }
-    if (info.exitTasks.len > 0) {
-      try writeNames<T>(&mut g.text, "exit / ", info.exitTasks)
-      try g.addLine(node, .Task)
-    }
+    try describeHook<S, E, C, T, N>(&mut g, machine, node, "exit", info.exitTasks, info.exitNews)
     for (var k = 0usize; k < machine.edges.len; k++) {
       const e = &machine.edges[k]
       if (e.from != at) { continue }
@@ -110,8 +141,7 @@ pub fn describe<S, E, C, T>(a: AllocRef, machine: &Machine<S, E, C, T>, active: 
       if (!inside) { continue }
       try writeTrigger<E>(&mut g.text, e.trigger)
       if (unknown) { try g.text.pushStr(" goes to ?") }
-      try writeNames<T>(&mut g.text, " / ", e.performs)
-      try writeNames<E>(&mut g.text, " sends ", e.sends)
+      try writeDeeds<S, E, C, T, N>(&mut g.text, machine, e)
       try g.addLine(node, unknown ? .Warning : .Plain)
     }
   }
@@ -144,8 +174,7 @@ pub fn describe<S, E, C, T>(a: AllocRef, machine: &Machine<S, E, C, T>, active: 
       if (other.from != e.from || !sameGoal(other.goal, e.goal)) { continue }
       if (j > k) { try g.text.pushStr("\n") }
       try writeTrigger<E>(&mut g.text, other.trigger)
-      try writeNames<T>(&mut g.text, " / ", other.performs)
-      try writeNames<E>(&mut g.text, " sends ", other.sends)
+      try writeDeeds<S, E, C, T, N>(&mut g.text, machine, other)
       if (!other.conditional) { conditional = false }
     }
     const edge = try g.addEdge(place.asSlice()[e.from], target, conditional)
@@ -156,27 +185,27 @@ pub fn describe<S, E, C, T>(a: AllocRef, machine: &Machine<S, E, C, T>, active: 
 }
 
 /// The chart as plain names and lines, ready to draw.
-pub fn model<S, E, C, T>(a: AllocRef, machine: &Machine<S, E, C, T>) -> Result<Graph, AllocError> {
-  return describe<S, E, C, T>(a, machine, NOBODY)
+pub fn model<S, E, C, T, N>(a: AllocRef, machine: &Machine<S, E, C, T, N>) -> Result<Graph, AllocError> {
+  return describe<S, E, C, T, N>(a, machine, NOBODY)
 }
 
 /// The same with the active states of a running machine marked.
-pub fn modelOf<S, E, C, T>(a: AllocRef, actor: &Actor<S, E, C, T>) -> Result<Graph, AllocError> {
+pub fn modelOf<S, E, C, T, N>(a: AllocRef, actor: &Actor<S, E, C, T, N>) -> Result<Graph, AllocError> {
   const machine = actor.machine()
   var active = Vec<bool>.new(a)
   for (var i = 0usize; i + 1 < machine.nodes.len; i++) { try active.push(actor.isIn(@cast<TagOf<S>>(i))) }
-  return describe<S, E, C, T>(a, &machine, active.asSlice())
+  return describe<S, E, C, T, N>(a, &machine, active.asSlice())
 }
 
 /// A drawing of the chart that stands on its own. It follows the reader's light or dark theme.
-pub fn svg<S, E, C, T>(a: AllocRef, machine: &Machine<S, E, C, T>) -> Result<ByteBuf, AllocError> {
-  var g = try model<S, E, C, T>(a, machine)
+pub fn svg<S, E, C, T, N>(a: AllocRef, machine: &Machine<S, E, C, T, N>) -> Result<ByteBuf, AllocError> {
+  var g = try model<S, E, C, T, N>(a, machine)
   return layout.draw(a, &mut g)
 }
 
 /// The same drawing with the active states of a running machine highlighted.
-pub fn svgOf<S, E, C, T>(a: AllocRef, actor: &Actor<S, E, C, T>) -> Result<ByteBuf, AllocError> {
-  var g = try modelOf<S, E, C, T>(a, actor)
+pub fn svgOf<S, E, C, T, N>(a: AllocRef, actor: &Actor<S, E, C, T, N>) -> Result<ByteBuf, AllocError> {
+  var g = try modelOf<S, E, C, T, N>(a, actor)
   return layout.draw(a, &mut g)
 }
 
@@ -288,8 +317,8 @@ pub fn mermaidText(a: AllocRef, g: &Graph) -> Result<ByteBuf, AllocError> {
 }
 
 /// A Mermaid `stateDiagram-v2`, which GitHub and most wikis show as a picture.
-pub fn mermaid<S, E, C, T>(a: AllocRef, machine: &Machine<S, E, C, T>) -> Result<ByteBuf, AllocError> {
-  const g = try describe<S, E, C, T>(a, machine, NOBODY)
+pub fn mermaid<S, E, C, T, N>(a: AllocRef, machine: &Machine<S, E, C, T, N>) -> Result<ByteBuf, AllocError> {
+  const g = try describe<S, E, C, T, N>(a, machine, NOBODY)
   return mermaidText(a, &g)
 }
 
@@ -374,7 +403,7 @@ pub fn dotText(a: AllocRef, g: &Graph) -> Result<ByteBuf, AllocError> {
 }
 
 /// The chart for Graphviz.
-pub fn dot<S, E, C, T>(a: AllocRef, machine: &Machine<S, E, C, T>) -> Result<ByteBuf, AllocError> {
-  const g = try describe<S, E, C, T>(a, machine, NOBODY)
+pub fn dot<S, E, C, T, N>(a: AllocRef, machine: &Machine<S, E, C, T, N>) -> Result<ByteBuf, AllocError> {
+  const g = try describe<S, E, C, T, N>(a, machine, NOBODY)
   return dotText(a, &g)
 }

@@ -84,50 +84,42 @@ pub fn sameTrigger<E>(a: Trigger<E>, b: Trigger<E>) -> bool {
   }
 }
 
-pub fn writeTasks<T>(w: &mut Writer, name: str, tasks: &[usize]) -> Result<bool, AllocError> {
+/// Tasks by name, then events that are emitted or sent to the machine itself.
+pub fn writeActions<E, T, N>(
+  w: &mut Writer, name: str, tasks: &[usize], news: &[usize], sends: &[usize],
+) -> Result<bool, AllocError> {
+  if (tasks.len + news.len + sends.len == 0) { return .Ok(true) }
+  try w.key(name)
+  try w.open('[')
   static if (Type.isEnum<T>()) {
-    if (tasks.len == 0) { return .Ok(true) }
-    try w.key(name)
-    try w.open('[')
     for (var i = 0usize; i < tasks.len; i++) {
       try w.next()
       try w.open('{')
       try w.field("type", Type.variantName<T>(@cast<TagOf<T>>(tasks[i])))
       try w.close('}')
     }
-    return w.close(']')
   }
-  return .Ok(true)
+  static if (Type.isEnum<N>()) {
+    for (var i = 0usize; i < news.len; i++) { try writeEvent(w, "@xstate.emit", Type.variantName<N>(@cast<TagOf<N>>(news[i]))) }
+  }
+  for (var i = 0usize; i < sends.len; i++) { try writeEvent(w, "@xstate.raise", Type.variantName<E>(@cast<TagOf<E>>(sends[i]))) }
+  return w.close(']')
 }
 
-pub fn writeActions<E, T>(w: &mut Writer, e: &Edge<E, T>) -> Result<bool, AllocError> {
-  if (e.sends.len == 0) { return writeTasks<T>(w, "actions", e.performs) }
-  try w.key("actions")
-  try w.open('[')
-  static if (Type.isEnum<T>()) {
-    for (var i = 0usize; i < e.performs.len; i++) {
-      try w.next()
-      try w.open('{')
-      try w.field("type", Type.variantName<T>(@cast<TagOf<T>>(e.performs[i])))
-      try w.close('}')
-    }
-  }
-  for (var i = 0usize; i < e.sends.len; i++) {
-    try w.next()
-    try w.open('{')
-    try w.field("type", "@xstate.raise")
-    try w.key("event")
-    try w.open('{')
-    try w.field("type", Type.variantName<E>(@cast<TagOf<E>>(e.sends[i])))
-    try w.close('}')
-    try w.close('}')
-  }
-  return w.close(']')
+pub fn writeEvent(w: &mut Writer, action: str, event: str) -> Result<bool, AllocError> {
+  try w.next()
+  try w.open('{')
+  try w.field("type", action)
+  try w.key("event")
+  try w.open('{')
+  try w.field("type", event)
+  try w.close('}')
+  return w.close('}')
 }
 
 pub fn writeMillis(w: &mut Writer, ns: u64) -> Result<bool, AllocError> { return w.out.pushU64((ns + 999999) / 1000000) }
 
-pub fn writeGuard<S, E, C, T>(w: &mut Writer, machine: &Machine<S, E, C, T>, e: &Edge<E, T>) -> Result<bool, AllocError> {
+pub fn writeGuard<S, E, C, T, N>(w: &mut Writer, machine: &Machine<S, E, C, T, N>, e: &Edge<E, T>) -> Result<bool, AllocError> {
   try w.open('{')
   try w.key("type")
   try w.out.push('"')
@@ -163,8 +155,28 @@ pub fn writeGuard<S, E, C, T>(w: &mut Writer, machine: &Machine<S, E, C, T>, e: 
   return w.close('}')
 }
 
+/// The targets of a `ToAll` whose first edge is `at`.
+pub fn writeTargets<S, E, C, T, N>(w: &mut Writer, machine: &Machine<S, E, C, T, N>, at: usize) -> Result<bool, AllocError> {
+  const head = &machine.edges[at]
+  try w.open('[')
+  for (var k = at; k < machine.edges.len; k++) {
+    const e = &machine.edges[k]
+    if (!e.together || e.from != head.from || !sameTrigger<E>(e.trigger, head.trigger)) { break }
+    match e.goal {
+      .To(n) => {
+        try w.next()
+        try w.out.pushStr("\"#")
+        try w.inside(machine.name(n))
+        _ = try w.out.push('"')
+      },
+      _ => {},
+    }
+  }
+  return w.close(']')
+}
+
 /// Every transition of one state with the same trigger.
-pub fn writeWays<S, E, C, T>(w: &mut Writer, machine: &Machine<S, E, C, T>, first: usize) -> Result<bool, AllocError> {
+pub fn writeWays<S, E, C, T, N>(w: &mut Writer, machine: &Machine<S, E, C, T, N>, first: usize) -> Result<bool, AllocError> {
   const head = &machine.edges[first]
   const isChoice = machine.nodes[head.from].kind == .Choice
   var left = 0usize
@@ -176,6 +188,7 @@ pub fn writeWays<S, E, C, T>(w: &mut Writer, machine: &Machine<S, E, C, T>, firs
     const e = &machine.edges[k]
     if (e.from != head.from || !sameTrigger<E>(e.trigger, head.trigger)) { continue }
     left--
+    if (e.together && k != first && machine.edges[k - 1].together) { continue }
     try w.next()
     try w.open('{')
     match e.trigger {
@@ -191,14 +204,16 @@ pub fn writeWays<S, E, C, T>(w: &mut Writer, machine: &Machine<S, E, C, T>, firs
     // Something has to happen in a choice, so its last branch needs no guard.
     if (e.conditional && !(isChoice && left == 0)) {
       try w.key(isChoice ? "when" : "guard")
-      try writeGuard<S, E, C, T>(w, machine, e)
+      try writeGuard<S, E, C, T, N>(w, machine, e)
     }
     match e.goal {
       .To(n) => {
         try w.key("target")
-        try w.out.pushStr("\"#")
-        try w.inside(machine.name(n))
-        try w.out.push('"')
+        if (e.together) { _ = try writeTargets<S, E, C, T, N>(w, machine, k) } else {
+          try w.out.pushStr("\"#")
+          try w.inside(machine.name(n))
+          _ = try w.out.push('"')
+        }
         if (machine.isWithin(e.from, n)) {
           try w.key("reenter")
           try w.out.pushStr("true")
@@ -229,7 +244,7 @@ pub fn writeWays<S, E, C, T>(w: &mut Writer, machine: &Machine<S, E, C, T>, firs
       .Unknown => { _ = try w.field("description", "Goes where the function decides") },
     }
     const rejected = match e.goal { .Rejected => true, _ => false }
-    if (!rejected && !isChoice) { try writeActions<E, T>(w, e) }
+    if (!rejected && !isChoice) { try writeActions<E, T, N>(w, "actions", e.performs, e.emits, e.sends) }
     try w.close('}')
   }
   return w.close(']')
@@ -242,7 +257,7 @@ pub fn isFirstWay<E, T>(edges: &[Edge<E, T>], k: usize) -> bool {
   return true
 }
 
-pub fn writeHistory<S, E, C, T>(w: &mut Writer, machine: &Machine<S, E, C, T>, at: usize, deep: bool) -> Result<bool, AllocError> {
+pub fn writeHistory<S, E, C, T, N>(w: &mut Writer, machine: &Machine<S, E, C, T, N>, at: usize, deep: bool) -> Result<bool, AllocError> {
   var used = false
   for (var k = 0usize; k < machine.edges.len; k++) {
     match machine.edges[k].goal {
@@ -279,7 +294,7 @@ pub fn writeHistory<S, E, C, T>(w: &mut Writer, machine: &Machine<S, E, C, T>, a
   return w.close('}')
 }
 
-pub fn writeState<S, E, C, T>(w: &mut Writer, machine: &Machine<S, E, C, T>, at: usize) -> Result<bool, AllocError> {
+pub fn writeState<S, E, C, T, N>(w: &mut Writer, machine: &Machine<S, E, C, T, N>, at: usize) -> Result<bool, AllocError> {
   const info = &machine.nodes[at]
   if (info.node.description.len > 0) { try w.field("description", info.node.description) }
   match info.kind {
@@ -297,8 +312,8 @@ pub fn writeState<S, E, C, T>(w: &mut Writer, machine: &Machine<S, E, C, T>, at:
     }
     try w.close(']')
   }
-  try writeTasks<T>(w, "entry", info.entryTasks)
-  try writeTasks<T>(w, "exit", info.exitTasks)
+  try writeActions<E, T, N>(w, "entry", info.entryTasks, info.entryNews, {})
+  try writeActions<E, T, N>(w, "exit", info.exitTasks, info.exitNews, {})
   static if (Type.isEnum<T>()) {
     if (info.invokes.len > 0) {
       try w.key("invoke")
@@ -321,7 +336,7 @@ pub fn writeState<S, E, C, T>(w: &mut Writer, machine: &Machine<S, E, C, T>, at:
       if (e.from != at || mine != group || !isFirstWay<E, T>(machine.edges, k)) { continue }
       if (group == 2) {
         try w.key(info.kind == .Choice ? "choice" : "always")
-        try writeWays<S, E, C, T>(w, machine, k)
+        try writeWays<S, E, C, T, N>(w, machine, k)
         continue
       }
       if (!opened) {
@@ -339,7 +354,7 @@ pub fn writeState<S, E, C, T>(w: &mut Writer, machine: &Machine<S, E, C, T>, at:
         },
         _ => { _ = try w.key("xstate.done.state") },
       }
-      try writeWays<S, E, C, T>(w, machine, k)
+      try writeWays<S, E, C, T, N>(w, machine, k)
     }
     if (opened) { try w.close('}') }
   }
@@ -358,16 +373,16 @@ pub fn writeState<S, E, C, T>(w: &mut Writer, machine: &Machine<S, E, C, T>, at:
     try w.key(machine.name(info.children[i]))
     try w.open('{')
     try w.field("id", machine.name(info.children[i]))
-    try writeState<S, E, C, T>(w, machine, info.children[i])
+    try writeState<S, E, C, T, N>(w, machine, info.children[i])
     try w.close('}')
   }
-  try writeHistory<S, E, C, T>(w, machine, at, false)
-  try writeHistory<S, E, C, T>(w, machine, at, true)
+  try writeHistory<S, E, C, T, N>(w, machine, at, false)
+  try writeHistory<S, E, C, T, N>(w, machine, at, true)
   return w.close('}')
 }
 
 /// The chart as an XState 6 machine definition.
-pub fn json<S, E, C, T>(a: AllocRef, machine: &Machine<S, E, C, T>) -> Result<ByteBuf, AllocError> {
+pub fn json<S, E, C, T, N>(a: AllocRef, machine: &Machine<S, E, C, T, N>) -> Result<ByteBuf, AllocError> {
   var w: Writer = { .out = ByteBuf.new(a), .depth = 0, .isFirst = true }
   try w.open('{')
   try w.field("id", machine.id.len > 0 ? machine.id : "machine")
@@ -377,7 +392,7 @@ pub fn json<S, E, C, T>(a: AllocRef, machine: &Machine<S, E, C, T>) -> Result<By
     try w.out.pushU64(@cast<u64>(machine.version))
     try w.out.push('"')
   }
-  try writeState<S, E, C, T>(&mut w, machine, machine.nodes.len - 1)
+  try writeState<S, E, C, T, N>(&mut w, machine, machine.nodes.len - 1)
   try w.close('}')
   return .Ok(w.out)
 }

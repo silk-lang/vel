@@ -1,12 +1,12 @@
 import std.collections.bytes { ByteBuf }
-import std.machine as machine { Actor, None, Next, seconds }
+import std.machine as machine { Actor, None, Next, Ref, seconds, What }
 import std.machine.explore
 import std.machine.graph
-import std.machine.live { Inbox, play }
+import std.machine.live as live { Inbox, play, Worker }
 import std.machine.store
 import std.machine.xstate
 import std.mem.allocator { AllocRef }
-import std.runtime { forkLocalVoid, LocalScheduler, Runtime, sleepMs }
+import std.runtime { forkLocalOk, forkLocalVoid, LocalScheduler, Queue, Runtime, sleepMs }
 import std.testing { expectEqual, expectFalse, expectOk, expectSome, expectStrEqual, expectTrue, testAlloc }
 
 enum Phase {
@@ -307,5 +307,274 @@ test "std.machine.live runs tasks as fibers, interrupts them and keeps the runti
   expectEqual(took, 2900u64)
   // The last errand finished although the machine was done before it.
   expectEqual(logs, 1u32)
+  expectEqual(scheduler.liveFiberCount(), 0usize)
+}
+
+enum Transfer { Sending(u32), Sent, Lost }
+enum Chunk { Acknowledged(u32), Reset, Slow }
+enum Wire { Send(u32) }
+enum Progress { Bytes(u32) }
+struct File { id: u32, sent: u32 }
+
+const UPLOAD = machine.define<Transfer, Chunk, File, Wire, Progress>({
+  .id = "upload",
+  .initial = .Sending(1),
+  .invariants = { { "a file has an id", |c| c.id != 13 } },
+  .states = {
+    .Sending(part) = {
+      .invoke = |m| .Send(part),
+      .after = { { seconds(30), .To(.Lost) } },
+      .on = {
+        .Acknowledged(bytes) = |m| {
+          m.context.sent += bytes
+          m.emit(.Bytes(m.context.sent))
+          return part < 2 ? .To(.Sending(part + 1)) : .To(.Sent)
+        },
+        .Reset = .To(.Lost),
+      },
+    },
+    .Sent = { .final = true },
+    .Lost = {},
+  },
+})
+
+enum Folder { Ready, Syncing, Closed }
+enum Change { Add(u32), Start, Stop, Moved(u32), Arrived(u32), Broke }
+enum Chore { Upload(u32), Mirror }
+enum Report { Total(u32), Full }
+struct Files { upload: Ref<Chunk>, moved: u32, arrived: u32, broken: u32 }
+
+const FOLDER = machine.define<Folder, Change, Files, Chore, Report>({
+  .id = "folder",
+  .actors = {
+    .Upload(id) = |m| {
+      m.context.upload = m.spawn(&UPLOAD, { .id = id }, {
+        .name = id == 1 ? "first" : "",
+        .emit = |up, news| match news { .Bytes(n) => n > 100 ? .None : .Some(.Moved(n)) },
+        .done = |up| .Arrived(up.context.id),
+        .failed = |up| .Broke,
+      })
+    },
+    .Mirror = |m| { m.spawn(&UPLOAD, { .id = 50 }, { .name = "mirror", .done = |up| .Arrived(up.context.id) }) },
+  },
+  .on = {
+    .Moved(bytes) = |m| { m.context.moved = bytes },
+    .Arrived(id) = |m| {
+      m.context.arrived += id
+      m.emit(.Total(m.context.arrived))
+    },
+    .Broke = |m| { m.context.broken += 1 },
+  },
+  .states = {
+    .Ready = { .on = { .Add(id) = |m| { m.perform(.Upload(id)) }, .Start = .To(.Syncing) } },
+    .Syncing = { .invoke = |m| .Mirror, .on = { .Stop = .To(.Ready), .Start = .To(.Closed) } },
+    .Closed = { .final = true },
+  },
+})
+
+test "std.machine spawns actors, hears what they emit and how they end" {
+  var folder = FOLDER.start(testAlloc(), {})
+  expectTrue(match folder.find<Chunk>("first") { .None => true, .Some(_) => false })
+  folder.send(.Add(1))
+  // The chart has an actor for the task, so nothing is left to do outside.
+  expectTrue(match folder.nextAction() { .None => true, .Some(_) => false })
+  const first = expectSome(folder.find<Chunk>("first"))
+  expectEqual(first.id, folder.context.upload.id)
+  // Found by name, but it does not take events of this type.
+  expectTrue(match folder.find<Change>("first") { .None => true, .Some(_) => false })
+  expectTrue(folder.sendTo(first, .Acknowledged(60)))
+  expectEqual(folder.context.moved, 60u32)
+  expectTrue(match expectSome(folder.actor(&UPLOAD, first)).state() { .Sending(part) => part == 2, _ => false })
+  // `emit` keeps the second report to itself, and `done` tells about the end.
+  expectTrue(folder.sendTo(first, .Acknowledged(60)))
+  expectEqual(folder.context.moved, 60u32)
+  expectEqual(folder.context.arrived, 1u32)
+  expectTrue(match folder.nextAction() { .Some(a) => match a { .Emit(r) => match r { .Total(n) => n == 1, _ => false }, _ => false }, .None => false })
+  expectFalse(folder.sendTo(first, .Reset))
+  expectTrue(match folder.find<Chunk>("first") { .None => true, .Some(_) => false })
+}
+
+test "std.machine stops an actor with its state, by request and when its machine ends" {
+  var folder = FOLDER.start(testAlloc(), {})
+  folder.send(.Start)
+  const mirror = expectSome(folder.find<Chunk>("mirror"))
+  folder.send(.Stop)
+  expectFalse(folder.sendTo(mirror, .Acknowledged(1)))
+  // It still hands out that its own task is cancelled.
+  const gone = expectSome(folder.actor(&UPLOAD, mirror))
+  expectTrue(match gone.nextAction() { .Some(a) => match a { .Start { .. } => true, _ => false }, .None => false })
+  expectTrue(match gone.nextAction() { .Some(a) => match a { .Stop(_) => true, _ => false }, .None => false })
+  expectTrue(match folder.actor(&UPLOAD, mirror) { .None => true, .Some(_) => false })
+
+  folder.send(.Add(2))
+  const second = folder.context.upload
+  expectTrue(folder.dismiss(second))
+  expectFalse(folder.dismiss(second))
+  expectEqual(folder.context.broken, 0u32)
+
+  folder.send(.Add(3))
+  folder.send(.Start)
+  folder.send(.Start)
+  expectTrue(folder.isDone())
+  expectFalse(folder.sendTo(folder.context.upload, .Reset))
+}
+
+test "std.machine tells a parent about a failed actor, or fails with it" {
+  var folder = FOLDER.start(testAlloc(), {})
+  folder.send(.Add(13))
+  expectEqual(folder.context.broken, 1u32)
+  folder.send(.Add(1))
+  // Two actors cannot share a name.
+  folder.send(.Add(1))
+  expectTrue(match folder.status() { .Failed(why) => match why { .NameTaken => true, _ => false }, _ => false })
+
+  var other = FOLDER.start(testAlloc(), {})
+  _ = other.spawn(&UPLOAD, { .id = 13 }, {})
+  expectTrue(match other.status() { .Failed(why) => match why { .Actor(id) => id == "upload", _ => false }, _ => false })
+}
+
+test "std.machine.store and explore include spawned actors and their clock" {
+  var folder = FOLDER.start(testAlloc(), {})
+  folder.send(.Add(1))
+  folder.sendTo(folder.context.upload, .Acknowledged(60))
+  folder.send(.Start)
+  folder.advance(seconds(10))
+  var bytes = ByteBuf.new(testAlloc())
+  expectTrue(match store.save(&folder, testAlloc(), &mut bytes) { .Ok(_) => false, .Err(_) => bytes.len() == 0 })
+  const first = folder.context.upload
+  const mirror = expectSome(folder.find<Chunk>("mirror"))
+  while (match expectSome(folder.actor(&UPLOAD, first)).nextAction() { .Some(_) => true, .None => false }) {}
+  while (match expectSome(folder.actor(&UPLOAD, mirror)).nextAction() { .Some(_) => true, .None => false }) {}
+  _ = expectOk(store.save(&folder, testAlloc(), &mut bytes))
+
+  var back = expectOk(store.load(testAlloc(), &FOLDER, bytes.asStr()))
+  expectEqual(expectSome(back.find<Chunk>("mirror")).id, mirror.id)
+  // Its task is asked for again, and `.actors` did not count twice.
+  expectTrue(match expectSome(back.actor(&UPLOAD, first)).nextAction() {
+    .Some(a) => match a { .Start { task, .. } => match task { .Send(part) => part == 2 }, _ => false }, .None => false
+  })
+  expectTrue(back.sendTo(first, .Acknowledged(5)))
+  expectEqual(back.context.moved, 65u32)
+  expectEqual(back.context.arrived, 1u32)
+  back.advance(seconds(19))
+  expectTrue(expectSome(back.actor(&UPLOAD, mirror)).isIn(.Sending))
+  back.advance(seconds(1))
+  expectTrue(expectSome(back.actor(&UPLOAD, mirror)).isIn(.Lost))
+  // The state still owns it.
+  back.send(.Stop)
+  expectTrue(match back.find<Chunk>("mirror") { .None => true, .Some(_) => false })
+
+  // An actor spawned without `.actors` cannot be made again.
+  var other = FOLDER.start(testAlloc(), {})
+  _ = other.spawn(&LAMP, {}, {})
+  expectTrue(match other.snapshot(testAlloc()) { .Ok(_) => false, .Err(e) => match e { .Unlisted => true, _ => false } })
+
+  const events: [2]Change = { .Start, .Stop }
+  const walk = expectOk(explore.walk(testAlloc(), &FOLDER, {}, &events, 100))
+  // Ready, syncing with a running mirror or a lost one, and closed after either.
+  expectTrue(walk.isComplete)
+  expectEqual(walk.found.len(), 4usize)
+}
+
+enum Text { Plain, Styled, Weight, Regular, Bold, Slant, Upright, Italic(u32) }
+enum Style { Loud, Reset, Clash, Lean }
+
+const TEXT = machine.define<Text, Style>({
+  .id = "text",
+  .on = { .Reset = .To(.Plain), .Clash = |m| .ToAll({ .Bold, .Regular }) },
+  .states = {
+    .Plain = { .on = { .Loud = .ToAll({ .Bold, .Italic(12) }), .Lean = .To(.Italic(3)) } },
+    .Styled = {
+      .regions = {
+        .Weight = { .states = { .Regular = { .on = { .Lean = |m| .ToAll({ .Bold, .Upright }) } }, .Bold = {} } },
+        .Slant = { .states = { .Upright = {}, .Italic = {} } },
+      },
+    },
+  },
+})
+
+test "std.machine enters several states at once" {
+  var text = TEXT.start(testAlloc(), {})
+  text.send(.Loud)
+  expectTrue(text.isIn(.Bold) && text.isIn(.Italic) && !text.isIn(.Regular) && !text.isIn(.Upright))
+  expectTrue(match expectSome(text.get(.Italic)) { .Italic(degrees) => degrees == 12, _ => false })
+  text.send(.Reset)
+  text.send(.Lean)
+  expectTrue(text.isIn(.Regular) && text.isIn(.Italic))
+  text.send(.Lean)
+  expectTrue(text.isIn(.Bold) && text.isIn(.Upright))
+  text.send(.Clash)
+  expectTrue(match text.status() { .Failed(why) => match why { .Apart => true, _ => false }, _ => false })
+}
+
+test "std.machine records what happens in every actor once it is inspected" {
+  var folder = FOLDER.start(testAlloc(), {})
+  folder.send(.Add(1))
+  folder.inspect()
+  folder.sendTo(folder.context.upload, .Acknowledged(60))
+  var text = ByteBuf.new(testAlloc())
+  while let .Some(seen) = folder.nextSeen() {
+    _ = text.pushU64(seen.actor)
+    _ = text.pushStr(" ")
+    _ = text.pushStr(Type.variantName<What>(Type.tagOf(seen.what)))
+    _ = text.pushStr(" ")
+    _ = text.pushStr(seen.text.asStr())
+    _ = text.pushStr("\n")
+  }
+  expectStrEqual(text.asStr(), "0 Started folder\n"
+    "0 Entered Ready\n"
+    "1 Started upload\n"
+    "1 Entered Sending(1)\n"
+    "0 Sent Acknowledged(60)\n"
+    "1 Received Acknowledged(60)\n"
+    "1 Emitted Bytes(60)\n"
+    "1 Cancelled Sending(1)\n"
+    "1 Left Sending(1)\n"
+    "1 Entered Sending(2)\n"
+    "1 Invoked Send(2)\n"
+    "1 Answered Acknowledged(60)\n"
+    "0 Received Moved(60)\n"
+    "0 Answered Moved(60)\n")
+}
+
+effect fn carry(wire: Wire) -> Option<Chunk> ? Runtime {
+  match wire {
+    .Send(part) => {
+      run sleepMs(@cast<u64>(part) * 100)
+      return .Some(.Acknowledged(part * 10))
+    },
+  }
+}
+
+/// Closes the folder once both files have arrived.
+effect fn closer(inbox: Inbox<Change>, news: Queue<Report>) -> u32 ? Runtime {
+  var total = 0u32
+  while (total < 54) {
+    match run news.take() {
+      .Ok(report) => { match report { .Total(n) => { total = n }, .Full => {} } },
+      .Err(_) => { return 0 },
+    }
+  }
+  _ = run inbox.send(.Start)
+  return total
+}
+
+effect fn keep(a: AllocRef) -> u32 ? Runtime {
+  const inbox = expectOk(Inbox<Change>.new(a, 8))
+  const news = expectOk(Queue<Report>.new(a, 8))
+  _ = run inbox.send(.Add(4))
+  _ = run inbox.send(.Start)
+  var folder = FOLDER.start(a, {})
+  var heap = a
+  const fiber = run forkLocalOk(Effect.alloc(&mut heap, closer(inbox.clone(), news.clone())))
+  const workers: [1]Worker = { live.worker(carry) }
+  run live.playAll(&mut folder, &inbox, { .workers = &workers, .news = .Some(news.clone()) })
+  const total = match run fiber.await() { .Success(n) => n, _ => 0 }
+  return folder.isDone() && folder.clock() == 300000000 ? total : 0
+}
+
+test "std.machine.live runs spawned actors with a worker for each type of task" {
+  var scheduler = LocalScheduler.new(testAlloc())
+  expectEqual(match scheduler.blockOnOk(keep(testAlloc())) { .Success(n) => n, _ => 0 }, 54u32)
   expectEqual(scheduler.liveFiberCount(), 0usize)
 }
