@@ -55,6 +55,8 @@ if [ ! -x "$dir/bin/vel" ]; then
   mv "$tmp/toolchain" "$dir"
 fi
 ln -sfn "../versions/$id/bin/vel" "$home/bin/vel"
+# Builds work without this, and only the first ones in each project take longer.
+VEL_HOME="$home" "$dir/bin/vel" warm >/dev/null 2>&1 || true
 printf 'Installed Vel %s in %s/bin\n' "$id" "$home"
 case ":$PATH:" in
   *":$home/bin:"*) ;;

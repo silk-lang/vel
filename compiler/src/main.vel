@@ -13,6 +13,7 @@ import lang.driver as driver
 import lang.format as format
 import lang.init as init
 import lang.llvm_codegen { CcTools }
+import lang.std_store as std_store
 import lang.workspace as workspace
 import semantic.target { Id, Target as SemTarget }
 import std.collections.bytes { ByteBuf }
@@ -24,7 +25,6 @@ import std.io { FdWriter, Writer }
 import std.mem.allocator { AllocRef }
 import std.mem.general { collectRemoteFrees, makeGeneralAllocator }
 import std.mem.layout { AllocError }
-import std.mem.system { makeSystemAllocator }
 import std.os.env as os_env
 import std.path as path
 import std.proc { Command, ExitStatus }
@@ -151,9 +151,10 @@ fn runProgram(a: AllocRef, argc: i32, argv: **u8) -> Result<i32, AllocError> {
   const isCc := eq(cmd, "cc")
   const project := workspace.isVerb(cmd) || eq(cmd, "compile") || eq(cmd, "graph")
   const lsp := eq(cmd, "lsp")
+  const warm := eq(cmd, "warm")
   args := Vec<ByteBuf>.new(a)
   i: usize = 1
-  if (isFmt || isCc || project || lsp) { i = 2 }
+  if (isFmt || isCc || project || lsp || warm) { i = 2 }
   while (i < items.len) {
     try args.push(try ByteBuf.fromStr(a, items[i]))
     i += 1
@@ -198,7 +199,7 @@ fn runProgram(a: AllocRef, argc: i32, argv: **u8) -> Result<i32, AllocError> {
     return .Ok(flushOutcome(res.status, res.output.asBytes(), res.errors.asBytes()))
   }
   tools := CcTools { .clang = clang, .pathEnv = searchPath }
-  if (project) {
+  if (project || warm) {
     context := Driver {
       .defaultTarget = host,
       .workingDir = cwd,
@@ -206,7 +207,7 @@ fn runProgram(a: AllocRef, argc: i32, argv: **u8) -> Result<i32, AllocError> {
       .tools = tools,
       .compile = &driver.runWithPackage,
     }
-    res := try workspace.dispatch(a, cmd, args.asSlice(), &context)
+    res := warm ? try std_store.run(a, args.asSlice(), &context) : try workspace.dispatch(a, cmd, args.asSlice(), &context)
     return .Ok(flushOutcome(res.status, res.output.asBytes(), res.errors.asBytes()))
   }
   static if (!Build.cfg("allocChecks")) { driver.endAfterBuild() }

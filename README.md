@@ -178,6 +178,11 @@ and LLVM objects across projects and worktrees. Outputs, test records, step
 stamps and the editor's last successful request stay in the project's `.vel-cache/`
 by default.
 
+The installer runs `vel warm`, which compiles the common standard modules with the
+usual debug and release options. Every build with the same options starts from the
+result, also one with its own `--cache-dir`. `vel warm <options>` adds others, such as
+`vel warm -O3`. Nothing depends on it: without a match the build compiles them itself.
+
 Try switching configurations with `vel build --trace`, `vel build --cfg fast --trace`,
 then `vel build --trace` again. Vel can reuse the first configuration's fragments
 on the third build. It still checks the current output before skipping the link.
