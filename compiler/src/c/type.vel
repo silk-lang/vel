@@ -1891,6 +1891,18 @@ impl TypeArena {
     return cur
   }
 
+  /// As `unqualified`, and strips the elements of an array, whose qualifiers `topQuals` returns.
+  fn unqualifiedElements(self: &mut Self, ty: TypeId) -> Result<TypeId, AllocError> {
+    const stripped = self.unqualified(ty)
+    if (self.node(stripped).kind != TypeKind.Array) { return .Ok(stripped) }
+    const elem = self.node(stripped).inner
+    const arrayKind = self.node(stripped).arrayKind
+    const arrayLen = self.node(stripped).arrayLen
+    const unqElem = try self.unqualifiedElements(elem)
+    if (unqElem.equals(self.desugarTypedef(elem))) { return .Ok(stripped) }
+    return self.arrayOf(unqElem, arrayKind, arrayLen)
+  }
+
   /// Returns `ty` with top-level qualifiers AND `_Atomic` stripped (`CV-8` lvalue conversion).
   pub fn lvalueConvert(self: &Self, ty: TypeId) -> TypeId {
     if (isBuiltinScalar(ty)) { return ty }
@@ -3093,7 +3105,9 @@ impl TypeArena {
     return true
   }
 
-  /// Computes the result type of `cond ? e1 : e2` per ISO C23 6.5.15 (`EX-16`, `CV-9`, `CV-10`).
+  /// Computes the result type of `cond ? e1 : e2` per ISO C23 6.5.15 (`EX-16`, `CV-9`, `CV-10`),
+  /// or `.None` if the operands have no common type. As in GCC and Clang, a single `void` operand
+  /// makes the result `void`. Pointers that assignment converts implicitly have a common type too.
   pub fn conditionalResultType(
     self: &mut Self,
     t1: TypeId,
@@ -3108,7 +3122,7 @@ impl TypeArena {
     if (self.isArithmetic(unq1) && self.isArithmetic(unq2)) {
       return self.usualArithmeticConversion(unq1, unq2, target)
     }
-    if (self.isVoid(unq1) && self.isVoid(unq2)) {
+    if (self.isVoid(unq1) || self.isVoid(unq2)) {
       return .Ok(.Some(self.voidType()))
     }
     if (self.isNullPtrT(unq1) && self.isNullPtrT(unq2)) {
@@ -3127,15 +3141,15 @@ impl TypeArena {
       const p1 = self.node(unq1).inner
       const p2 = self.node(unq2).inner
       const q = self.topQuals(p1).unionWith(self.topQuals(p2))
-      const up1 = self.unqualified(p1)
-      const up2 = self.unqualified(p2)
+      const up1 = try self.unqualifiedElements(p1)
+      const up2 = try self.unqualifiedElements(p2)
       const voidTy = self.voidType()
-      if (self.isVoid(up1) && !self.isFunction(up2)) {
+      if (self.isVoid(up1) && (!self.isFunction(up2) || mode.gnuExtensions)) {
         const qVoid = try self.qualify(voidTy, q)
         const ptr = try self.pointerTo(qVoid)
         return .Ok(.Some(ptr))
       }
-      if (self.isVoid(up2) && !self.isFunction(up1)) {
+      if (self.isVoid(up2) && (!self.isFunction(up1) || mode.gnuExtensions)) {
         const qVoid = try self.qualify(voidTy, q)
         const ptr = try self.pointerTo(qVoid)
         return .Ok(.Some(ptr))
@@ -3147,7 +3161,14 @@ impl TypeArena {
           return .Ok(.Some(ptr))
         },
         .None => {
-          return .Ok(.None)
+          // Function types that differ in attributes, a prototype or a transparent union parameter.
+          const common = self.pointerConvertible(up1, up2, target, mode)
+          ? up1
+            : (self.pointerConvertible(up2, up1, target, mode) ? up2 : TypeId.invalid())
+          if (!common.isValid()) { return .Ok(.None) }
+          const qCommon = try self.qualify(common, q)
+          const ptr = try self.pointerTo(qCommon)
+          return .Ok(.Some(ptr))
         },
       }
     }

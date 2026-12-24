@@ -2044,8 +2044,9 @@ impl Parser {
 
     const thenEx = (thenId == NO_EXPR) ? (cond) : (self.typed.getExpr(thenId))
     const elseEx = self.typed.getExpr(elseId)
-    if (!isValidCond) {
-      return self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), Span.merge(cond.span, elseEx.span)))
+    const span = Span.merge(cond.span, elseEx.span)
+    if (!isValidCond || thenEx.kind == ExprKind.Error || elseEx.kind == ExprKind.Error) {
+      return self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), span))
     }
     const thenDec = try session.types.decay(thenEx.ty)
     const elseDec = try session.types.decay(elseEx.ty)
@@ -2058,9 +2059,12 @@ impl Parser {
       self.mode
     ) {
       .Some(t) => t,
-      .None => thenDec,
+      .None => {
+        try Parser.emitTypeDiag(&mut *self, DiagCode.ConditionalTypeMismatch, span, "incompatible operand types", thenDec, "and", elseDec, &mut *session, idents)
+        return self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), span))
+      },
     }
-    var ex = TT.makeExpr(ExprKind.Conditional, resTy, Span.merge(cond.span, elseEx.span))
+    var ex = TT.makeExpr(ExprKind.Conditional, resTy, span)
     ex.lhs = condId
     ex.rhs = thenId
     ex.extra = elseId

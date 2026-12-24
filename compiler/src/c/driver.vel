@@ -5859,6 +5859,66 @@ test "c.driver arguments, return values and conditions are checked as assignment
   expectEqual(good.status, 0)
 }
 
+// Contract: 6.5.15p3 is a constraint: a `?:` whose second and third operands have no common type is an
+// error that names both types and spans the expression. Pointers and integers mix only where assignment
+// converts them, so what is a warning in Clang is an error here.
+// Regression: `vel cc` silently gave such an expression the type of its second operand.
+// `good` holds pairs that do have a common type, and checks the types that no other test looks at.
+test "c.driver operands of a conditional expression need a common type" {
+  var a = testAlloc()
+  var td = expectOk(tempDir())
+  var target = SemTarget.forId(TargetId.X8664UnknownLinuxGnu)
+  var file = expectOk(path_mod.join(a, td.path(), "cond.c"))
+  _ = expectOk(fs.writeFile(
+    a,
+    file.asStr(),
+    "struct T { int x; } t; struct U { int y; } u;\n"
+    "typedef union { struct T *t; struct U *u; } either __attribute__((transparent_union));\n"
+    "int n, *ip, ints[2][3]; const int *cip, cints[2][3]; volatile int *vip; char *cp; void *vp;\n"
+    "int one(int); int any(either); int only(struct T *); void none(void);\n"
+    "#define IS(e, T) _Static_assert(_Generic((e), T: 1, default: 0), #e)\n"
+    "void good(struct T *p) {\n"
+    "  t = n ? t : *p;\n"
+    "  n ? none() : none(), n ? t : none(), n ? (void)0 : 1;\n"
+    "  IS(n ? 0 : ip, int *); IS(n ? ip : (void *)0, int *); IS(ip ?: 0, int *);\n"
+    "  IS(n ? cip : vip, const volatile int *); IS(n ? vp : cip, const void *);\n"
+    "  IS(n ? ints : cints, const int (*)[3]); IS(n ? one : vp, void *);\n"
+    "  IS(n ? 'a' : 1.5, double); (n ? any : only)(p);\n"
+    "}\n"
+    "void bad(void) {\n"
+    "  n ? t : 1;\n"
+    "  n ? t : u;\n"
+    "  n ? ip : cp;\n"
+    "  n ? 5 : ip;\n"
+    "  n ? cints : &ints;\n"
+    "  ip ?: cp;\n"
+    "  n = 1 + (n ? t : 1);\n"
+    "  n = n ? 1 : none();\n"
+    "}\n"
+    ))
+  var argArr: [3]str = { "-std=gnu17", "-fsyntax-only", "cond.c" }
+  var args = makeArgVec(a, argArr[0..3])
+  var run = expectOk(runArgs(a, args.asSlice(), target, td.path()))
+  expectEqual(run.status, 1)
+  var expected: [8]str = {
+    ":15:3-15:12: error[C0225]: incompatible operand types 'struct T' and 'int'",
+    ":16:3-16:12: error[C0225]: incompatible operand types 'struct T' and 'struct U'",
+    ":17:3-17:14: error[C0225]: incompatible operand types 'int *' and 'char *'",
+    ":18:3-18:13: error[C0225]: incompatible operand types 'int' and 'int *'",
+    ":19:3-19:20: error[C0225]: incompatible operand types 'const int (*)[3]' and 'int (*)[2][3]'",
+    ":20:3-20:11: error[C0225]: incompatible operand types 'int *' and 'char *'",
+    ":21:12-21:21: error[C0225]: incompatible operand types 'struct T' and 'int'",
+    ":22:7-22:21: error[C0110]: converting 'void' to incompatible type 'int'",
+  }
+  var text = ByteBuf.new(a)
+  for (var i = 0usize; i < 8; i++) {
+    _ = expectOk(text.pushStr(file.asStr()))
+    _ = expectOk(text.pushStr(expected[i]))
+    _ = expectOk(text.push('\n'))
+  }
+  expectStrEqual(run.errors.asStr(), text.asStr())
+}
+
 test "c.driver end-to-end multi-TU direct -O0, LLVM -O2, -c object, warm no-op cache, and host execution" {
   static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
     var a = testAlloc()
@@ -5873,6 +5933,7 @@ test "c.driver end-to-end multi-TU direct -O0, LLVM -O2, -c object, warm no-op c
     // Regression (GBB-1..5, found building SameBoy): conditional directives inside macro
     // arguments, designators through anonymous members, brace elision after designators,
     // GNU `?:`, constant __builtin_bswap, and constructors (static, extern, and one per TU).
+    // A `?:` with one void operand crashed the lowering.
     // Also: constructor and destructor priorities across units, `cleanup` on every way out of
     // a scope, a member value overridden by a later designator, GNU empty `{}`, `return` in a
     // statement expression, `__auto_type`, and __builtin_ffs / __builtin_parity.
@@ -5936,6 +5997,8 @@ test "c.driver end-to-end multi-TU direct -O0, LLVM -O2, -c object, warm no-op c
     "  if (boxes[1].p[0].x != 7 || boxes[1].p[0].y != 8 || boxes[1].p[1].y != 6 || boxes[1].tail != 0) return 4;\n"
     "  if (auto_box.p[0].y != x + 1 || auto_box.p[1].x != x + 2 || auto_box.p[1].y != 0 || auto_box.tail != x + 3) return 5;\n"
     "  if ((next() ?: 9) != 1 || calls != 1 || (table[0].a ?: 9) != 9) return 6;\n"
+    "  calls ? next() : (void)0;\n"
+    "  if (calls != 2) return 6;\n"
     "  switch (swapped) {\n"
     "    case __builtin_bswap32(0x11223344u): break;\n"
     "    case __builtin_bswap16(0x1122): return 7;\n"
