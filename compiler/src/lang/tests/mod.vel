@@ -27,7 +27,7 @@ import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.fs as fs
 import std.text as text
-import std.testing { check, expectEqual, expectOk, expectSome, expectTrue, expectFalse, tempDir, testAlloc }
+import std.testing { check, expectEqual, expectOk, expectSome, expectStrEqual, expectTrue, expectFalse, tempDir, testAlloc }
 
 owned struct Imports {
   edges: Vec<ModuleImportEdge>,
@@ -1012,6 +1012,90 @@ test "ModuleCases velModernSyntaxPhase1ParserAndTypes" {
     "struct Pt { pub x: i32, pub y: i32, }\nfn keep() -> f32 {\n  var p: Pt = { .x = 1, .y = 2 }\n  var z: Pt = {}\n  var n = 1'000\n  _ = p.y + z.x + n\n  return 1.5f\n}\n",
     &empty, true
   )
+}
+
+/// The labels a completion at the end of `marker` offers, joined by spaces.
+fn completionLabels(a: AllocRef, files: &[Document], src: str, marker: str) -> ByteBuf {
+  const reply = runAnalyzeQuery(a, files, 0usize, "completion", expectSome(text.findStr(src, marker, 0usize)) + marker.len)
+  var labels = ByteBuf.new(a)
+  var from = 0usize
+  while let .Some(at) = text.findStr(reply.asStr(), "\"label\":\"", from) {
+    const start = at + 9usize
+    const end = expectSome(text.findStr(reply.asStr(), "\"", start))
+    if (labels.len() > 0) { _ = expectOk(labels.pushStr(" ")) }
+    _ = expectOk(labels.pushStr(reply.asStr()[start..end]))
+    from = end
+  }
+  return labels
+}
+
+test "ModuleCases velLspFollowsTypesThroughLiterals" {
+  var a = testAlloc()
+  const lib: str =
+  "pub enum Next<S> { Stay, To(S), Both([]const S) }\n"
+  "pub enum On<S, E, C> { Unset, Go(S), Run(*fn(&mut Actor<C>, &E) -> Next<S>) }\n"
+  "pub struct OnEntry<S, E, C> { pub key: TagOf<E>, pub value: On<S, E, C> }\n"
+  "pub struct NodeEntry<S, E, C> { pub key: TagOf<S>, pub value: Node<S, E, C> }\n"
+  "pub struct Wait<S> { pub ms: u64, pub then: Next<S> }\n"
+  "pub struct Node<S, E, C> {\n"
+  "  pub on: []const OnEntry<S, E, C>,\n"
+  "  /// Reached at the end.\n"
+  "  pub final: bool,\n"
+  "  pub initial: Option<S>,\n"
+  "  pub after: []const Wait<S>,\n"
+  "}\n"
+  "pub struct Chart<S, E, C> { pub id: str, pub states: []const NodeEntry<S, E, C> }\n"
+  "pub struct Actor<C> { pub context: C, _busy: bool }\n"
+  "impl<C> Actor<C> {\n"
+  "  pub fn send(self: &mut Self, n: u32) {}\n"
+  "  pub fn _hidden(self: &mut Self) {}\n"
+  "}\n"
+  "pub const fn define<S, E, C = None>(chart: Chart<S, E, C>) -> u32 { return 0 }\n"
+  const src: str =
+  "import machine\n"
+  "enum State { Idle, Busy(u32) }\n"
+  "enum Event { Add(u32), Quit }\n"
+  "struct Cart { total: u32 }\n"
+  "const M = machine.define<State, Event, Cart>({\n"
+  "  .id = \"m\",\n"
+  "  .states = {\n"
+  "    .Idle = {\n"
+  "      .final = true,\n"
+  "      .initial = .Busy(1),\n"
+  "      .after = { { 5, .To(.Idle) } },\n"
+  "      .on = {\n"
+  "        .Add(n) = |m, e| m.context.total > n ? .To(.Idle) : .Stay,\n"
+  "        .Add | .Quit = |m, e| { return .Both({ .Idle }) },\n"
+  "        .Quit = .Go(.\n"
+  var files: [2]Document = {
+    expectOk(makeDocument(a, "app.vel", expectOk(ByteBuf.fromStr(a, src)), true)),
+    expectOk(makeDocument(a, "machine.vel", expectOk(ByteBuf.fromStr(a, lib)), true)),
+  }
+  const cases: [_][2]str = {
+    { "Cart>({\n  .", "id states" },
+    { ".states = {\n    .", "Idle Busy" },
+    { ".Idle = {\n      .", "on final initial after" },
+    { ".initial = .", "Idle Busy" },
+    { "{ 5, .", "Stay To Both" },
+    { ".on = {\n        .", "Add Quit" },
+    { "|m, e| m.", "context send" },
+    { "m.context.", "total" },
+    { "> n ? .", "Stay To Both" },
+    { ".To(.Idle) : .", "Stay To Both" },
+    { ".Add | .", "Add Quit" },
+    { "return .", "Stay To Both" },
+    { "return .Both({ .", "Idle Busy" },
+    { ".Quit = .", "Unset Go Run" },
+    { ".Quit = .Go(.", "Idle Busy" },
+  }
+  for (var i: usize = 0; i < 15; i++) {
+    const labels = completionLabels(a, files[..], src, cases[i][0])
+    expectStrEqual(labels.asStr(), cases[i][1])
+  }
+  const final = expectSome(text.findStr(src, ".final", 0usize))
+  const hover = runAnalyzeQuery(a, files[..], 0usize, "hover", final + 2usize)
+  expectTrue(hasSubstr(hover.asStr(), "Node.final: bool"))
+  expectTrue(hasSubstr(hover.asStr(), "Reached at the end."))
 }
 
 test "ModuleCases velLspAtIntrinsicCompletionAndTokens" {
