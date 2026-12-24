@@ -85,6 +85,7 @@ import c.type as Ty {
   TypeId,
   TypeKind,
 }
+import c.type_name { pushTypeName }
 import c.typed_tree as TT {
   BinaryOpKind,
   BuiltinKind,
@@ -143,7 +144,12 @@ pub struct ParserDiag {
   pub span: Span,
   pub hasNote: bool,
   pub noteLoc: SourceLoc,
+  /// Message that names the types involved (`DeclSession.getDiagDetail`), or `NO_DIAG_DETAIL` for
+  /// the default message of `code`.
+  pub detailIdx: u32,
 }
+
+pub const NO_DIAG_DETAIL: u32 = ~0u32
 
 /// Cached per-chunk typed declarations & function bodies stored in parallel with
 /// `DeclCacheStore.entries[entryIdx]` so §4.3 cache hits materialize complete `TypedUnit`
@@ -178,6 +184,8 @@ pub owned struct DeclSession {
   pub asmLabels: Vec<ByteBuf>,
   pub declCache: DeclCacheStore,
   pub chunkUnitData: Vec<CachedChunkUnitData>,
+  /// Diagnostic messages indexed by `ParserDiag.detailIdx` and `BodyDiag.detailIdx`.
+  pub diagDetails: Vec<ByteBuf>,
   pub nextTagOrdinal: u32,
   pub features: PpFeatureFlags,
 }
@@ -191,6 +199,7 @@ impl DeclSession {
       .asmLabels = Vec<ByteBuf>.new(a),
       .declCache = DeclCacheStore.make(a, disableCache),
       .chunkUnitData = Vec<CachedChunkUnitData>.new(a),
+      .diagDetails = Vec<ByteBuf>.new(a),
       .nextTagOrdinal = 1,
       .features = PpFeatureFlags.defaultFlags(),
     })
@@ -212,6 +221,20 @@ impl DeclSession {
 
   pub fn getConstVal(self: &Self, idx: u32) -> &ConstVal {
     return &self.constVals.asSlice()[@cast<usize>(idx)]
+  }
+
+  fn addDiagDetail(self: &mut Self, detail: ByteBuf) -> Result<u32, AllocError> {
+    const idx = @cast<u32>(self.diagDetails.len())
+    try self.diagDetails.push(detail)
+    return .Ok(idx)
+  }
+
+  pub fn getDiagDetail(self: &Self, idx: u32) -> &[u8] {
+    var empty: &[u8] = ""
+    if (idx == NO_DIAG_DETAIL) {
+      return empty
+    }
+    return self.diagDetails.asSlice()[@cast<usize>(idx)].asBytes()
   }
 
   pub fn addAsmLabel(self: &mut Self, raw: &[u8]) -> Result<u32, AllocError> {
@@ -361,6 +384,8 @@ pub owned struct Parser {
   chunkTentatives: Vec<CachedTentativeDef>,
   chunkBodies: Vec<CachedBodyRange>,
   chunkCachedDiags: Vec<CachedDeclDiag>,
+  /// Return type of the function whose body is parsed, invalid at file scope.
+  returnTy: TypeId,
   /// Per-file `alignas` table (parallels `ScopeTable.decls` via simple list).
   declAlignasNames: Vec<u32>,
   declAlignasVals: Vec<u32>,
@@ -1062,6 +1087,7 @@ impl Parser {
     a: AllocRef,
     unitChunks: &[u32],
     body: &FunctionBodyRecord,
+    returnTy: TypeId,
     fileScope: &ScopeTable,
     bodyScope: &mut BodyScope,
     mode: LanguageMode,
@@ -1107,6 +1133,7 @@ impl Parser {
       .chunkTentatives = Vec<CachedTentativeDef>.new(a),
       .chunkBodies = Vec<CachedBodyRange>.new(a),
       .chunkCachedDiags = Vec<CachedDeclDiag>.new(a),
+      .returnTy = returnTy,
       .declAlignasNames = Vec<u32>.new(a),
       .declAlignasVals = Vec<u32>.new(a),
       .declConstexprNames = Vec<u32>.new(a),
@@ -1117,6 +1144,10 @@ impl Parser {
   }
 
   pub fn emitDiag(self: &mut Self, code: DiagCode, span: Span) -> Result<bool, AllocError> {
+    return Parser.emitDiagWithDetail(&mut *self, code, span, NO_DIAG_DETAIL)
+  }
+
+  fn emitDiagWithDetail(self: &mut Self, code: DiagCode, span: Span, detailIdx: u32) -> Result<bool, AllocError> {
     if (code.defaultSeverity() == Severity.Error) {
       self.errorCount = self.errorCount + 1
     }
@@ -1125,6 +1156,7 @@ impl Parser {
       .span = span,
       .hasNote = false,
       .noteLoc = SourceLoc { .chunkInstance = Loc.NO_INSTANCE, .tokenIndex = 0 },
+      .detailIdx = detailIdx,
     })
     if (self.recordingChunk && span.chunkInstance == self.chunkStartInstance) {
       const sev: u8 = match code.defaultSeverity() {
@@ -1139,6 +1171,7 @@ impl Parser {
         .defaultSeverity = sev,
         .noteKind = OuterNoteKind.None,
         .noteTargetName = Ident.NONE,
+        .detailIdx = detailIdx,
       })
     }
     return .Ok(true)
@@ -1160,6 +1193,7 @@ impl Parser {
       .span = span,
       .hasNote = noteLoc.chunkInstance != Loc.NO_INSTANCE,
       .noteLoc = noteLoc,
+      .detailIdx = NO_DIAG_DETAIL,
     })
     if (self.recordingChunk && span.chunkInstance == self.chunkStartInstance) {
       const sev: u8 = match code.defaultSeverity() {
@@ -1174,6 +1208,7 @@ impl Parser {
         .defaultSeverity = sev,
         .noteKind = noteKind,
         .noteTargetName = targetName,
+        .detailIdx = NO_DIAG_DETAIL,
       })
     }
     return .Ok(true)
@@ -1791,22 +1826,132 @@ impl Parser {
     return .Ok(lhsId)
   }
 
+  /// Emits `code` with the message `before 'ty'`, or `before 'ty' between 'other'` when `other` is
+  /// valid.
+  fn emitTypeDiag(
+    self: &mut Self,
+    code: DiagCode,
+    span: Span,
+    before: str,
+    ty: TypeId,
+    between: str,
+    other: TypeId,
+    session: &mut DeclSession,
+    idents: &IdentTable
+  ) -> Result<bool, AllocError> {
+    var detail = try ByteBuf.fromStr(session._alloc, before)
+    try detail.pushStr(" '")
+    try pushTypeName(&mut detail, &session.types, &self.scope, idents, ty)
+    try detail.push('\'')
+    if (other.isValid()) {
+      try detail.push(' ')
+      try detail.pushStr(between)
+      try detail.pushStr(" '")
+      try pushTypeName(&mut detail, &session.types, &self.scope, idents, other)
+      try detail.push('\'')
+    }
+    return Parser.emitDiagWithDetail(&mut *self, code, span, try session.addDiagDetail(detail))
+  }
+
   /// Simple assignment and scalar initialization use the same conversion constraints.
   /// Decay arrays and functions before testing the RHS, preserving null pointer constants.
   fn checkAssignment(
     self: &mut Self,
     dst: TypeId,
     rhs: &TT.TypedExpr,
-    session: &mut DeclSession
+    session: &mut DeclSession,
+    idents: &IdentTable
   ) -> Result<TypeId, AllocError> {
     const srcTy = try session.types.decay(rhs.ty)
     if (!session.types.canAssign(dst, srcTy, rhs.isNullPtrConst, &self.target, self.mode)) {
       const code = session.types.isNullPtrT(srcTy)
       ? DiagCode.InvalidNullptrConversion
         : DiagCode.IncompatiblePointerConversion
-      try Parser.emitDiag(&mut *self, code, rhs.span)
+      try Parser.emitTypeDiag(&mut *self, code, rhs.span, "converting", srcTy, "to incompatible type", dst, &mut *session, idents)
     }
     return .Ok(srcTy)
+  }
+
+  /// Checks the arguments `args` of a call to a function of type `fnTy` (6.5.2.2p1-2): their number
+  /// and, as if by assignment, their types. Without a prototype, and for the variable arguments,
+  /// an argument only has to be complete. `rparen` closes the argument list.
+  fn checkCallArgs(
+    self: &mut Self,
+    fnTy: TypeId,
+    args: &[u32],
+    rparen: Span,
+    session: &mut DeclSession,
+    idents: &IdentTable
+  ) -> Result<bool, AllocError> {
+    const hasPrototype = session.types.node(fnTy).hasPrototype
+    const isVariadic = session.types.node(fnTy).isVariadic
+    const paramCount = hasPrototype ? session.types.node(fnTy).params.len() : 0usize
+    for (var i = 0usize; i < args.len; i++) {
+      const arg = self.typed.getExpr(args[i])
+      if (arg.kind == ExprKind.Error) { continue }
+      const argTy = try session.types.decay(arg.ty)
+      if (i < paramCount) {
+        const paramTy = session.types.node(fnTy).params.asSlice()[i]
+        if (paramTy.equals(argTy)
+          || session.types.canPassArgument(paramTy, argTy, arg.isNullPtrConst, &self.target, self.mode)) { continue }
+        var between = try ByteBuf.fromStr(self.alloc, "to parameter ")
+        try between.pushU64(@cast<u64>(i) + 1)
+        try between.pushStr(" of incompatible type")
+        try Parser.emitTypeDiag(&mut *self, DiagCode.ArgumentTypeIncompatible, arg.span, "passing", argTy, between.asStr(), paramTy, &mut *session, idents)
+      } else if (!session.types.isComplete(argTy)) {
+        try Parser.emitTypeDiag(&mut *self, DiagCode.IncompleteTypeNotAllowed, arg.span, "argument has incomplete type", argTy, "", TypeId.invalid(), &mut *session, idents)
+      }
+    }
+    if (!hasPrototype || args.len == paramCount || (isVariadic && args.len > paramCount)) { return .Ok(true) }
+    const tooMany = args.len > paramCount
+    var detail = try ByteBuf.fromStr(session._alloc, tooMany ? "too many" : "too few")
+    try detail.pushStr(isVariadic ? " arguments in call, expected at least " : " arguments in call, expected ")
+    try detail.pushU64(@cast<u64>(paramCount))
+    try detail.pushStr(", have ")
+    try detail.pushU64(@cast<u64>(args.len))
+    const span = tooMany
+      ? Span.merge(self.typed.getExpr(args[paramCount]).span, self.typed.getExpr(args[args.len - 1]).span)
+    : rparen
+    return Parser.emitDiagWithDetail(&mut *self, DiagCode.ArgumentCountMismatch, span, try session.addDiagDetail(detail))
+  }
+
+  /// Checks the value of a `return` statement, which spans `span` (6.8.6.4). The conversion to the
+  /// function's return type is that of an assignment.
+  pub fn checkReturnValue(self: &mut Self, exprId: u32, span: Span, session: &mut DeclSession, idents: &IdentTable) -> Result<bool, AllocError> {
+    if (!self.returnTy.isValid()) { return .Ok(true) }
+    const ex = self.typed.getExpr(exprId)
+    if (session.types.isVoid(self.returnTy)) {
+      if (self.mode.gnuExtensions && session.types.isVoid(ex.ty)) { return .Ok(true) }
+      return Parser.emitDiag(&mut *self, DiagCode.VoidFunctionReturnsValue, span)
+    }
+    if (ex.kind == ExprKind.Error) { return .Ok(true) }
+    const srcTy = try session.types.decay(ex.ty)
+    if (session.types.canAssign(self.returnTy, srcTy, ex.isNullPtrConst, &self.target, self.mode)) { return .Ok(true) }
+    const returnTy = session.types.lvalueConvert(self.returnTy)
+    return Parser.emitTypeDiag(&mut *self, DiagCode.ReturnTypeIncompatible, ex.span, "returning", srcTy, "from a function with incompatible result type", returnTy, &mut *session, idents)
+  }
+
+  /// Checks that a condition is scalar (6.5.15p2, 6.8.4.1p1, 6.8.5p2). Returns whether it is.
+  fn checkCondition(self: &mut Self, exprId: u32, session: &mut DeclSession, idents: &IdentTable) -> Result<bool, AllocError> {
+    const ex = self.typed.getExpr(exprId)
+    if (ex.kind == ExprKind.Error) { return .Ok(true) }
+    const ty = try session.types.decay(ex.ty)
+    if (session.types.isScalar(ty)) { return .Ok(true) }
+    try Parser.emitTypeDiag(&mut *self, DiagCode.ConditionNotScalar, ex.span, "condition must have scalar type, not", ty, "", TypeId.invalid(), &mut *session, idents)
+    return .Ok(false)
+  }
+
+  /// Parses the controlling expression of an `if`, `while`, `do` or `for` statement.
+  pub fn parseCondition(
+    self: &mut Self,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable
+  ) -> Result<u32, AllocError> {
+    const condId = try Parser.parseExpr(&mut *self, &mut *session, chunkPool, embedPool, idents)
+    try Parser.checkCondition(&mut *self, condId, &mut *session, idents)
+    return .Ok(condId)
   }
 
   pub fn parseAssignExpr(
@@ -1842,7 +1987,7 @@ impl Parser {
         const rhs = self.typed.getExpr(rhsId)
         const resTy = session.types.lvalueConvert(lhs.ty)
         if (op == BinaryOpKind.Assign && lhs.kind != ExprKind.Error && rhs.kind != ExprKind.Error) {
-          try Parser.checkAssignment(&mut *self, resTy, &rhs, &mut *session)
+          try Parser.checkAssignment(&mut *self, resTy, &rhs, &mut *session, idents)
         }
         var ex = TT.makeExpr(ExprKind.BinaryOp, resTy, Span.merge(lhs.span, rhs.span))
         ex.binaryOp = op
@@ -1867,6 +2012,7 @@ impl Parser {
       return .Ok(condId)
     }
     condId = try Parser.promoteBitField(&mut *self, condId, &*session)
+    const isValidCond = try Parser.checkCondition(&mut *self, condId, &mut *session, idents)
     const cond = self.typed.getExpr(condId)
     var condBool: Option<bool> = (cond.constValIdx != NO_CONST)
     ? session.getConstVal(cond.constValIdx).toBool()
@@ -1898,6 +2044,9 @@ impl Parser {
 
     const thenEx = (thenId == NO_EXPR) ? (cond) : (self.typed.getExpr(thenId))
     const elseEx = self.typed.getExpr(elseId)
+    if (!isValidCond) {
+      return self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), Span.merge(cond.span, elseEx.span)))
+    }
     const thenDec = try session.types.decay(thenEx.ty)
     const elseDec = try session.types.decay(elseEx.ty)
     const resTy = match try session.types.conditionalResultType(
@@ -2888,6 +3037,9 @@ impl Parser {
         if (session.types.isPointer(bDec)) {
           const fnTy = session.types.unqualified(session.types.node(session.types.unqualified(bDec)).inner)
           if (session.types.isFunction(fnTy)) {
+            if (base.kind != ExprKind.Error) {
+              try Parser.checkCallArgs(&mut *self, fnTy, paSlice, Span.fromToken(rp), &mut *session, idents)
+            }
             retTy = session.types.node(fnTy).inner
           }
         }
@@ -3253,7 +3405,7 @@ impl Parser {
     if (isKw(tok, Keyword.If)) {
       try Parser.discardToken(&mut *self, chunkPool, embedPool, idents)
       try Parser.requirePunct(&mut *self, Tok.TK_LPAREN, chunkPool, embedPool, idents)
-      const condId = try Parser.parseExpr(&mut *self, &mut *session, chunkPool, embedPool, idents)
+      const condId = try Parser.parseCondition(&mut *self, &mut *session, chunkPool, embedPool, idents)
       try Parser.requirePunct(&mut *self, Tok.TK_RPAREN, chunkPool, embedPool, idents)
       const thenNode = try Parser.parseStmtExprItem(&mut *self, &mut *session, chunkPool, embedPool, idents)
       var elseNode = ~0u32
@@ -3279,7 +3431,7 @@ impl Parser {
     if (isKw(tok, Keyword.While)) {
       try Parser.discardToken(&mut *self, chunkPool, embedPool, idents)
       try Parser.requirePunct(&mut *self, Tok.TK_LPAREN, chunkPool, embedPool, idents)
-      const condId = try Parser.parseExpr(&mut *self, &mut *session, chunkPool, embedPool, idents)
+      const condId = try Parser.parseCondition(&mut *self, &mut *session, chunkPool, embedPool, idents)
       try Parser.requirePunct(&mut *self, Tok.TK_RPAREN, chunkPool, embedPool, idents)
       const bodyNode = try Parser.parseStmtExprItem(&mut *self, &mut *session, chunkPool, embedPool, idents)
       return .Ok(try self.typed.addStmtExprNode(StmtExprNode {
@@ -3304,7 +3456,7 @@ impl Parser {
         try Parser.discardToken(&mut *self, chunkPool, embedPool, idents)
       }
       try Parser.requirePunct(&mut *self, Tok.TK_LPAREN, chunkPool, embedPool, idents)
-      const condId = try Parser.parseExpr(&mut *self, &mut *session, chunkPool, embedPool, idents)
+      const condId = try Parser.parseCondition(&mut *self, &mut *session, chunkPool, embedPool, idents)
       try Parser.requirePunct(&mut *self, Tok.TK_RPAREN, chunkPool, embedPool, idents)
       try Parser.requirePunct(&mut *self, Tok.TK_SEMI, chunkPool, embedPool, idents)
       return .Ok(try self.typed.addStmtExprNode(StmtExprNode {
@@ -3339,7 +3491,7 @@ impl Parser {
       }
       var condExpr = NO_EXPR
       if (!(try Parser.peekPunct(&mut *self, Tok.TK_SEMI, chunkPool, embedPool, idents))) {
-        condExpr = try Parser.parseExpr(&mut *self, &mut *session, chunkPool, embedPool, idents)
+        condExpr = try Parser.parseCondition(&mut *self, &mut *session, chunkPool, embedPool, idents)
       }
       try Parser.requirePunct(&mut *self, Tok.TK_SEMI, chunkPool, embedPool, idents)
       var stepExpr = NO_EXPR
@@ -3388,6 +3540,7 @@ impl Parser {
       var retId = NO_EXPR
       if (!(try Parser.peekPunct(&mut *self, Tok.TK_SEMI, chunkPool, embedPool, idents))) {
         retId = try Parser.parseExpr(&mut *self, &mut *session, chunkPool, embedPool, idents)
+        try Parser.checkReturnValue(&mut *self, retId, Span.merge(startSp, self.typed.getExpr(retId).span), &mut *session, idents)
       }
       try Parser.requirePunct(&mut *self, Tok.TK_SEMI, chunkPool, embedPool, idents)
       return .Ok(try self.typed.addStmtExprNode(StmtExprNode {
@@ -3501,7 +3654,7 @@ impl Parser {
           if (ex.kind != ExprKind.Error) {
             const decTy = try session.types.decay(ex.ty)
             finalTy = session.types.lvalueConvert(decTy)
-            const checked = try Parser.checkScalarInitExpr(&mut *self, finalTy, eId, false, false, &mut *session)
+            const checked = try Parser.checkScalarInitExpr(&mut *self, finalTy, eId, false, false, &mut *session, idents)
             initId = try self.typed.addInit(checked)
           }
         } else {
@@ -6778,7 +6931,8 @@ impl Parser {
     exprId: u32,
     isConstexpr: bool,
     requireConst: bool,
-    session: &mut DeclSession
+    session: &mut DeclSession,
+    idents: &IdentTable
   ) -> Result<TypedInit, AllocError> {
     const ex = self.typed.getExpr(exprId)
     const dst = session.types.unqualified(targetTy)
@@ -6799,7 +6953,7 @@ impl Parser {
       })
     }
 
-    const srcTy = try Parser.checkAssignment(&mut *self, dst, &ex, &mut *session)
+    const srcTy = try Parser.checkAssignment(&mut *self, dst, &ex, &mut *session, idents)
 
     // Check constant-expression requirement for static/thread-local/constexpr initializers (`IN-7`, `DE-4`).
     var constIdx = NO_CONST
@@ -6970,7 +7124,7 @@ impl Parser {
       // Scalar braced initializer `int a = { 1 };` (`IN-1`, C0142 on excess).
       if (session.types.isScalar(dst)) {
         const eId = try Parser.parseAssignExpr(&mut *self, &mut *session, chunkPool, embedPool, idents)
-        var res = try Parser.checkScalarInitExpr(&mut *self, targetTy, eId, isConstexpr, requireConst, &mut *session)
+        var res = try Parser.checkScalarInitExpr(&mut *self, targetTy, eId, isConstexpr, requireConst, &mut *session, idents)
         while (try Parser.consumePunct(&mut *self, Tok.TK_COMMA, chunkPool, embedPool, idents)) {
           if (try Parser.peekPunct(&mut *self, Tok.TK_RBRACE, chunkPool, embedPool, idents)) {
             break
@@ -7076,7 +7230,7 @@ impl Parser {
 
     // 3. Unbraced expression initializer (scalar or aggregate `struct S s2 = s1;`, `IN-1`, `CE-5`).
     const eId = try Parser.parseAssignExpr(&mut *self, &mut *session, chunkPool, embedPool, idents)
-    const res = try Parser.checkScalarInitExpr(&mut *self, targetTy, eId, isConstexpr, requireConst, &mut *session)
+    const res = try Parser.checkScalarInitExpr(&mut *self, targetTy, eId, isConstexpr, requireConst, &mut *session, idents)
     return .Ok(try self.typed.addInit(res))
   }
 
@@ -7175,7 +7329,7 @@ impl Parser {
         const eId = try Parser.parseAssignExpr(&mut *self, &mut *session, chunkPool, embedPool, idents)
         const ex = self.typed.getExpr(eId)
         if (ex.kind != ExprKind.Error && session.types.isCompatible(session.types.unqualified(ex.ty), dst, &self.target, self.mode)) {
-          const res = try Parser.checkScalarInitExpr(&mut *self, ty, eId, isConstexpr, requireConst, &mut *session)
+          const res = try Parser.checkScalarInitExpr(&mut *self, ty, eId, isConstexpr, requireConst, &mut *session, idents)
           nodes.asMutSlice()[@cast<usize>(at)].leaf = try self.typed.addInit(res)
           return .Ok(true)
         }
@@ -7960,7 +8114,7 @@ impl Parser {
                   if (!quals.isEmpty()) {
                     finalTy = try session.types.qualify(inferred, quals)
                   }
-                  const checked = try Parser.checkScalarInitExpr(&mut *self, finalTy, eId, isConstexpr, true, &mut *session)
+                  const checked = try Parser.checkScalarInitExpr(&mut *self, finalTy, eId, isConstexpr, true, &mut *session, idents)
                   constValIdx = checked.constValIdx
                   initId = try self.typed.addInit(checked)
                 }
@@ -8423,6 +8577,7 @@ pub fn parseTranslationUnit(
     .chunkTentatives = Vec<CachedTentativeDef>.new(a),
     .chunkBodies = Vec<CachedBodyRange>.new(a),
     .chunkCachedDiags = Vec<CachedDeclDiag>.new(a),
+    .returnTy = TypeId.invalid(),
     .declAlignasNames = Vec<u32>.new(a),
     .declAlignasVals = Vec<u32>.new(a),
     .declConstexprNames = Vec<u32>.new(a),
@@ -8623,6 +8778,7 @@ pub fn parseTranslationUnit(
                   },
                   .hasNote = rd.hasNote,
                   .noteLoc = rd.noteLoc,
+                  .detailIdx = rd.detailIdx,
                 })
                 di = di + 1usize
               }

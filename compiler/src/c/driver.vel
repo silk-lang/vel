@@ -455,6 +455,7 @@ fn replayParserDiagnostics(
   a: AllocRef,
   unit: &PreprocessedUnit,
   parseRes: &ParseUnitResult,
+  declSess: &DeclSession,
   policy: &WarningPolicy,
 ) -> Result<Vec<ResolvedDiagnostic>, AllocError> {
   var rawDiags = parseRes.diags.asSlice()
@@ -489,7 +490,7 @@ fn replayParserDiagnostics(
       .group = d.code.defaultGroup(),
       .defaultSeverity = d.code.defaultSeverity(),
       .tokenIndex = tokKey,
-      .detail = ByteBuf.new(a),
+      .detail = try ByteBuf.fromSlice(a, declSess.getDiagDetail(d.detailIdx)),
       .localPragmaOverrides = Vec<PragmaDelta>.new(a),
       .fromSystemHeaderMacro = inSys,
     }
@@ -930,7 +931,7 @@ pub fn runReplayCommand(
         _ = try appendHexU64(&mut stepCachedText, parsed.summaryDigest.high)
         _ = try appendHexU64(&mut stepCachedText, parsed.summaryDigest.low)
         try stepCachedText.push('\n')
-        var pResolved = try replayParserDiagnostics(a, &unit, &parsed, &policy)
+        var pResolved = try replayParserDiagnostics(a, &unit, &parsed, &cachedDeclSession, &policy)
         _ = try appendResolvedCopy(a, &mut stepCachedDiags, pResolved.asSlice())
       }
       uIdx = uIdx + 1
@@ -1039,7 +1040,7 @@ pub fn runReplayCommand(
           _ = try appendHexU64(&mut stepFreshText, freshParsed.summaryDigest.high)
           _ = try appendHexU64(&mut stepFreshText, freshParsed.summaryDigest.low)
           try stepFreshText.push('\n')
-          var fpResolved = try replayParserDiagnostics(a, &freshUnit, &freshParsed, &policy)
+          var fpResolved = try replayParserDiagnostics(a, &freshUnit, &freshParsed, &freshDeclSession, &policy)
           _ = try appendResolvedCopy(a, &mut stepFreshDiags, fpResolved.asSlice())
         }
         fuIdx = fuIdx + 1
@@ -1406,7 +1407,7 @@ fn runPreprocessCommand(
         &session.embedPool,
         &session.idents
       )
-      var pDiags = try replayParserDiagnostics(a, &unit, &parsed, &policy)
+      var pDiags = try replayParserDiagnostics(a, &unit, &parsed, &declSession, &policy)
       if (parsed.errorCount == 0) {
         _ = try CU.checkBodiesAndReconcile(
           a,
@@ -1458,7 +1459,7 @@ fn runPreprocessCommand(
         var fSum = ByteBuf.new(a)
         _ = try appendHexU64(&mut fSum, freshParsed.summaryDigest.high)
         _ = try appendHexU64(&mut fSum, freshParsed.summaryDigest.low)
-        var fpDiags = try replayParserDiagnostics(a, &freshUnit, &freshParsed, &policy)
+        var fpDiags = try replayParserDiagnostics(a, &freshUnit, &freshParsed, &freshDecl, &policy)
         if (freshParsed.errorCount == 0) {
           _ = try CU.checkBodiesAndReconcile(
             a,
@@ -5739,6 +5740,123 @@ test "c.driver --help, -E preprocessing, -fsyntax-only, and invalid option handl
   var synErr = expectOk(runArgs(a, synErrArgs.asSlice(), hostTarget, wdir))
   expectEqual(synErr.status, 1)
   expectTrue(synErr.errors.len() > 0)
+}
+
+// Contract: 6.5.2.2p1-2, 6.8.6.4, 6.5.15p2, 6.8.4.1p1 and 6.8.5p2 are constraints: a call, a `return`
+// and a condition that break them are errors that name the types and point at the operand.
+// Regression: `vel cc` silently accepted a structure for an `int` parameter, result or condition,
+// and any number of arguments.
+// The second file holds what the same checks must let pass.
+test "c.driver arguments, return values and conditions are checked as assignments are" {
+  var a = testAlloc()
+  var td = expectOk(tempDir())
+  var target = SemTarget.forId(TargetId.X8664UnknownLinuxGnu)
+  var badPath = expectOk(path_mod.join(a, td.path(), "bad.c"))
+  _ = expectOk(fs.writeFile(
+    a,
+    badPath.asStr(),
+    "struct T { int x; } t;\n"
+    "typedef struct { int y; } Named;\n"
+    "Named named;\n"
+    "int one(int);\n"
+    "int *ptr(int *, const char *);\n"
+    "int fmt(const char *, ...);\n"
+    "int (*fp)(long long);\n"
+    "void none(void);\n"
+    "int calls(int n) {\n"
+    "  one(t);\n"
+    "  fp(t);\n"
+    "  ptr(0, &n);\n"
+    "  one(named);\n"
+    "  one();\n"
+    "  one(1, 2, n);\n"
+    "  none(1);\n"
+    "  fmt();\n"
+    "  fmt(\"\", none());\n"
+    "  return 0;\n"
+    "}\n"
+    "int ret(void) { return t; }\n"
+    "struct T *retp(void) { return &named; }\n"
+    "void conds(int n) {\n"
+    "  if (t) n++;\n"
+    "  while (named) n++;\n"
+    "  do n++; while (none());\n"
+    "  for (; t;) n++;\n"
+    "  n = t ? 1 : 2;\n"
+    "  n = ({ if (t) n++; n; });\n"
+    "}\n"
+    ))
+  var badArr: [3]str = { "-std=c11", "-fsyntax-only", "bad.c" }
+  var badArgs = makeArgVec(a, badArr[0..3])
+  var bad = expectOk(runArgs(a, badArgs.asSlice(), target, td.path()))
+  expectEqual(bad.status, 1)
+  var expected: [17]str = {
+    ":10:7-10:8: error[C0223]: passing 'struct T' to parameter 1 of incompatible type 'int'",
+    ":11:6-11:7: error[C0223]: passing 'struct T' to parameter 1 of incompatible type 'long long'",
+    ":12:10-12:12: error[C0223]: passing 'int *' to parameter 2 of incompatible type 'const char *'",
+    ":13:7-13:12: error[C0223]: passing 'Named' to parameter 1 of incompatible type 'int'",
+    ":14:7-14:8: error[C0224]: too few arguments in call, expected 1, have 0",
+    ":15:10-15:14: error[C0224]: too many arguments in call, expected 1, have 3",
+    ":16:8-16:9: error[C0224]: too many arguments in call, expected 0, have 1",
+    ":17:7-17:8: error[C0224]: too few arguments in call, expected at least 1, have 0",
+    ":18:11-18:17: error[C0076]: argument has incomplete type 'void'",
+    ":21:24-21:25: error[C0177]: returning 'struct T' from a function with incompatible result type 'int'",
+    ":22:31-22:37: error[C0177]: returning 'Named *' from a function with incompatible result type 'struct T *'",
+    ":24:7-24:8: error[C0168]: condition must have scalar type, not 'struct T'",
+    ":25:10-25:15: error[C0168]: condition must have scalar type, not 'Named'",
+    ":26:18-26:24: error[C0168]: condition must have scalar type, not 'void'",
+    ":27:10-27:11: error[C0168]: condition must have scalar type, not 'struct T'",
+    ":28:7-28:8: error[C0168]: condition must have scalar type, not 'struct T'",
+    ":29:14-29:15: error[C0168]: condition must have scalar type, not 'struct T'",
+  }
+  var text = ByteBuf.new(a)
+  for (var i = 0usize; i < 17; i++) {
+    _ = expectOk(text.pushStr(badPath.asStr()))
+    _ = expectOk(text.pushStr(expected[i]))
+    _ = expectOk(text.push('\n'))
+  }
+  expectStrEqual(bad.errors.asStr(), text.asStr())
+
+  var goodPath = expectOk(path_mod.join(a, td.path(), "good.c"))
+  _ = expectOk(fs.writeFile(
+    a,
+    goodPath.asStr(),
+    "typedef union { const struct A *a; const struct B *b; } either __attribute__((transparent_union));\n"
+    "struct A { int x; };\n"
+    "struct B { int y; };\n"
+    "int pick(either);\n"
+    "int old();\n"
+    "int kr(a, s) int a; char *s; { return a + (s != 0); }\n"
+    "int fmt(const char *, ...);\n"
+    "int opt(_Bool, const int *restrict, const void *, int (*)(void), double);\n"
+    "int nine(void) { return 9; }\n"
+    "void none(void);\n"
+    "void nothing(void) { return none(); }\n"
+    "_Bool some(struct A *p) { return p; }\n"
+    "const char *text(char *p) { return p; }\n"
+    "struct A same(const struct A *p) { return *p; }\n"
+    "int *null(void) { return 0; }\n"
+    "int good(struct A *a, struct B *b, char *p, int n) {\n"
+    "  int v[3] = { 1, 2, 3 };\n"
+    "  int (*call)(const char *, ...) = fmt;\n"
+    "  old(1, *a, p);\n"
+    "  kr();\n"
+    "  pick(a) + pick(b);\n"
+    "  opt(p, v, a, nine, 'x');\n"
+    "  opt(1, (void *)0, p, &nine, n);\n"
+    "  (*call)(\"\", *a, 1.5, v);\n"
+    "  if (p) n++;\n"
+    "  while (nine) break;\n"
+    "  do n--; while (1.5 - n > 0);\n"
+    "  for (; v;) break;\n"
+    "  return p ? n : 1;\n"
+    "}\n"
+    ))
+  var goodArr: [3]str = { "-std=gnu17", "-fsyntax-only", "good.c" }
+  var goodArgs = makeArgVec(a, goodArr[0..3])
+  var good = expectOk(runArgs(a, goodArgs.asSlice(), target, td.path()))
+  expectStrEqual(good.errors.asStr(), "")
+  expectEqual(good.status, 0)
 }
 
 test "c.driver end-to-end multi-TU direct -O0, LLVM -O2, -c object, warm no-op cache, and host execution" {

@@ -1,0 +1,202 @@
+//! C spelling of types for diagnostics and debug information.
+import c.ident { IdentTable }
+import c.scope { DeclKind, ScopeTable }
+import c.type { ArrayKind, Quals, ScalarKind, TagKind, TypeArena, TypeId, TypeKind, isVectorRecord }
+import std.collections.bytes { ByteBuf }
+import std.mem.layout { AllocError }
+
+/// The C name of a scalar type, for debug information and diagnostics.
+pub fn scalarName(kind: ScalarKind) -> str<'static> {
+  match kind {
+    ScalarKind.Void => { return "void" },
+    ScalarKind.Bool => { return "_Bool" },
+    ScalarKind.Char => { return "char" },
+    ScalarKind.SignedChar => { return "signed char" },
+    ScalarKind.UnsignedChar => { return "unsigned char" },
+    ScalarKind.Short => { return "short" },
+    ScalarKind.UnsignedShort => { return "unsigned short" },
+    ScalarKind.Int => { return "int" },
+    ScalarKind.UnsignedInt => { return "unsigned int" },
+    ScalarKind.Long => { return "long" },
+    ScalarKind.UnsignedLong => { return "unsigned long" },
+    ScalarKind.LongLong => { return "long long" },
+    ScalarKind.UnsignedLongLong => { return "unsigned long long" },
+    ScalarKind.Int128 => { return "__int128" },
+    ScalarKind.UnsignedInt128 => { return "unsigned __int128" },
+    ScalarKind.Float => { return "float" },
+    ScalarKind.Double => { return "double" },
+    ScalarKind.LongDouble => { return "long double" },
+    ScalarKind.NullPtrT => { return "nullptr_t" },
+    ScalarKind.ComplexFloat => { return "complex float" },
+    ScalarKind.ComplexDouble => { return "complex double" },
+    ScalarKind.ComplexLongDouble => { return "complex long double" },
+    ScalarKind.Decimal32 => { return "_Decimal32" },
+    ScalarKind.Decimal64 => { return "_Decimal64" },
+    ScalarKind.Decimal128 => { return "_Decimal128" },
+    ScalarKind.Decimal64x => { return "_Decimal64x" },
+    ScalarKind.Decimal128x => { return "_Decimal128x" },
+    ScalarKind.Float16 => { return "_Float16" },
+    ScalarKind.Float32 => { return "_Float32" },
+    ScalarKind.Float64 => { return "_Float64" },
+    ScalarKind.Float128 => { return "_Float128" },
+    ScalarKind.Float32x => { return "_Float32x" },
+    ScalarKind.Float64x => { return "_Float64x" },
+    ScalarKind.Float128x => { return "_Float128x" },
+    ScalarKind.ImaginaryFloat => { return "float _Imaginary" },
+    ScalarKind.ImaginaryDouble => { return "double _Imaginary" },
+    ScalarKind.ImaginaryLongDouble => { return "long double _Imaginary" },
+    ScalarKind.ImaginaryFloat16 => { return "_Float16 _Imaginary" },
+    ScalarKind.ImaginaryFloat32 => { return "_Float32 _Imaginary" },
+    ScalarKind.ImaginaryFloat64 => { return "_Float64 _Imaginary" },
+    ScalarKind.ImaginaryFloat128 => { return "_Float128 _Imaginary" },
+    ScalarKind.ImaginaryFloat32x => { return "_Float32x _Imaginary" },
+    ScalarKind.ImaginaryFloat64x => { return "_Float64x _Imaginary" },
+    ScalarKind.ImaginaryFloat128x => { return "_Float128x _Imaginary" },
+    ScalarKind.ComplexFloat16 => { return "complex _Float16" },
+    ScalarKind.ComplexFloat32 => { return "complex _Float32" },
+    ScalarKind.ComplexFloat64 => { return "complex _Float64" },
+    ScalarKind.ComplexFloat128 => { return "complex _Float128" },
+    ScalarKind.ComplexFloat32x => { return "complex _Float32x" },
+    ScalarKind.ComplexFloat64x => { return "complex _Float64x" },
+    ScalarKind.ComplexFloat128x => { return "complex _Float128x" },
+  }
+}
+
+fn pushBeforeName(out: &mut ByteBuf, types: &TypeArena, scope: &ScopeTable, idents: &IdentTable, ty: TypeId) -> Result<bool, AllocError>
+fn pushAfterName(out: &mut ByteBuf, types: &TypeArena, scope: &ScopeTable, idents: &IdentTable, ty: TypeId) -> Result<bool, AllocError>
+
+/// Appends `ty` to `out` as C spells it without a declared name, such as `const char *` or
+/// `int (*)(void *, unsigned long)`. Typedefs are resolved, except that a typedef stands for a tag
+/// that has no name of its own.
+pub fn pushTypeName(out: &mut ByteBuf, types: &TypeArena, scope: &ScopeTable, idents: &IdentTable, ty: TypeId) -> Result<bool, AllocError> {
+  try pushBeforeName(&mut *out, types, scope, idents, ty)
+  return pushAfterName(&mut *out, types, scope, idents, ty)
+}
+
+// Array and function declarators bind tighter than `*`, so a pointer to one needs parentheses.
+fn needsParens(types: &TypeArena, pointee: TypeId) -> bool {
+  const kind = types.node(types.desugarTypedef(pointee)).kind
+  return kind == TypeKind.Array || kind == TypeKind.Function
+}
+
+fn pushQuals(out: &mut ByteBuf, quals: Quals) -> Result<bool, AllocError> {
+  var separate = false
+  if (quals.isConst()) {
+    try out.pushStr("const")
+    separate = true
+  }
+  if (quals.isVolatile()) {
+    try out.pushStr(separate ? " volatile" : "volatile")
+    separate = true
+  }
+  if (quals.isRestrict()) {
+    try out.pushStr(separate ? " restrict" : "restrict")
+  }
+  return .Ok(true)
+}
+
+fn pushTagName(out: &mut ByteBuf, types: &TypeArena, scope: &ScopeTable, idents: &IdentTable, ty: TypeId) -> Result<bool, AllocError> {
+  const rec = types.tagRecord(types.node(ty).tag)
+  if (isVectorRecord(rec)) {
+    const lanes = types.node(rec.fields.asSlice()[0].ty)
+    try out.pushStr("vector of ")
+    try out.pushU64(lanes.arrayLen)
+    try out.push(' ')
+    return pushTypeName(&mut *out, types, scope, idents, lanes.inner)
+  }
+  const name = rec.identity.tagName.asBytes()
+  if (name.len == 0) {
+    const decls = scope.decls.asSlice()
+    for (var i = 0usize; i < decls.len; i++) {
+      if (decls[i].kind == DeclKind.Typedef && types.desugarTypedef(TypeId { .index = decls[i].typeId }).equals(ty)) {
+        return out.pushBytes(idents.spelling(decls[i].name))
+      }
+    }
+  }
+  try out.pushStr(match rec.kind {
+    TagKind.Struct => "struct ",
+    TagKind.Union => "union ",
+    TagKind.Enum => "enum ",
+  })
+  if (name.len == 0) { return out.pushStr("<unnamed>") }
+  return out.pushBytes(name)
+}
+
+// The part of a declaration before the declared name.
+fn pushBeforeName(out: &mut ByteBuf, types: &TypeArena, scope: &ScopeTable, idents: &IdentTable, ty: TypeId) -> Result<bool, AllocError> {
+  const id = types.desugarTypedef(ty)
+  const n = types.node(id)
+  match n.kind {
+    TypeKind.Scalar => { return out.pushStr(scalarName(n.scalar)) },
+    TypeKind.BitInt => {
+      try out.pushStr(n.bitIntSigned ? "_BitInt(" : "unsigned _BitInt(")
+      try out.pushU64(@cast<u64>(n.bitIntWidth))
+      return out.push(')')
+    },
+    TypeKind.Tag => { return pushTagName(&mut *out, types, scope, idents, id) },
+    TypeKind.Pointer => {
+      try pushBeforeName(&mut *out, types, scope, idents, n.inner)
+      if (needsParens(types, n.inner)) { return out.pushStr(" (*") }
+      const afterStar = out.asBytes()[out.len() - 1] == '*'
+      return out.pushStr(afterStar ? "*" : " *")
+    },
+    TypeKind.Array => { return pushBeforeName(&mut *out, types, scope, idents, n.inner) },
+    TypeKind.Function => { return pushBeforeName(&mut *out, types, scope, idents, n.inner) },
+    TypeKind.Qualified => {
+      // The qualifiers of a pointer follow its `*`. All others lead.
+      if (types.node(types.desugarTypedef(n.inner)).kind == TypeKind.Pointer) {
+        try pushBeforeName(&mut *out, types, scope, idents, n.inner)
+        return pushQuals(&mut *out, n.quals)
+      }
+      try pushQuals(&mut *out, n.quals)
+      try out.push(' ')
+      return pushBeforeName(&mut *out, types, scope, idents, n.inner)
+    },
+    TypeKind.Atomic => {
+      try out.pushStr("_Atomic(")
+      try pushTypeName(&mut *out, types, scope, idents, n.inner)
+      return out.push(')')
+    },
+    TypeKind.Typedef => { return .Ok(true) },
+  }
+}
+
+// The part of a declaration after the declared name.
+fn pushAfterName(out: &mut ByteBuf, types: &TypeArena, scope: &ScopeTable, idents: &IdentTable, ty: TypeId) -> Result<bool, AllocError> {
+  const n = types.node(types.desugarTypedef(ty))
+  match n.kind {
+    TypeKind.Pointer => {
+      if (needsParens(types, n.inner)) { try out.push(')') }
+      return pushAfterName(&mut *out, types, scope, idents, n.inner)
+    },
+    TypeKind.Array => {
+      try out.push('[')
+      if (n.arrayKind == ArrayKind.Constant) {
+        try out.pushU64(n.arrayLen)
+      } else if (n.arrayKind != ArrayKind.Incomplete) {
+        try out.push('*')
+      }
+      try out.push(']')
+      return pushAfterName(&mut *out, types, scope, idents, n.inner)
+    },
+    TypeKind.Function => {
+      try out.push('(')
+      if (n.hasPrototype) {
+        const params = n.params.asSlice()
+        for (var i = 0usize; i < params.len; i++) {
+          if (i > 0) { try out.pushStr(", ") }
+          try pushTypeName(&mut *out, types, scope, idents, params[i])
+        }
+        if (n.isVariadic) {
+          try out.pushStr(params.len > 0 ? ", ..." : "...")
+        } else if (params.len == 0) {
+          try out.pushStr("void")
+        }
+      }
+      try out.push(')')
+      return pushAfterName(&mut *out, types, scope, idents, n.inner)
+    },
+    TypeKind.Qualified => { return pushAfterName(&mut *out, types, scope, idents, n.inner) },
+    _ => { return .Ok(true) },
+  }
+}

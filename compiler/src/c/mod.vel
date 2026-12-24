@@ -48,6 +48,7 @@ pub import c.target_link
 pub import c.token
 pub import c.token_stream
 pub import c.type
+pub import c.type_name
 pub import c.typed_tree
 pub import c.uax31
 
