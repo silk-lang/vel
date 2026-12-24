@@ -79,10 +79,11 @@ Multi-module compile-time schema + zero-allocation reflection JSON serializer/de
 ./build/release/vel --root examples/json_schema --cache-dir /tmp/vel-json-cache -O2 -o /tmp/vel-json examples/json_schema/main.vel && /tmp/vel-json
 ```
 
-### 8. [`state_machine/`](state_machine/main.vel) (`protocol.vel`, `main.vel`) (`std.machine`)
-Multi-module compile-time validated O(1) finite state machine:
-- `machine.builder<ConnState, ConnEvent>("tcp") |> machine.initial(.Closed) |> machine.on(...) |> machine.build()` verified for duplicate transitions at compile time (`protocol.vel`)
-- Runtime `machine.step`, `machine.canStep`, `.rodata` `machine.stateName` / `machine.eventName`, and `MachineError.InvalidTransition` handling (`main.vel`)
+### 8. [`state_machine/`](state_machine/main.vel) (`protocol.vel`, `main.vel`, `checkpoint.vel`) (`std.machine`)
+A server connection as a statechart:
+- `machine.define` with nested states, state data, timers and tasks, checked at compile time (`protocol.vel`)
+- `start`, `can`, `send`, `advance` and `nextAction`, then the diagram in Mermaid (`main.vel`)
+- Saving a connection in the middle of its handshake and continuing it with `std.machine.store` (`checkpoint.vel`)
 
 ```sh
 ./build/release/vel --root examples/state_machine --cache-dir /tmp/vel-fsm-cache -O2 -o /tmp/vel-fsm examples/state_machine/main.vel && /tmp/vel-fsm

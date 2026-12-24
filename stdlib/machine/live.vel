@@ -1,0 +1,193 @@
+// Machines on the fiber runtime (`std.machine.live`).
+//
+// The chart says which tasks to run. `play` runs them: each becomes a fiber that calls one
+// `effect fn` and sends what comes back to the machine. A task that belongs to a state is
+// interrupted when the state is left, cleanup included, before the machine goes on.
+//
+// ```vel
+// effect fn office(job: Job) -> Option<Input> ? Runtime {
+//   match job {
+//     .Charge(amount) => { return .Some(run charge(amount)) },
+//     .Notify(text) => { run notify(text) },
+//   }
+//   return .None
+// }
+//
+// const inbox = try Inbox<Input>.new(a, 64)
+// var shop = SHOP.start(a, {})
+// run live.play(&mut shop, &inbox, office)
+// ```
+//
+// Time comes from the runtime, so tests on a `LocalScheduler` control it with `advanceMs`.
+import std.collections.vec { Vec }
+import std.machine { Actor }
+import std.mem.allocator { AllocRef }
+import std.runtime {
+  currentRuntimeRef, Fiber, forkLocalVoid, NoErr, Queue, Runtime, RuntimeError, RuntimeRef, Unit
+}
+
+pub enum Mail<E> {
+  Event(E),
+  /// A task is over. `id` is 0 when it does not belong to a state.
+  Finished { id: u64, event: Option<E> },
+}
+
+/// Where a machine that is being played receives its events. Clones share one queue, so any fiber
+/// can hold one.
+pub owned struct Inbox<E> {
+  pub mail: Queue<Mail<E>>,
+}
+
+impl<E> Inbox<E> {
+  pub fn new(a: AllocRef, capacity: usize) -> Result<Self, RuntimeError> {
+    return .Ok({ .mail = try Queue<Mail<E>>.new(a, capacity) })
+  }
+
+  pub fn clone(self: &Self) -> Self { return { .mail = self.mail.clone() } }
+
+  /// Waits while the inbox is full.
+  pub effect fn send(self: &Self, event: E) -> Result<bool, RuntimeError> ? Runtime {
+    return run self.mail.offer(.Event(event))
+  }
+
+  /// No more events. `play` handles what is already there and returns.
+  pub fn close(self: &Self) { self.mail.close() }
+}
+
+pub owned struct Running {
+  pub id: u64,
+  pub fiber: Fiber<Unit, NoErr>,
+}
+
+/// The fibers of one machine. Whatever still runs when it goes away is interrupted.
+pub owned struct Crew {
+  pub runtime: RuntimeRef,
+  pub fibers: Vec<Running>,
+}
+
+impl Crew {
+  /// Takes the fiber of a state's task out.
+  pub fn remove(self: &mut Self, id: u64) -> Option<Running> {
+    for (var i = 0usize; i < self.fibers.len(); i++) {
+      if (self.fibers.asSlice()[i].id == id) { return self.fibers.remove(i) }
+    }
+    return .None
+  }
+
+  /// Forgets the fibers that are done.
+  pub fn sweep(self: &mut Self) {
+    for (var i = self.fibers.len(); i > 0; i--) {
+      if (self.fibers.asSlice()[i - 1].fiber.isDone()) { _ = self.fibers.remove(i - 1) }
+    }
+  }
+}
+
+impl Drop for Crew {
+  fn drop(self: &mut Self) {
+    for (var i = 0usize; i < self.fibers.len(); i++) {
+      const fiber = &self.fibers.asSlice()[i].fiber
+      if (!fiber.isDone()) { self.runtime.interruptRaw(fiber.id().id) }
+    }
+  }
+}
+
+pub effect fn perform<E, T>(work: *effect fn(T) -> Option<E> ? Runtime, task: T, id: u64, inbox: Inbox<E>) ? Runtime {
+  const event = run work(task)
+  // A closed inbox has nobody left to tell.
+  _ = run inbox.mail.offer(.Finished { .id = id, .event = event })
+}
+
+/// Runs a machine until it is done, fails or is stopped, or until its inbox is closed. The actor
+/// stays with the caller, who can read, save or play it again afterwards.
+///
+/// Tasks from `perform` always finish, also after the machine does. Tasks from `invoke` end with
+/// their state.
+pub effect fn play<S, E, C, T>(
+  actor: &mut Actor<S, E, C, T>,
+  inbox: &Inbox<E>,
+  work: *effect fn(T) -> Option<E> ? Runtime,
+) ? Runtime {
+  var crew: Crew = {
+    .runtime = run currentRuntimeRef(), .fibers = Vec<Running>.new(Runtime.allocator())
+  }
+  const began = Runtime.nowMs()
+  const clock = actor.clock()
+  while (true) {
+    actor.advanceTo(clock + (Runtime.nowMs() - began) * 1000000)
+    while (true) {
+      match actor.nextAction() {
+        .Some(action) => {
+          match action {
+            .Stop(id) => {
+              match crew.remove(id) { .Some(task) => { _ = run task.fiber.interrupt() }, .None => {} }
+            },
+            .Start { id, task } => {
+              var a = Runtime.allocator()
+              const fiber = run forkLocalVoid(Effect.alloc(&mut a, perform<E, T>(work, task, id, inbox.clone())))
+              _ = crew.fibers.push({ .id = id, .fiber = fiber })
+            },
+            .Perform(task) => {
+              var a = Runtime.allocator()
+              const fiber = run forkLocalVoid(Effect.alloc(&mut a, perform<E, T>(work, task, 0, inbox.clone())))
+              _ = crew.fibers.push({ .id = 0, .fiber = fiber })
+            },
+          }
+        },
+        .None => { break },
+      }
+    }
+    crew.sweep()
+    const isRunning = match actor.status() { .Running => true, _ => false }
+    if (!isRunning) { break }
+    var next: Option<Mail<E>> = .None
+    match actor.nextDeadline() {
+      .Some(at) => {
+        const due = began + (at - clock + 999999) / 1000000
+        const now = Runtime.nowMs()
+        match run inbox.mail.takeFor(due > now ? due - now : 0) {
+          .Ok(mail) => { next = mail },
+          .Err(_) => { break },
+        }
+      },
+      .None => {
+        match run inbox.mail.take() {
+          .Ok(mail) => { next = .Some(mail) },
+          .Err(_) => { break },
+        }
+      },
+    }
+    actor.advanceTo(clock + (Runtime.nowMs() - began) * 1000000)
+    match next {
+      .Some(mail) => {
+        match mail {
+          .Event(event) => { _ = actor.send(event) },
+          .Finished { id, event } => {
+            match event {
+              .Some(e) => { _ = id == 0 ? actor.send(e) : actor.complete(id, e) },
+              .None => {},
+            }
+          },
+        }
+      },
+      .None => {},
+    }
+  }
+  // Results nobody waits for any more must not block the tasks that report them.
+  while (true) {
+    crew.sweep()
+    var left = 0
+    for (var i = 0usize; i < crew.fibers.len(); i++) {
+      if (crew.fibers.asSlice()[i].id == 0) { left++ }
+    }
+    if (left == 0) { break }
+    match run inbox.mail.take() { .Ok(_) => {}, .Err(_) => { break } }
+  }
+  while (true) {
+    match crew.fibers.pop() {
+      .Some(task) => {
+        if (task.id == 0) { _ = run task.fiber.await() } else { _ = run task.fiber.interrupt() }
+      },
+      .None => { break },
+    }
+  }
+}
