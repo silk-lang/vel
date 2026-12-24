@@ -79,11 +79,12 @@ Multi-module compile-time schema + zero-allocation reflection JSON serializer/de
 ./build/release/vel --root examples/json_schema --cache-dir /tmp/vel-json-cache -O2 -o /tmp/vel-json examples/json_schema/main.vel && /tmp/vel-json
 ```
 
-### 8. [`state_machine/`](state_machine/main.vel) (`protocol.vel`, `main.vel`, `checkpoint.vel`) (`std.machine`)
+### 8. [`state_machine/`](state_machine/main.vel) (`protocol.vel`, `main.vel`, `checkpoint.vel`, `actors.vel`) (`std.machine`)
 A server connection as a statechart:
 - `machine.define` with nested states, state data, timers and tasks, checked at compile time (`protocol.vel`)
 - `start`, `can`, `send`, `advance` and `nextAction`, then the diagram in Mermaid (`main.vel`)
 - Saving a connection in the middle of its handshake and continuing it with `std.machine.store` (`checkpoint.vel`)
+- A machine that spawns others, hears from them and draws the run as a sequence diagram (`actors.vel`)
 
 ```sh
 ./build/release/vel --root examples/state_machine --cache-dir /tmp/vel-fsm-cache -O2 -o /tmp/vel-fsm examples/state_machine/main.vel && /tmp/vel-fsm

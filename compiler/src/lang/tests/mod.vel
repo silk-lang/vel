@@ -1188,3 +1188,20 @@ test "ModuleCases velLspAtIntrinsicCompletionAndTokens" {
   expectTrue(sawAlias)
   expectFalse(sawFalseFieldLocal)
 }
+
+enum LiteralMark { Off, On(u32) }
+enum LiteralStep { Wait, Take([]const LiteralMark) }
+struct LiteralPart<T> { value: T, mark: LiteralMark, steps: []const LiteralStep }
+
+fn literalSum<A, T>(first: A, second: T, part: LiteralPart<T>, marks: []const LiteralMark) -> u32 {
+  var sum = match part.mark { .Off => 1u32, .On(n) => n }
+  for (var i = 0usize; i < marks.len; i++) { sum += match marks[i] { .Off => 10u32, .On(n) => n } }
+  for (var i = 0usize; i < part.steps.len; i++) {
+    match part.steps[i] { .Take(all) => { sum += @cast<u32>(all.len) * 100 }, .Wait => {} }
+  }
+  return Type.same<T, u8>() ? sum : 0
+}
+
+test "literals take the parameter types that earlier arguments of a generic call settle" {
+  expectEqual(literalSum(true, 7u8, { .value = 1, .mark = {}, .steps = { .Take({ .On(1), .Off }), .Wait } }, { .Off, .On(5) }), 216u32)
+}

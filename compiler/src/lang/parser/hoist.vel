@@ -292,7 +292,8 @@ pub fn captureClosure(
     // A function body has no tail expression; the arm of a match does.
     try glue(p, "match true { _ =>", first, false, &mut toks, idents)
   }
-  const voidArm = !returns && opened > 0 && !block
+  // What the last expression of an arm yields is thrown away, as at the end of a function.
+  const voidArm = !returns && opened > 0
   if (voidArm) { try glue(p, "{", first, false, &mut toks, idents) }
   if (block) {
     _ = try C.captureBalancedGroup(p, false, Tok.TK_LBRACE, Tok.TK_RBRACE, &mut toks, &mut arena, chunkPool, embedPool, idents)
@@ -302,7 +303,12 @@ pub fn captureClosure(
   }
   const last = toks.asSlice()[toks.len() - 1]
   const span = Span.merge(startSpan, Span.fromToken(last))
-  if (voidArm) { try glue(p, "}", last, true, &mut toks, idents) }
+  if (voidArm) {
+    // The `return` has to be a statement of its own.
+    var below = last
+    below.endLine++
+    try glue(p, "return }", below, true, &mut toks, idents)
+  }
   if (valueBlock) { try glue(p, "}", last, true, &mut toks, idents) }
   for (var i = 0; i < opened; i++) {
     try glue(p, returns ? ", _ => @unreachable() }" : ", _ => {} }", last, true, &mut toks, idents)

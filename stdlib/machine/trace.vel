@@ -64,6 +64,8 @@ impl Trace {
     var out = ByteBuf.new(self.alloc)
     for (var i = 0usize; i < self.entries.len(); i++) {
       const seen = &self.entries.asSlice()[i]
+      // That the machine as a whole is entered goes without saying.
+      if (match seen.what { .Entered | .Left => self.isRoot(seen), _ => false }) { continue }
       try writeDuration(&mut out, { .ns = seen.at })
       try out.pushStr("  ")
       try self.nameOf(&mut out, seen.actor)

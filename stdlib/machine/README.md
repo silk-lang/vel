@@ -47,7 +47,7 @@ fn main() -> i32 {
 
 States, events and tasks are ordinary enums, so the names in a chart are checked and `match` works on all of them. A state holds the data that only makes sense while it is active, here the attempt. The context holds the rest. States, events and tasks must be Copy. The context can be anything.
 
-`Context` and `Task` can be left out: `machine.define<State, Event>({ ... })`.
+`Context` and `Task` can be left out: `machine.define<State, Event>({ ... })`. A fifth type says what the machine [emits](#emitted-events).
 
 ## Transitions
 
@@ -58,6 +58,7 @@ A function gets the running machine `m`. It can change `m.context`, and returns 
 | Result | Meaning |
 | --- | --- |
 | `.To(state)` | Leave the current state and enter this one, even when it is the same state again |
+| `.ToAll({ a, b })` | Enter several states at once, each in a region of its own. Whether they can be active together is checked when the program compiles |
 | `.Stay` | Handled, nothing moves |
 | `.Update(state)` | Replace the data of an active state. Its timers and task go on |
 | `.Reject(why)` | Refuse the event. `send` returns `.Rejected(why)` |
@@ -109,7 +110,97 @@ const inbox = expectOk(Inbox<Event>.new(a, 16))
 run play(&mut order, &inbox, work)
 ```
 
-Any fiber can `run inbox.send(event)` on a clone of the inbox. `play` returns when the machine is done or the inbox is closed. The runtime keeps the time, so a test on `LocalScheduler` runs thirty seconds at once.
+When actors have tasks of other types, or when something else should hear what is emitted or recorded, use `playAll`:
+
+```vel
+const workers: [2]Worker = { live.worker(work), live.worker(carry) }
+run playAll(&mut folder, &inbox, { .workers = &workers, .news = .Some(news.clone()) })
+```
+
+Any fiber can `run inbox.send(event)` on a clone of the inbox, or `run inbox.sendTo(ref, event)` for a spawned actor. `play` returns when the machine is done or the inbox is closed. The runtime keeps the time, so a test on `LocalScheduler` runs thirty seconds at once.
+
+## Actors
+
+A machine can start other machines. They belong to it, stop with it and handle one event at a time. `.actors` names the tasks that are done this way, so the rest of the chart asks for them like for any other work:
+
+```vel
+enum Step { Sending(u32), Sent }
+enum Sign { Chunk(u32), Finish }
+enum Progress { Bytes(u32) }
+struct File { id: u32 }
+
+const UPLOAD = machine.define<Step, Sign, File, None, Progress>({
+  .id = "upload",
+  .initial = .Sending(1),
+  .states = {
+    .Sending(part) = {
+      .on = {
+        .Chunk(size) = |m| {
+          m.emit(.Bytes(size))
+          return .To(.Sending(part + 1))
+        },
+        .Finish = .To(.Sent),
+      },
+    },
+    .Sent = { .final = true },
+  },
+})
+
+enum Phase { Ready, Syncing }
+enum Change { Add(u32), Moved(u32), Arrived(u32), Sync }
+enum Job { Upload(u32) }
+struct Folder { bytes: u32, files: u32 }
+
+const FOLDER = machine.define<Phase, Change, Folder, Job>({
+  .id = "folder",
+  .actors = {
+    .Upload(id) = |m| {
+      m.spawn(&UPLOAD, { .id = id }, {
+        .name = "upload",
+        .emit = |up, news| match news { .Bytes(n) => .Some(.Moved(n)) },
+        .done = |up| .Arrived(up.context.id),
+      })
+    },
+  },
+  .on = {
+    .Moved(n) = |m| { m.context.bytes += n },
+    .Arrived(id) = |m| { m.context.files++ },
+  },
+  .states = {
+    .Ready = { .on = { .Add(id) = |m| { m.perform(.Upload(id)) }, .Sync = .To(.Syncing) } },
+    .Syncing = { .invoke = |m| .Upload(1) },
+  },
+})
+```
+
+`m.perform(.Upload(7))` starts an actor that lives as long as the machine. As the `.invoke` of a state it stops when the state is left. The functions behind the context turn what the actor does into events of its parent: `.emit` what it tells, `.done` its end, `.failed` a failure. A failure nobody asked for fails the parent too.
+
+`spawn` returns a `Ref`, a small value that can be kept in a context and sent in an event:
+
+- `m.sendTo(ref, event)` queues an event for that actor. It is false when the actor is gone.
+- `m.find<Sign>("upload")` looks up a running actor by its name, wherever it is in the tree. A name can be used by one actor at a time.
+- `m.ref()` is the machine itself. Send it along to get an answer.
+- `m.actor(&UPLOAD, ref)` reads a child, and `m.dismiss(ref)` stops it.
+
+All actors of a tree share one clock. `advance`, `nextDeadline`, `store.save` and `explore.walk` cover them without further code. `spawn` also works outside `.actors`, but an actor that `.actors` does not list cannot be saved, because nothing says how to bring it back.
+
+## Emitted events
+
+`m.emit(value)` tells whoever listens. For a spawned actor that is its parent, through `.emit`, or directly when both use one type. For the first actor it comes out of `nextAction` as `.Emit(value)`.
+
+## Watching
+
+`inspect` starts a record of everything that happens in an actor and in those it spawned. Without it nothing is recorded and nothing is slower.
+
+```vel
+folder.inspect()
+folder.send(.Add(7))
+var log = Trace.new(a)
+_ = try log.follow(&mut folder)
+const picture = try log.mermaid()
+```
+
+`log.mermaid()` is a sequence diagram for Markdown, with a column for every actor. `log.text()` has one line for every entry, such as `30s  upload  enters Sent`. `folder.nextSeen()` hands out the entries themselves.
 
 ## Graphs
 
@@ -120,7 +211,7 @@ Any fiber can `run inbox.send(event)` on a clone of the inbox. `play` returns wh
 - `graph.model(a, &CHECKOUT)` and `graph.modelOf(a, &order)`: the names, labels and edges, to draw something else.
 - `xstate.json(a, &CHECKOUT)` from `std.machine.xstate`: a config for XState 6 and the Stately editor. Conditions, functions and tasks appear in it by name.
 
-An edge that a function may or may not take is marked as conditional.
+An edge that a function may or may not take is marked as conditional. Labels also name the tasks a transition performs, the actors it spawns and the events it emits or sends.
 
 ## Exploring
 
@@ -138,7 +229,7 @@ if let .Some(index) = walk.to(.Declined) {
 
 ## Saving
 
-`store.save(&order, a, &mut bytes)` writes an actor with its timers and running tasks, and `store.load(a, &CHECKOUT, bytes)` continues it. No entry function runs again, and tasks that were running are asked for again under the same id. Take every `nextAction` before saving.
+`store.save(&order, a, &mut bytes)` writes an actor with its timers, its running tasks and the actors it spawned, and `store.load(a, &CHECKOUT, bytes)` continues it. No entry function runs again, and tasks that were running are asked for again under the same id. Take every `nextAction` before saving.
 
 A chart has a `.version`. After raising it, read an old save with the old types and choose where to go on:
 

@@ -2087,58 +2087,6 @@ fn literalArgType(
   return .Ok(argIdx < params.sigTypes.len() ? params.sigTypes.asSlice()[argIdx] : TypeId.invalid())
 }
 
-fn parseGenericCallParenArgs(
-  p: &mut Parser,
-  templateIdx: u32,
-  errSpan: Span,
-  patTypes: &[TypeId],
-  tvarSlice: &[TypeId],
-  bound: &mut Vec<TypeId>,
-  argExprIds: &mut Vec<u32>,
-  literalArgIndices: &mut Vec<usize>,
-  hasConflict: &mut bool,
-  endSpanOut: &mut Span,
-  session: &mut DeclSession,
-  chunkPool: &ChunkPool,
-  embedPool: &EmbedPool,
-  idents: &IdentTable,
-) -> Result<bool, AllocError> {
-  const savedNoStruct = p.noStructLit
-  p.noStructLit = false
-  if (!isPunct(try C.peek(p, chunkPool, embedPool, idents), Tok.TK_RPAREN)) {
-    while (true) {
-      const argIdx = argExprIds.len()
-      const savedExp = p.expectedExprTy
-      const savedClos = p.hasExpectedClosureSig
-      if (argIdx < patTypes.len) {
-        _ = try setExpectedClosureFromPattern(p, patTypes[argIdx], tvarSlice, bound.asSlice(), session)
-        if (!p.expectedExprTy.isValid() && !p.hasExpectedClosureSig) {
-          p.expectedExprTy = try literalArgType(p, templateIdx, argIdx, patTypes, tvarSlice, bound.asSlice(), errSpan, session, chunkPool, embedPool, idents)
-        }
-      } else {
-        p.expectedExprTy = TypeId.invalid()
-        p.hasExpectedClosureSig = false
-        _ = replace(&mut p.expectedClosureParamTys, Vec<TypeId>.new(p.alloc))
-        p.expectedClosureRetTy = TypeId.invalid()
-      }
-      const aId = try Parser.parseAssignExpr(p, session, chunkPool, embedPool, idents)
-      p.expectedExprTy = savedExp
-      p.hasExpectedClosureSig = savedClos
-      _ = replace(&mut p.expectedClosureParamTys, Vec<TypeId>.new(p.alloc))
-      p.expectedClosureRetTy = TypeId.invalid()
-      try argExprIds.push(aId)
-      _ = try unifyGenericCallArgExpr(p, aId, argIdx, patTypes, tvarSlice, bound, literalArgIndices, hasConflict, session)
-      if (optIsNone(try C.eatPunct(p, Tok.TK_COMMA, chunkPool, embedPool, idents))) {
-        break
-      }
-    }
-  }
-  p.noStructLit = savedNoStruct
-  const rp = try C.expectPunct(p, Tok.TK_RPAREN, chunkPool, embedPool, idents)
-  *endSpanOut = Span.fromToken(rp)
-  return .Ok(true)
-}
-
 fn resolveDeferredLiteralGenericArgs(
   p: &Parser,
   literalArgIndices: &[usize],
@@ -2169,6 +2117,64 @@ fn resolveDeferredLiteralGenericArgs(
     }
     ii = ii + 1usize
   }
+}
+
+fn parseGenericCallParenArgs(
+  p: &mut Parser,
+  templateIdx: u32,
+  errSpan: Span,
+  patTypes: &[TypeId],
+  tvarSlice: &[TypeId],
+  bound: &mut Vec<TypeId>,
+  argExprIds: &mut Vec<u32>,
+  literalArgIndices: &mut Vec<usize>,
+  hasConflict: &mut bool,
+  endSpanOut: &mut Span,
+  session: &mut DeclSession,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<bool, AllocError> {
+  const savedNoStruct = p.noStructLit
+  p.noStructLit = false
+  if (!isPunct(try C.peek(p, chunkPool, embedPool, idents), Tok.TK_RPAREN)) {
+    while (true) {
+      const argIdx = argExprIds.len()
+      const savedExp = p.expectedExprTy
+      const savedClos = p.hasExpectedClosureSig
+      if (argIdx < patTypes.len) {
+        _ = try setExpectedClosureFromPattern(p, patTypes[argIdx], tvarSlice, bound.asSlice(), session)
+        if (!p.expectedExprTy.isValid() && !p.hasExpectedClosureSig) {
+          if (isPunct(try C.peek(p, chunkPool, embedPool, idents), Tok.TK_LBRACE)) {
+            // Its type cannot wait for later arguments, so numbers before it get their own.
+            resolveDeferredLiteralGenericArgs(
+              p, literalArgIndices.asSlice(), argExprIds.asSlice(), patTypes, tvarSlice, bound, hasConflict, session
+            )
+          }
+          p.expectedExprTy = try literalArgType(p, templateIdx, argIdx, patTypes, tvarSlice, bound.asSlice(), errSpan, session, chunkPool, embedPool, idents)
+        }
+      } else {
+        p.expectedExprTy = TypeId.invalid()
+        p.hasExpectedClosureSig = false
+        _ = replace(&mut p.expectedClosureParamTys, Vec<TypeId>.new(p.alloc))
+        p.expectedClosureRetTy = TypeId.invalid()
+      }
+      const aId = try Parser.parseAssignExpr(p, session, chunkPool, embedPool, idents)
+      p.expectedExprTy = savedExp
+      p.hasExpectedClosureSig = savedClos
+      _ = replace(&mut p.expectedClosureParamTys, Vec<TypeId>.new(p.alloc))
+      p.expectedClosureRetTy = TypeId.invalid()
+      try argExprIds.push(aId)
+      _ = try unifyGenericCallArgExpr(p, aId, argIdx, patTypes, tvarSlice, bound, literalArgIndices, hasConflict, session)
+      if (optIsNone(try C.eatPunct(p, Tok.TK_COMMA, chunkPool, embedPool, idents))) {
+        break
+      }
+    }
+  }
+  p.noStructLit = savedNoStruct
+  const rp = try C.expectPunct(p, Tok.TK_RPAREN, chunkPool, embedPool, idents)
+  *endSpanOut = Span.fromToken(rp)
+  return .Ok(true)
 }
 
 pub fn parseAndInferGenericCallWithPreBound(

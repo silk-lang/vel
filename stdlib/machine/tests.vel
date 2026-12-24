@@ -341,7 +341,7 @@ const UPLOAD = machine.define<Transfer, Chunk, File, Wire, Progress>({
 
 enum Folder { Ready, Syncing, Closed }
 enum Change { Add(u32), Start, Stop, Moved(u32), Arrived(u32), Broke }
-enum Chore { Upload(u32), Mirror }
+enum Chore { Upload(u32), Mirror(u32) }
 enum Report { Total(u32), Full }
 struct Files { upload: Ref<Chunk>, moved: u32, arrived: u32, broken: u32 }
 
@@ -356,8 +356,8 @@ const FOLDER = machine.define<Folder, Change, Files, Chore, Report>({
         .failed = |up| .Broke,
       })
     },
-    .Mirror = |m| {
-      m.spawn(&UPLOAD, { .id = 50 }, { .name = "mirror", .done = |up| .Arrived(up.context.id) })
+    .Mirror(id) = |m| {
+      m.spawn(&UPLOAD, { .id = id }, { .name = "mirror", .done = |up| .Arrived(up.context.id) })
     },
   },
   .on = {
@@ -372,7 +372,7 @@ const FOLDER = machine.define<Folder, Change, Files, Chore, Report>({
     .Ready = {
       .on = { .Add(id) = |m| { m.perform(.Upload(id)) }, .Start = .To(.Syncing) }
     },
-    .Syncing = { .invoke = |m| .Mirror, .on = { .Stop = .To(.Ready), .Start = .To(.Closed) } },
+    .Syncing = { .invoke = |m| .Mirror(50), .on = { .Stop = .To(.Ready), .Start = .To(.Closed) } },
     .Closed = { .final = true },
   },
 })
