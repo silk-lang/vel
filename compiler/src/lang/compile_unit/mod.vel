@@ -215,6 +215,7 @@ import backend.ssa_text as SsaText
 import lang.compile_unit.reads { absorbReads, addLinkDigests, addNameDigests, collectBodyReads, buildIfaceHashBindings, bodyEffectWireTy }
 import lang.compile_unit.seen as Seen
 import lang.typed_tree { NO_ASM_LABEL, NO_LINK_NAME, NO_MONO_TEMPLATE }
+import lang.compile_unit.literals { Constants, Literals }
 import lang.compile_unit.lowered_record { putLowered, takeLowered }
 import lang.compile_unit.mono { drainMonoRefsInUnit, monoBodyCacheHitMissingDecl, resolveUnitMonoIdx }
 import lang.compile_unit.shared_record { PublicNames, SharedStart, addShared, readShared }
@@ -2174,6 +2175,7 @@ owned struct WholeUnitFn {
   prepared: Option<PreparedBody>,
   specIndex: usize,
   localObjects: Vec<CDataObject>,
+  literals: Literals,
 }
 
 /// Each function's cached code carries its own digest. Global object bytes are mixed in
@@ -2873,81 +2875,12 @@ pub fn finishMixedCallers(
   return .Ok(true)
 }
 
-// Constants that inlining can move into another function of the module, by symbol.
-owned struct SharedTables {
-  objects: Vec<DataObject>,
-  // Open addressing over the names of `objects`.
-  slots: Vec<usize>,
-  // The leading objects whose symbols do not name their content.
-  unnamed: usize,
-}
-
-fn tableSlot(slots: &[usize], objects: &[DataObject], name: &[u8]) -> usize {
-  hash: u64 = 0xCBF29CE484222325u64
-  for (i: usize = 0; i < name.len; i++) { hash = (hash ^ @cast<u64>(name[i])) * 0x100000001B3u64 }
-  slot := @cast<usize>(hash ^ (hash >> 29)) & (slots.len - 1)
-  while (slots[slot] != ~0usize && !sameBytes(objects[slots[slot]].symbol.asBytes(), name)) {
-    slot = (slot + 1) & (slots.len - 1)
+// Collects the constants of all functions. Those whose symbols do not name their content are only
+// wanted when `large`, for the tables that the passes of -O3 read.
+fn collectShared(a: AllocRef, constants: &mut Constants, infos: &[WholeUnitFn], large: bool) -> Result<bool, AllocError> {
+  for (named: usize = large ? 0 : 1; named < 2; named++) {
+    for (i: usize = 0; i < infos.len; i++) { _ := try constants.addShared(a, infos[i].localObjects.asSlice(), named == 1) }
   }
-  return slot
-}
-
-impl SharedTables {
-  fn empty(a: AllocRef) -> SharedTables {
-    return SharedTables { .objects = Vec<DataObject>.new(a), .slots = Vec<usize>.new(a), .unnamed = 0 }
-  }
-
-  // Collects the constants of all functions. Those whose symbols do not name their content are only
-  // wanted when `large`, for the tables that the passes of -O3 read.
-  fn collect(self: &mut Self, a: AllocRef, infos: &[WholeUnitFn], large: bool) -> Result<bool, AllocError> {
-    total: usize = 0
-    for (i: usize = 0; i < infos.len; i++) { total += infos[i].localObjects.len() }
-    if (total == 0) { return .Ok(false) }
-    capacity: usize = 16
-    while (capacity < total * 2) { capacity *= 2 }
-    _ := try self.slots.pushRepeated(~0usize, capacity)
-    for (named: usize = large ? 0 : 1; named < 2; named++) {
-      for (i: usize = 0; i < infos.len; i++) {
-        const objs := infos[i].localObjects.asSlice()
-        for (j: usize = 0; j < objs.len; j++) {
-          const obj := &objs[j]
-          const data := &obj.data
-          if (obj.immutableRelocations != (named == 1) || !obj.isInternalLinkage || obj.isZeroFill
-            || data.framed || data.local || data.exported || data.image.isEmpty() || data.image.len() > 4096) { continue }
-          if (named == 0 && (!data.readonly || data.pointers.len() != 0 || data.image.len() < 256)) { continue }
-          const slot := tableSlot(self.slots.asSlice(), self.objects.asSlice(), data.symbol.asBytes())
-          if (self.slots.asSlice()[slot] != ~0usize) { continue }
-          self.slots.asMutSlice()[slot] = self.objects.len()
-          copy := try copyDataObject(a, data)
-          copy.readonly = true
-          try self.objects.push(copy)
-        }
-      }
-      if (named == 0) { self.unnamed = self.objects.len() }
-    }
-    return .Ok(true)
-  }
-}
-
-// Adds the shared constant called `name`, and what it points to, unless `localRo` has it.
-fn addSharedTable(a: AllocRef, localRo: &mut Vec<DataObject>, shared: &SharedTables, name: &[u8], depth: usize) -> Result<bool, AllocError> {
-  const at := shared.slots.asSlice()[tableSlot(shared.slots.asSlice(), shared.objects.asSlice(), name)]
-  if (at == ~0usize) { return .Ok(false) }
-  for (i: usize = 0; i < localRo.len(); i++) {
-    if (sameBytes(localRo.asSlice()[i].symbol.asBytes(), name)) { return .Ok(false) }
-  }
-  const table := &shared.objects.asSlice()[at]
-  try localRo.push(try copyDataObject(a, table))
-  const pointers := table.pointers.asSlice()
-  for (i: usize = 0; i < pointers.len && depth != 0; i++) {
-    _ := try addSharedTable(a, localRo, shared, pointers[i].symbol.asBytes(), depth - 1)
-  }
-  return .Ok(true)
-}
-
-fn addSharedTables(a: AllocRef, f: &SsaFunction, localRo: &mut Vec<DataObject>, shared: &SharedTables) -> Result<bool, AllocError> {
-  if (shared.objects.isEmpty()) { return .Ok(false) }
-  for (i: usize = 0; i < f.symbolCount(); i++) { _ := try addSharedTable(a, localRo, shared, f.symbolName(i), 4) }
   return .Ok(true)
 }
 
@@ -2996,7 +2929,7 @@ struct ShareTraits {
 }
 
 // The key of the code for one function. Its synthetic companions are lowered again in every build.
-fn machineKey(reuse: bool, seed: HashStream, cand: &InlineCandidate, info: &WholeUnitFn,
+fn machineKey(reuse: bool, seed: HashStream, cand: &InlineCandidate, info: &WholeUnitFn, constants: &Constants,
   fs: &EmitFunctionSpec, summarize: bool, leaf: bool, traits: &ShareTraits) -> Option<Key128> {
   if (!reuse || !OC.eligible(&cand.function)) { return .None }
   const digest := ssa_inline.computeSsaDigest(&cand.function)
@@ -3007,16 +2940,7 @@ fn machineKey(reuse: bool, seed: HashStream, cand: &InlineCandidate, info: &Whol
       | (traits.modeOrCount ? 16u8 : 0u8) | (traits.exported ? 32u8 : 0u8))
     localSeed.appendByte(@cast<u8>(Type.tagOf(cand.hint)))
   }
-  const objs := info.localObjects.asSlice()
-  localSeed.appendWord(@cast<u64>(objs.len), 8)
-  for (j: usize = 0; j < objs.len; j++) {
-    OC.object(&mut localSeed, &objs[j].data)
-    localSeed.appendWord(objs[j].size, 8)
-    localSeed.appendByte(objs[j].isZeroFill ? 1 : 0)
-    localSeed.appendByte(objs[j].isInternalLinkage ? 1 : 0)
-    localSeed.appendByte(objs[j].seen ? 1 : 0)
-    localSeed.appendByte(objs[j].immutableRelocations ? 1 : 0)
-  }
+  info.literals.hash(&mut localSeed, info.localObjects.asSlice(), constants)
   return OC.machineKey(localSeed, &cand.function, digest,
     fs.linkSymbol.asBytes(), fs.exportedSymbol.asBytes())
 }
@@ -3042,7 +2966,7 @@ fn addTables(objects: &mut Vec<CDataObject>, tables: &mut Vec<DataObject>) -> Re
 }
 
 fn prepareBody(a: AllocRef, cand: &mut InlineCandidate, info: &mut WholeUnitFn, level: Level,
-  skipped: &Skipped, fileRoObjects: &[DataObject], sharedTables: &SharedTables, target: SsaTarget) -> Result<bool, AllocError> {
+  skipped: &Skipped, fileRoObjects: &[DataObject], constants: &Constants, target: SsaTarget) -> Result<bool, AllocError> {
   blockTags := Vec<u32>.new(a)
   if (try ssa_data.desugarIndirectBranch(&mut cand.function, &mut blockTags, level != Level.O0)) {
     locMut := info.localObjects.asMutSlice()
@@ -3057,7 +2981,8 @@ fn prepareBody(a: AllocRef, cand: &mut InlineCandidate, info: &mut WholeUnitFn, 
   localRo := (level != Level.O0)
   ? try collectLocalRoObjects(a, info.localObjects.asSlice())
   : Vec<DataObject>.new(a)
-  try addSharedTables(a, &cand.function, &mut localRo, sharedTables)
+  _ := try constants.copyTables(a, &cand.function, &mut localRo)
+  _ := try info.literals.watch(&mut localRo)
   tables := Vec<DataObject>.new(a)
   _ := try ssa_pipeline.prepareWithTables(
     &mut cand.function,
@@ -3073,7 +2998,15 @@ fn prepareBody(a: AllocRef, cand: &mut InlineCandidate, info: &mut WholeUnitFn, 
     _ := try ssa_unroll.widenByteAppends(&mut cand.function)
   }
   if (target == SsaTarget.X86 && level == Level.O2) { _ := try ssa_threading.threadDispatch(&mut cand.function) }
+  ssa_data.unwatchContents()
   try addTables(&mut info.localObjects, &mut tables)
+  return .Ok(true)
+}
+
+// The functions that the interface gets something from keep the names, which it may have to repeat.
+fn findLiterals(a: AllocRef, cand: &mut InlineCandidate, info: &mut WholeUnitFn, constants: &Constants, files: &[DataObject], hidden: bool) -> Result<bool, AllocError> {
+  found := try Literals.of(a, &mut cand.function, &mut info.localObjects, constants, files, hidden)
+  _ := replace<Literals>(&mut info.literals, found)
   return .Ok(true)
 }
 
@@ -3108,7 +3041,9 @@ owned struct PrepareQueue<'a> {
   target: SsaTarget,
   objects: *const DataObject,
   objectCount: usize,
-  tables: *const SharedTables,
+  constants: *const Constants,
+  // Whether functions get to see their constants under names that do not depend on the content.
+  hides: bool,
 }
 
 // Reserve spare jobs only during a parallel phase. A module returning
@@ -3285,7 +3220,7 @@ fn runPrepare(worker: WorkerContext) -> bool {
   unsafe {
     q := &*@cast<*const PrepareQueue<'static>>(worker.context)
     objects: &[DataObject] = { .ptr = q.objects, .len = q.objectCount }
-    tables := &*q.tables
+    constants := &*q.constants
     skipped := ssa_pipeline.skippedFromEnv(q.alloc)
     const jobs := q.jobs.asSlice()
     while (true) {
@@ -3295,17 +3230,18 @@ fn runPrepare(worker: WorkerContext) -> bool {
       // Hash the original SSA before this worker optimizes it. The cache
       // stays read-only until all jobs join and publication resumes in order.
       fs := &*job.spec
-      const saved := machineKey(q.reuse, q.seed, &*job.cand, &*job.info, fs, job.summarize, job.leaf, &job.traits)
+      if let .Err(_) = findLiterals(q.alloc, &mut *job.cand, &mut *job.info, constants, objects, q.hides && !job.summarize && !job.leaf) { return false }
+      const saved := machineKey(q.reuse, q.seed, &*job.cand, &*job.info, constants, fs, job.summarize, job.leaf, &job.traits)
       (*job.info).prepared = .Some(PreparedBody {
         .summarize = job.summarize, .nativeLeaf = job.leaf, .saved = saved
       })
       if let .Some(id) = saved {
-        if let .Some(code) = q.persist.optimizedBody(id) {
+        if let .Some(code) = (*job.info).literals.stored(q.persist, id) {
           if (!(job.summarize || job.leaf)) { continue }
           if let .Some(_) = readShared(code, &*q.names) { continue }
         }
       }
-      if let .Err(_) = prepareBody(q.alloc, &mut *job.cand, &mut *job.info, q.level, &skipped, objects, tables, q.target) {
+      if let .Err(_) = prepareBody(q.alloc, &mut *job.cand, &mut *job.info, q.level, &skipped, objects, constants, q.target) {
         return false
       }
       if (job.emit) {
@@ -3951,7 +3887,7 @@ fn emitUnitWhole<'a>(
       infoItem: WholeUnitFn = {
         .prepared = Option<PreparedBody>.None, .code = Option<NativeOutput>.None,
         .specIndex = fi,
-        .localObjects = locMoved,
+        .localObjects = locMoved, .literals = Literals.none(a),
         .dropRoots = replace(&mut lowered.dropRoots, Vec<TypeId>.new(a)),
       }
       try infos.push(infoItem)
@@ -4122,9 +4058,9 @@ fn emitUnitWhole<'a>(
   // Inlining can move references to a callee's content-addressed constants
   // into a caller whose own local objects do not include them. Keep these
   // immutable tables visible to SSA until every function has been emitted.
-  sharedTables := SharedTables.empty(a)
+  constants := Constants.empty(a)
   if (((!stageSsa && (isX86Linux || isAarch64)) || cfg.backend == UnitBackend.Wasm) && cfg.optLevel.isSpeed() && opt.inlinedCalls != 0) {
-    _ := try sharedTables.collect(a, infos.asSlice(), cfg.optLevel == Level.O3)
+    _ := try collectShared(a, &mut constants, infos.asSlice(), cfg.optLevel == Level.O3)
   }
 
   omit := Vec<bool>.new(a)
@@ -4190,13 +4126,16 @@ fn emitUnitWhole<'a>(
   _ := try publicNames.fill(iface, deps)
   const reuse := !stageSsa && cfg.enableInline && !cfg.emitDebug && !cfg.emitSeenTable
     && bodyCache.discardTemplates && !bodyCache.disableCache && persist.isEnabled() && (isAarch64 || isX86Linux)
-  seed := reuse ? OC.prefix(modeHash, isAarch64, cfg.optLevel, cfg.x86Features, fileRoObjects) : ContentHash.stream()
+  const hides := !cfg.emitSeenTable && !dumpSsa
+  // Which of the file's constants a function reads is part of its own key.
+  const noObjects: []const DataObject = { .ptr = nullptr, .len = 0 }
+  if (!stageSsa) { _ := try constants.addFile(fileRoObjects) }
+  seed := reuse ? OC.prefix(modeHash, isAarch64, cfg.optLevel, cfg.x86Features, noObjects) : ContentHash.stream()
   if (reuse) {
     seed.appendByte(1)
     // The other tables are named by their content, and a function by the symbols it reads.
-    const tables := sharedTables.objects.asSlice()
-    seed.appendWord(@cast<u64>(sharedTables.unnamed), 8)
-    for (i: usize = 0; i < sharedTables.unnamed; i++) { OC.object(&mut seed, &tables[i]) }
+    seed.appendWord(@cast<u64>(constants.unnamed), 8)
+    for (i: usize = 0; i < constants.unnamed; i++) { OC.object(&mut seed, constants.shared.at(i)) }
   }
   // Narrow module levels leave idle cores. Once inlining is complete,
   // independent functions can use them without changing publication order.
@@ -4213,7 +4152,7 @@ fn emitUnitWhole<'a>(
         .next = AtomicUsize.new(0),
         .alloc = a, .level = cfg.optLevel, .target = directTarget,
         .objects = fileRoObjects.ptr, .objectCount = fileRoObjects.len,
-        .tables = unsafe { @cast<*const SharedTables>(&sharedTables) },
+        .constants = unsafe { @cast<*const Constants>(&constants) }, .hides = hides,
       }
       cs := cands.asMutSlice()
       ins := infos.asMutSlice()
@@ -4293,7 +4232,7 @@ fn emitUnitWhole<'a>(
     if (stageSsa) {
       if (cfg.backend == UnitBackend.Wasm) {
         localRo := try collectLocalRoObjects(a, info.localObjects.asSlice())
-        try addSharedTables(a, &cand.function, &mut localRo, &sharedTables)
+        _ := try constants.copyTables(a, &cand.function, &mut localRo)
         try ssa_pipeline.prepareWasm(&mut cand.function, cfg.optLevel, &skipped, cfg.wasmSimd, fileRoObjects, localRo.asSlice())
         if (scalarOps && !cand.internal && cand.hint != InlineHint.Never && !decls[fs.declId].isExportC) {
           if ((!summarize || !(try recordScalarLeaf(a, iface, &cand.function))) && inlineSymbol(iface, cand.function.name())) {
@@ -4462,15 +4401,19 @@ fn emitUnitWhole<'a>(
       .Some(plan) => plan.nativeLeaf,
       .None => canRecordLeaf(&cand, nativeOps, mixedLeaf || !decls[fs.declId].isExportC, directGuards && !mixedLeaf),
     }
+    if (Type.isVariant(&info.prepared, .None)) {
+      _ := try findLiterals(a, &mut cand, &mut info, &constants, fileRoObjects,
+        hides && !summarize && !nativeLeaf && !cInput)
+    }
     saved := match &info.prepared {
       .Some(plan) => plan.saved,
-      .None => machineKey(reuse && !cInput, seed, &cand, &info, fs, summarize, nativeLeaf,
+      .None => machineKey(reuse && !cInput, seed, &cand, &info, &constants, fs, summarize, nativeLeaf,
         &shareTraits(&cand, mixedLeaf, directGuards, &decls[fs.declId], &declSess.types, &publicNames)),
     }
     const shares := summarize || nativeLeaf
     sharedHead := Option<ByteBuf>.None
     if let .Some(id) = saved {
-      stored := persist.optimizedBody(id)
+      stored := info.literals.stored(persist, id)
       if (shares) {
         if let .Some(whole) = stored {
           stored = .None
@@ -4481,6 +4424,7 @@ fn emitUnitWhole<'a>(
         }
       }
       if let .Some(code) = stored {
+        _ := try info.literals.restore(a, &mut info.localObjects)
         const objs := info.localObjects.asSlice()
         for (j: usize = 0; j < objs.len; j++) { _ := try localSymbols.add(a, objs[j].data.symbol.asBytes()) }
         // The code also holds the tables that its emission made.
@@ -4488,9 +4432,11 @@ fn emitUnitWhole<'a>(
         keptX86 := X86Fragment.new(a)
         if (isAarch64) {
           keptA64 = try decodeA64(a, code)
+          _ := try info.literals.completeA64(a, &mut keptA64, objs)
           for (j: usize = 0; j < keptA64.objects.len(); j++) { _ := try localSymbols.add(a, keptA64.objects.at(j).symbol.asBytes()) }
         } else {
           keptX86 = try decodeX86(a, code)
+          _ := try info.literals.completeX86(a, &mut keptX86, objs)
           for (j: usize = 0; j < keptX86.objects.len(); j++) { _ := try localSymbols.add(a, keptX86.objects.at(j).symbol.asBytes()) }
         }
         localData := Vec<LocalDataTemplate>.new(a)
@@ -4512,7 +4458,7 @@ fn emitUnitWhole<'a>(
     }
     if (summarize || nativeLeaf || Type.isVariant(&cached, .Miss)) {
       if (Type.isVariant(&info.prepared, .None)) {
-        try prepareBody(a, &mut cand, &mut info, cfg.optLevel, &skipped, fileRoObjects, &sharedTables, directTarget)
+        try prepareBody(a, &mut cand, &mut info, cfg.optLevel, &skipped, fileRoObjects, &constants, directTarget)
       }
       const shareStart := SharedStart.of(iface, &mut publicNames)
       const simple := summarize && try recordScalarLeaf(a, iface, &cand.function)
@@ -4564,6 +4510,7 @@ fn emitUnitWhole<'a>(
         }
         singleA64 := A64Fragment.new(a)
         singleX86 := X86Fragment.new(a)
+        _ := try info.literals.restore(a, &mut info.localObjects)
         failed := try emitDirectFunction(
           a,
           &mut cand.function,
@@ -4577,10 +4524,12 @@ fn emitUnitWhole<'a>(
           localSymbols,
           errorDetail, &mut singleA64, &mut singleX86, cfg.emitSeenTable, cov, rawBase, replace(&mut info.code, Option<NativeOutput>.None)
         )
+        if (isAarch64) { _ := try info.literals.completeA64(a, &mut singleA64, info.localObjects.asSlice()) }
+        else { _ := try info.literals.completeX86(a, &mut singleX86, info.localObjects.asSlice()) }
         // Only the function itself: the synthetic ones that go with it depend on more than its SSA.
         machine := Option<ByteBuf>.None
         if (!failed && bodyCache.discardTemplates && (!shares || Type.isVariant(&sharedHead, .Some)) && bodies[bIdx].diags.len() == 0) {
-          if let .Some(_) = saved { machine = .Some(isAarch64 ? try singleA64.encode() : try singleX86.encode()) }
+          if let .Some(_) = saved { machine = .Some(isAarch64 ? try info.literals.encodeA64(a, &mut singleA64) : try info.literals.encodeX86(a, &mut singleX86)) }
         }
         if (!failed) {
           // Replayable bodies must carry their own thunks. Whole-module
@@ -4596,7 +4545,7 @@ fn emitUnitWhole<'a>(
               if let .Some(head) = &mut sharedHead {
                 try head.pushBytes(code.asBytes())
                 _ := try persist.storeOptimizedBody(id, head.asBytes())
-              } else { _ := try persist.storeOptimizedBody(id, code.asBytes()) }
+              } else { _ := try info.literals.store(a, persist, id, code.asBytes()) }
             }
           }
           bodyCache.bodiesRun += 1
