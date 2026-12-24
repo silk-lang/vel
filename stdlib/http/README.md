@@ -1,6 +1,6 @@
 # HTTP and WebSocket
 
-Use `std.http` for HTTP/1.x over [TCP](../net) or existing `Reader` and `Writer` transports. The optional [std.http.https](https.vel) module uses the [TLS client](../tls/mod.vel) and requires OpenSSL 3 with `-lssl -lcrypto`.
+Use `std.http` for HTTP/1.x over [TCP](../net) or existing `Reader` and `Writer` transports. The optional [std.http.https](https.vel) module uses the [TLS client](../tls/mod.vel) and requires the libcrypto of OpenSSL 3 with `-lcrypto`.
 
 For multiplexed streams, uploads and HTTP/2 server responses, see [HTTP/2 and HPACK](HTTP2.md).
 
@@ -11,8 +11,8 @@ import std.http as http { HttpError }
 import std.mem.allocator { AllocRef }
 
 fn checkStatus(a: AllocRef, address: str) -> Result<u16, HttpError> {
-  response := try http.get(a, address)
-  info := try response.head()
+  var response = try http.get(a, address)
+  var info = try response.head()
   return .Ok(info.status)
 }
 ```
@@ -33,8 +33,8 @@ import std.http.content
 import std.mem.allocator { AllocRef }
 
 fn compressed(a: AllocRef, address: str) -> Result<Message, HttpError> {
-  client := pool.plain(a, http.Options.defaults(), pool.Limits.defaults())
-  fields: [1]Header = { { "Accept-Encoding", content.ACCEPT_ENCODING } }
+  var client = pool.plain(a, http.Options.defaults(), pool.Limits.defaults())
+  var fields: [1]Header = { { "Accept-Encoding", content.ACCEPT_ENCODING } }
   return client.request("GET", address, fields[..], "")
 }
 
@@ -58,7 +58,7 @@ import std.http.pool
 import std.mem.allocator { AllocRef }
 
 fn fetch(a: AllocRef, address: str) -> Result<http.Message, http.HttpError> {
-  client := pool.plain(a, http.Options.defaults(), pool.Limits.defaults())
+  var client = pool.plain(a, http.Options.defaults(), pool.Limits.defaults())
   return client.getFollowing(address, 3)
 }
 ```
@@ -83,10 +83,10 @@ import std.http.multi { Completion, Limits, Multi }
 import std.mem.allocator { AllocRef }
 
 fn countOk(a: AllocRef, addresses: &[str]) -> Result<usize, HttpError> {
-  client := try Multi.new(a, Limits.defaults())
-  for (i: usize = 0; i < addresses.len; i++) _ := try client.get(addresses[i], @cast<u64>(i))
-  done := Completion.new(a)
-  count: usize = 0
+  var client = try Multi.new(a, Limits.defaults())
+  for (var i: usize = 0; i < addresses.len; i++) _ = try client.get(addresses[i], @cast<u64>(i))
+  var done = Completion.new(a)
+  var count: usize = 0
   while (client.next(&mut done, -1)) {
     match done.head() {
       .Ok(info) => { if (info.status == 200) count++ },
@@ -106,7 +106,7 @@ fn countOk(a: AllocRef, addresses: &[str]) -> Result<usize, HttpError> {
 - A response that arrived in time is delivered even if you call `next` after its timeout. A failed connection attempt fails only a request that was submitted before the attempt began.
 - A `Multi` belongs to one thread at a time. Use one for each thread to spread the load.
 
-For HTTPS, link OpenSSL 3 with `-lssl -lcrypto` and open the client with a function. Everything else stays the same.
+For HTTPS, link the libcrypto of OpenSSL 3 with `-lcrypto` and open the client with a function. Everything else stays the same.
 
 ```vel
 import std.http { HttpError }
@@ -114,7 +114,7 @@ import std.http.multi_https as https { ClientOptions, Limits, Multi }
 import std.mem.allocator { AllocRef }
 
 fn internal(a: AllocRef, caFile: str) -> Result<Multi, HttpError> {
-  options := ClientOptions.defaults()
+  var options = ClientOptions.defaults()
   options.caFile = .Some(caFile)
   return https.openWith(a, Limits.defaults(), &options)
 }
@@ -136,8 +136,8 @@ import std.text
 fn reply(a: AllocRef, stream: &mut TcpStream) -> Result<bool, HttpError> {
   stream.setReadTimeoutMs(5000)
   stream.setWriteTimeoutMs(5000)
-  request := try http.readRequest(a, stream, 4096)
-  info := try request.head()
+  var request = try http.readRequest(a, stream, 4096)
+  var info = try request.head()
   return http.writeResponse(stream, 200, "OK", "text/plain", "Hello", text.eq(info.method, "HEAD"))
 }
 ```
@@ -163,10 +163,10 @@ import std.net { TcpStream }
 import std.mem.allocator { AllocRef }
 
 fn serve(a: AllocRef, stream: &mut TcpStream) -> Result<usize, HttpError> {
-  connection := Connection.new(Limits.defaults())
-  headers: [1]Header = { { "Content-Type", "text/plain" } }
+  var connection = Connection.new(Limits.defaults())
+  var headers: [1]Header = { { "Content-Type", "text/plain" } }
   while (true) {
-    request := match try connection.next(a, stream) {
+    var request = match try connection.next(a, stream) {
       .Some(req) => req,
       .None => { break },
     }
@@ -200,7 +200,7 @@ struct Hello {}
 
 impl Handler for Hello {
   fn handle(self: &mut Self, request: &Request, response: &mut Response) -> Result<bool, HttpError> {
-    fields: [1]Header = { { "Content-Type", "text/plain" } }
+    var fields: [1]Header = { { "Content-Type", "text/plain" } }
     if (text.eq(request.path(), "/echo")) {
       return response.send(200, "OK", fields[..], request.body())
     }
@@ -209,11 +209,11 @@ impl Handler for Hello {
 }
 
 fn serve(a: SyncAllocRef, stop: &Stop) -> bool {
-  server := match Server.bind(a, Endpoint.loopback(8080), 1, Options.defaults()) {
+  var server = match Server.bind(a, Endpoint.loopback(8080), 1, Options.defaults()) {
     .Ok(s) => s,
     .Err(_) => { return false },
   }
-  hello: Hello = {}
+  var hello: Hello = {}
   return match server.run(&mut hello, stop) { .Ok(_) => true, .Err(_) => false, }
 }
 ```
@@ -243,14 +243,14 @@ impl SocketHandler for Room {
   fn handle(self: &mut Self, request: &Request, response: &mut Response) -> Result<bool, HttpError> {
     return response.upgrade(request, "", 0)
   }
-  fn opened(self: &mut Self, socket: &mut Socket) { _ := self.members.push(socket.id()) }
+  fn opened(self: &mut Self, socket: &mut Socket) { _ = self.members.push(socket.id()) }
   fn message(self: &mut Self, socket: &mut Socket, op: Opcode, data: &[u8]) {
-    for (i: usize = 0; i < self.members.len(); i++) _ := socket.sendTo(self.members.asSlice()[i], op, data)
+    for (var i: usize = 0; i < self.members.len(); i++) _ = socket.sendTo(self.members.asSlice()[i], op, data)
   }
   fn closed(self: &mut Self, socket: &mut Socket) {
-    for (i: usize = 0; i < self.members.len(); i++) {
+    for (var i: usize = 0; i < self.members.len(); i++) {
       if (self.members.asSlice()[i] == socket.id()) {
-        _ := self.members.swapRemove(i)
+        _ = self.members.swapRemove(i)
         return
       }
     }
@@ -285,14 +285,14 @@ The same handler answers HTTP/2 requests. `request.header("Host")` finds the aut
 ```vel
 import std.http.serve { Handler, Server, Stop }
 import std.http.serve_tls { SecureServer }
-import std.tls as tls
+import std.tls.server as tls
 
 fn serveSecurely(server: Server, handler: &mut dyn Handler, stop: &Stop) -> bool {
-  identity := match tls.Server.fromPemFiles("chain.pem", "key.pem") {
+  var identity = match tls.Server.fromPemFiles("chain.pem", "key.pem") {
     .Ok(i) => i,
     .Err(_) => { return false },
   }
-  secure := SecureServer.new(server, identity)
+  var secure = SecureServer.new(server, identity)
   return match secure.run(handler, stop) { .Ok(_) => true, .Err(_) => false, }
 }
 ```
@@ -310,19 +310,19 @@ fn serveSecurely(server: Server, handler: &mut dyn Handler, stop: &Stop) -> bool
 
 ### Buffered client
 
-Use [std.http.websocket_client](websocket_client.vel) to connect a blocking client. `connect` accepts `ws://` addresses. With OpenSSL 3 and `-lssl -lcrypto`, use `std.http.https.websocket` with a `wss://` address for verified TLS. Both reject URL credentials and fragments. The timeout applies to individual connection and I/O calls. DNS is blocking.
+Use [std.http.websocket_client](websocket_client.vel) to connect a blocking client. `connect` accepts `ws://` addresses. With the libcrypto of OpenSSL 3 and `-lcrypto`, use `std.http.https.websocket` with a `wss://` address for verified TLS. Both reject URL credentials and fragments. The timeout applies to individual connection and I/O calls. DNS is blocking.
 
 ```vel
 import std.http.websocket_client as ws { Buffers, Opcode }
 import std.mem.allocator { AllocRef }
 
 fn chat(a: AllocRef) -> bool {
-  input: [4096]u8 = {}
-  output: [4096]u8 = {}
-  message: [65536]u8 = {}
-  buffers: Buffers = { input[..], output[..], message[..] }
-  protocols: [1]str = { "chat" }
-  client := match ws.connect(a, "ws://127.0.0.1:8080/chat", 5000, protocols[..], buffers) {
+  var input: [4096]u8 = {}
+  var output: [4096]u8 = {}
+  var message: [65536]u8 = {}
+  var buffers: Buffers = { input[..], output[..], message[..] }
+  var protocols: [1]str = { "chat" }
+  var client = match ws.connect(a, "ws://127.0.0.1:8080/chat", 5000, protocols[..], buffers) {
     .Ok(session) => session,
     .Err(_) => { return false },
   }
@@ -332,7 +332,7 @@ fn chat(a: AllocRef) -> bool {
     .Err(_) => { return false },
   }
   while (true) {
-    event := match client.next() { .Ok(f) => f, .Err(_) => { return false }, }
+    var event = match client.next() { .Ok(f) => f, .Err(_) => { return false }, }
     if (event.opcode == Opcode.Close) return true
     // Consume client.payload() here before calling next() again.
   }
@@ -358,20 +358,20 @@ import std.net { TcpStream }
 import std.text
 
 fn serve(stream: TcpStream) -> Result<bool, ws.WebSocketError> {
-  input: [4096]u8 = {}
-  output: [4096]u8 = {}
-  message: [65536]u8 = {}
-  scratch: [8192]u8 = {}
-  io := Duplex.new(input[..], output[..])
+  var input: [4096]u8 = {}
+  var output: [4096]u8 = {}
+  var message: [65536]u8 = {}
+  var scratch: [8192]u8 = {}
+  var io = Duplex.new(input[..], output[..])
   {
-    request := try ws.readRequest(&mut io, &mut stream, scratch[..])
+    var request = try ws.readRequest(&mut io, &mut stream, scratch[..])
     // Check the origin, credentials and route here.
     if (!text.eq(request.target, "/chat")) return .Err(.InvalidHandshake)
       try ws.accept(&mut io, &mut stream, &request, "")
   }
-  session := ws.open(stream, io, message[..])
+  var session = ws.open(stream, io, message[..])
   while (true) {
-    event := try session.next()
+    var event = try session.next()
     if (event.opcode == Opcode.Close) return .Ok(true)
       if (event.opcode == Opcode.Text) try session.echo(Opcode.Text, 65536)
   }
