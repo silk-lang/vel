@@ -1,9 +1,10 @@
 import std.collections.bytes { ByteBuf }
-import std.machine as machine { Actor, None, Next, Ref, seconds, What }
+import std.machine as machine { Actor, None, Next, Ref, seconds }
 import std.machine.explore
 import std.machine.graph
 import std.machine.live as live { Inbox, play, Worker }
 import std.machine.store
+import std.machine.trace { Trace }
 import std.machine.xstate
 import std.mem.allocator { AllocRef }
 import std.runtime { forkLocalOk, forkLocalVoid, LocalScheduler, Queue, Runtime, sleepMs }
@@ -507,34 +508,39 @@ test "std.machine enters several states at once" {
   expectTrue(match text.status() { .Failed(why) => match why { .Apart => true, _ => false }, _ => false })
 }
 
-test "std.machine records what happens in every actor once it is inspected" {
+test "std.machine tells what happened in every actor as text and as a sequence diagram" {
   var folder = FOLDER.start(testAlloc(), {})
   folder.send(.Add(1))
   folder.inspect()
   folder.sendTo(folder.context.upload, .Acknowledged(60))
-  var text = ByteBuf.new(testAlloc())
-  while let .Some(seen) = folder.nextSeen() {
-    _ = text.pushU64(seen.actor)
-    _ = text.pushStr(" ")
-    _ = text.pushStr(Type.variantName<What>(Type.tagOf(seen.what)))
-    _ = text.pushStr(" ")
-    _ = text.pushStr(seen.text.asStr())
-    _ = text.pushStr("\n")
-  }
-  expectStrEqual(text.asStr(), "0 Started folder\n"
-    "0 Entered Ready\n"
-    "1 Started upload\n"
-    "1 Entered Sending(1)\n"
-    "0 Sent Acknowledged(60)\n"
-    "1 Received Acknowledged(60)\n"
-    "1 Emitted Bytes(60)\n"
-    "1 Cancelled Sending(1)\n"
-    "1 Left Sending(1)\n"
-    "1 Entered Sending(2)\n"
-    "1 Invoked Send(2)\n"
-    "1 Answered Acknowledged(60)\n"
-    "0 Received Moved(60)\n"
-    "0 Answered Moved(60)\n")
+  var log = Trace.new(testAlloc())
+  _ = expectOk(log.follow(&mut folder))
+  const text = expectOk(log.text())
+  expectStrEqual(text.asStr(), "0s  folder  starts\n"
+    "0s  folder  enters Ready\n"
+    "0s  upload  starts for folder\n"
+    "0s  upload  enters Sending(1)\n"
+    "0s  upload  receives Acknowledged(60) from outside\n"
+    "0s  upload  emits Bytes(60)\n"
+    "0s  upload  cancels the task of Sending(1)\n"
+    "0s  upload  leaves Sending(1)\n"
+    "0s  upload  enters Sending(2)\n"
+    "0s  upload  runs Send(2)\n"
+    "0s  upload  moved on Acknowledged(60)\n"
+    "0s  folder  receives Moved(60) from upload\n"
+    "0s  folder  stayed on Moved(60)\n")
+  const picture = expectOk(log.mermaid())
+  expectStrEqual(picture.asStr(), "sequenceDiagram\n"
+    "  participant outside\n"
+    "  participant a0 as folder\n"
+    "  Note over a0: Ready\n"
+    "  create participant a1 as upload\n"
+    "  a0->>a1: spawn\n"
+    "  Note over a1: Sending(1)\n"
+    "  outside->>a1: Acknowledged(60)\n"
+    "  Note over a1: Sending(2)\n"
+    "  a1-)outside: Send(2)\n"
+    "  a1->>a0: Moved(60)\n")
 }
 
 effect fn carry(wire: Wire) -> Option<Chunk> ? Runtime {

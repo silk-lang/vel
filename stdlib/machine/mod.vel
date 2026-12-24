@@ -7,12 +7,12 @@ import std.collections.vec { Vec }
 import std.fmt { valToBuf }
 import std.hash { Hash128 }
 import std.machine.record as record { hashOf }
-import std.machine.tree as tree { Deeds, FIRST, Home, Member, NEVER, NOBODY, Tree, Work }
+import std.machine.tree as tree { Deeds, FIRST, Home, Member, NEVER, Tree, Work }
 import std.mem.allocator { AllocRef, createInit, destroy }
 import std.time { Duration }
 
 pub import std.machine.record { ActorRecord, Due, Fault, Snapshot, SnapshotError, StateRecord, Status, Timer }
-pub import std.machine.tree { Outcome, Seen, What }
+pub import std.machine.tree { NOBODY, Outcome, Seen, What }
 
 /// The context, task or news type of a machine that has none.
 pub enum None { None }
@@ -258,6 +258,12 @@ pub enum Thing<S, E, T, N> {
 /// Transitions without an event in one step before the machine counts as running in circles.
 pub const MAX_MICROSTEPS: u32 = 1000
 
+/// An event on its way, and the actor that sent it.
+pub struct Letter<E> {
+  pub event: E,
+  pub from: u64,
+}
+
 /// A running machine. It holds no thread, clock or I/O: time moves with `advance`, and work to do
 /// comes out of `nextAction`. Each `send` runs to completion before it returns.
 pub owned struct Actor<S, E, C = None, T = None, N = None> {
@@ -270,7 +276,7 @@ pub owned struct Actor<S, E, C = None, T = None, N = None> {
   _child: [Type.variantCount<S>() + 1]i32,
   _finished: [Type.variantCount<S>() + 1]bool,
   _tasks: [Type.variantCount<S>() + 1]u64,
-  _inbox: Vec<E>,
+  _inbox: Vec<Letter<E>>,
   _actions: Vec<Action<T, N>>,
   _timers: Vec<Timer<E>>,
   _clock: u64,
@@ -751,7 +757,7 @@ impl<S, E, C, T, N> Machine<S, E, C, T, N> {
   pub fn _idle(self: &Self, a: AllocRef, context: C) -> Actor<S, E, C, T, N> {
     var actor: Actor<S, E, C, T, N> = {
       .context = context, ._machine = *self, ._status = .Running, ._active = {}, ._values = {}, ._child = {},
-      ._finished = {}, ._tasks = {}, ._inbox = Vec<E>.new(a), ._actions = Vec<Action<T, N>>.new(a),
+      ._finished = {}, ._tasks = {}, ._inbox = Vec<Letter<E>>.new(a), ._actions = Vec<Action<T, N>>.new(a),
       ._timers = Vec<Timer<E>>.new(a), ._clock = 0, ._lastId = 0, ._busy = false, ._trying = false, ._alloc = a,
       ._home = { .tree = nullptr, .id = FIRST }, ._children = Vec<Child<T>>.new(a), ._doing = .None,
       ._saved = nullptr, ._problem = .None, ._outlet = .None, ._room = nullptr, ._show = .None,
@@ -786,8 +792,8 @@ pub fn _self<S, E, C, T, N>(actor: *void) -> &mut Actor<S, E, C, T, N> {
   return unsafe { &mut *@cast<*Actor<S, E, C, T, N>>(actor) }
 }
 
-pub fn _mail<S, E, C, T, N>(actor: *void, event: *const void) -> bool {
-  return _self<S, E, C, T, N>(actor)._receive(unsafe { *@cast<*const E>(event) })
+pub fn _mail<S, E, C, T, N>(actor: *void, event: *const void, from: u64) -> bool {
+  return _self<S, E, C, T, N>(actor)._receive({ .event = unsafe { *@cast<*const E>(event) }, .from = from })
 }
 
 pub fn _wake<S, E, C, T, N>(actor: *void, clock: u64) { _self<S, E, C, T, N>(actor)._wakeUp(clock) }
@@ -876,7 +882,7 @@ pub fn _closeRoom<S, E, C, T, N, P>(t: &mut Tree, room: *void, parent: u64) {
     },
     _ => {},
   }
-  match told { .Some(event) => { _ = t.mail(parent, Type.id<P>(), unsafe { @cast<*const void>(&event) }) }, .None => {} }
+  match told { .Some(event) => { _ = t.mail(parent, r.actor._home.id, Type.id<P>(), unsafe { @cast<*const void>(&event) }) }, .None => {} }
 }
 
 pub fn _freeRoom<S, E, C, T, N, P>(a: AllocRef, room: *void) {
@@ -899,7 +905,7 @@ pub fn _hear<S, E, C, T, N, P>(room: *void, news: N) {
   }
   const t = r.actor._home.tree
   match told {
-    .Some(event) => { _ = unsafe { (*t).mail(r.parent, Type.id<P>(), @cast<*const void>(&event)) } },
+    .Some(event) => { _ = unsafe { (*t).mail(r.parent, r.actor._home.id, Type.id<P>(), @cast<*const void>(&event)) } },
     .None => {},
   }
 }
@@ -932,12 +938,12 @@ impl<S, E, C, T, N> Actor<S, E, C, T, N> {
     if (self._trying) { return .Queued }
     match self._status { .Running => {}, _ => { return .Ignored } }
     if (self._busy) {
-      match self._inbox.push(event) { .Ok(_) => {}, .Err(_) => { self._fail(.OutOfMemory) } }
+      match self._inbox.push({ .event = event, .from = self._home.id }) { .Ok(_) => {}, .Err(_) => { self._fail(.OutOfMemory) } }
       return .Queued
     }
     self._open()
     self._busy = true
-    const outcome = self._deliver(event)
+    const outcome = self._deliver(event, NOBODY)
     self._finishStep()
     self._rest()
     return outcome
@@ -1063,13 +1069,14 @@ impl<S, E, C, T, N> Actor<S, E, C, T, N> {
   pub fn sendTo<X>(self: &mut Self, to: Ref<X>, event: X) -> bool {
     if (self._trying) { return true }
     if (self._home.tree == nullptr) { return false }
+    const from = self._busy ? self._home.id : NOBODY
     if (!self._busy) { self._open() }
-    if (unsafe { (*self._home.tree).isWatched }) {
+    if (self._busy && unsafe { (*self._home.tree).isWatched }) {
       var text = ByteBuf.new(self._alloc)
       _ = valToBuf<X>(&mut text, &event)
       self._note(.Sent { .to = to.id }, text)
     }
-    const put = unsafe { (*self._home.tree).mail(to.id, Type.id<X>(), @cast<*const void>(&event)) }
+    const put = unsafe { (*self._home.tree).mail(to.id, from, Type.id<X>(), @cast<*const void>(&event)) }
     if (!self._busy) { self._rest() }
     return put
   }
@@ -1134,7 +1141,7 @@ impl<S, E, C, T, N> Actor<S, E, C, T, N> {
   /// The next entry of the record, oldest first.
   pub fn nextSeen(self: &mut Self) -> Option<Seen> {
     if (self._home.tree == nullptr) { return .None }
-    return unsafe { (*self._home.tree).seen.remove(0) }
+    return unsafe { (*self._home.tree).nextSeen() }
   }
 
   /// Moves the clock forward and fires what comes due, in order. Spawned actors share the clock of
@@ -1540,9 +1547,9 @@ impl<S, E, C, T, N> Actor<S, E, C, T, N> {
   }
 
   /// An event from another actor. It is handled in turn.
-  pub fn _receive(self: &mut Self, event: E) -> bool {
+  pub fn _receive(self: &mut Self, letter: Letter<E>) -> bool {
     if (!self._isRunning()) { return false }
-    match self._inbox.push(event) {
+    match self._inbox.push(letter) {
       .Ok(_) => {},
       .Err(_) => {
         self._fail(.OutOfMemory)
@@ -1576,7 +1583,7 @@ impl<S, E, C, T, N> Actor<S, E, C, T, N> {
     const timer = match self._timers.remove(@cast<usize>(self._nextTimer())) { .Some(t) => t, .None => { return } }
     self._busy = true
     match timer.due {
-      .Send(event) => { _ = self._deliver(event) },
+      .Send(event) => { _ = self._deliver(event, self._home.id) },
       .After { node, index } => {
         self._seeState(.Elapsed, node)
         const then = self._machine.nodes[node].node.after[index].then
@@ -1736,11 +1743,11 @@ impl<S, E, C, T, N> Actor<S, E, C, T, N> {
   }
 
   /// Offers an event to every active leaf, then to its parents until one handles it.
-  fn _deliver(self: &mut Self, event: E) -> Outcome {
+  fn _deliver(self: &mut Self, event: E, from: u64) -> Outcome {
     var asked: [Type.variantCount<S>() + 1]bool = {}
     var began: [Type.variantCount<S>() + 1]bool = self._active
     var outcome: Outcome = .Ignored
-    self._see(.Received, .Event(event))
+    self._see(.Received { .from = from }, .Event(event))
     for (var i = 0usize; i < self._machine.order.len; i++) {
       const leaf = self._machine.order[i]
       // A transition in one region can leave another. Skip what is no longer where it began.
@@ -2010,7 +2017,7 @@ impl<S, E, C, T, N> Actor<S, E, C, T, N> {
       }
       if (!self._isRunning()) { break }
       match self._inbox.remove(0) {
-        .Some(event) => { _ = self._deliver(event) },
+        .Some(letter) => { _ = self._deliver(letter.event, letter.from) },
         .None => { break },
       }
     }

@@ -41,8 +41,9 @@ pub enum Outcome {
 pub enum What {
   /// The actor exists. The text is the id of its machine and `parent` the actor that spawned it.
   Started { parent: u64 },
-  /// An event is about to be handled.
-  Received,
+  /// An event is about to be handled. `from` is the actor that sent it, which can be the same one,
+  /// or `NOBODY` when it came from outside.
+  Received { from: u64 },
   /// What came of it.
   Answered(Outcome),
   /// A timer of a state went off. The text is the state.
@@ -73,7 +74,8 @@ pub owned struct Seen {
 
 /// What a tree can do with an actor without its types. The first argument is always the actor.
 pub struct Deeds {
-  pub mail: *fn(*void, *const void) -> bool,
+  /// The event, then the actor it is from.
+  pub mail: *fn(*void, *const void, u64) -> bool,
   pub wake: *fn(*void, u64),
   pub deadline: *fn(*void) -> u64,
   pub fire: *fn(*void, u64),
@@ -117,7 +119,9 @@ pub owned struct Tree {
   pub clock: u64,
   pub isBusy: bool,
   pub isWatched: bool,
+  /// The record. New entries go to `seen`, `shown` holds older ones, the oldest last.
   pub seen: Vec<Seen>,
+  pub shown: Vec<Seen>,
   /// Actors that are over and may still have work to hand out.
   pub over: usize,
 }
@@ -126,7 +130,7 @@ impl Tree {
   pub fn new(a: AllocRef) -> Self {
     return {
       .alloc = a, .members = Vec<Member>.new(a), .ready = Vec<u64>.new(a), .lastId = 0, .clock = 0,
-      .isBusy = false, .isWatched = false, .seen = Vec<Seen>.new(a), .over = 0,
+      .isBusy = false, .isWatched = false, .seen = Vec<Seen>.new(a), .shown = Vec<Seen>.new(a), .over = 0,
     }
   }
 
@@ -154,14 +158,24 @@ impl Tree {
   }
 
   /// Puts an event into an inbox. False when the actor is gone or takes other events.
-  pub fn mail(self: &mut Self, to: u64, events: u64, event: *const void) -> bool {
+  pub fn mail(self: &mut Self, to: u64, from: u64, events: u64, event: *const void) -> bool {
     const at = self.find(to)
     if (at < 0) { return false }
     const m = &self.members.asSlice()[@cast<usize>(at)]
     if (m.isOver || m.events != events) { return false }
     const actor = m.actor
     const put = m.deeds.mail
-    return put(actor, event)
+    return put(actor, event, from)
+  }
+
+  /// Takes the oldest entry out of the record.
+  pub fn nextSeen(self: &mut Self) -> Option<Seen> {
+    if (self.shown.isEmpty()) {
+      while let .Some(seen) = self.seen.pop() {
+        match self.shown.push(seen) { .Ok(_) => {}, .Err(_) => { return .None } }
+      }
+    }
+    return self.shown.pop()
   }
 
   /// Lets every actor handle what it was sent, until all of them rest.
