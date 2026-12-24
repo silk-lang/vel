@@ -5552,12 +5552,12 @@ fn runVelCompileCommand(
     workerChecked := SyncAllocator.new()
     build.workerAlloc = workerChecked.syncAllocRef()
     outcome := try compileGraph(build, entry.asBytes(), sources.asSlice(), objects.asSlice(), tools, &mut persist)
-    try persist.flush()
+    try persist.publish()
     return .Ok(outcome)
   }
   outcome := try compileGraph(build, entry.asBytes(), sources.asSlice(), objects.asSlice(), tools, &mut persist)
   Events.lap("record")
-  try persist.flush()
+  try persist.publish()
   Events.lap("store")
   if (opts.trace) { _ := try Events.writeLaps(&mut outcome.errors) }
   return .Ok(outcome)
