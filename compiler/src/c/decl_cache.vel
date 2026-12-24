@@ -104,6 +104,8 @@ pub struct CachedDeclDiag {
   pub noteKind: OuterNoteKind,
   /// `IdentId` of the outer declaration/tag to point the diagnostic note at on replay.
   pub noteTargetName: u32,
+  /// Message in the `DeclSession` that owns this cache, or `NO_DIAG_DETAIL`.
+  pub detailIdx: u32,
 }
 
 /// Replayed function body range bound to the current unit's `chunkInstance` and live `ordinal`.
@@ -122,6 +124,7 @@ pub struct ResolvedDeclDiag {
   pub defaultSeverity: u8,
   pub hasNote: bool,
   pub noteLoc: SourceLoc,
+  pub detailIdx: u32,
 }
 
 /// Materialized unit-local results returned by `DeclCacheStore.replayEntry`.
@@ -591,6 +594,7 @@ impl DeclCacheStore {
         .defaultSeverity = cd.defaultSeverity,
         .hasNote = hasNote,
         .noteLoc = noteLoc,
+        .detailIdx = cd.detailIdx,
       })
       d = d + 1usize
     }
@@ -725,6 +729,7 @@ test "c.decl_cache fast-path hit, pragma-change invalidation, slow-path hit, and
     .defaultSeverity = 1,
     .noteKind = OuterNoteKind.OrdinaryDecl,
     .noteTargetName = idOuter,
+    .detailIdx = ~0u32,
   }))
 
   _ = expectOk(pragma1.applyPayload("pack(push, 2)", PragmaPlacement.FileScope))

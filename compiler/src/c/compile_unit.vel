@@ -344,7 +344,6 @@ pub fn bodyDiagToCode(d: &BodyDiag) -> DiagCode {
     BodyDiagKind.SwitchExprNotInteger => DiagCode.SwitchConditionNotInteger,
     BodyDiagKind.BreakOutsideLoopOrSwitch => DiagCode.BreakOutsideLoopOrSwitch,
     BodyDiagKind.ContinueOutsideLoop => DiagCode.ContinueOutsideLoop,
-    BodyDiagKind.ReturnValueInVoidFunc => DiagCode.VoidFunctionReturnsValue,
     BodyDiagKind.EmptyReturnInNonVoidFunc => DiagCode.NonVoidFunctionReturnsEmpty,
     BodyDiagKind.ReturnTypeIncompatible => DiagCode.ReturnTypeIncompatible,
     BodyDiagKind.ReturnInNoreturnFunc => DiagCode.ReturnTypeIncompatible,
@@ -390,6 +389,7 @@ pub fn appendBodyAndReconcileDiags(
   unit: &PreprocessedUnit,
   bodies: &[TypedBody],
   reconcileDiags: &[ReconcileDiag],
+  declSess: &DeclSession,
   policy: &WarningPolicy,
 ) -> Result<bool, AllocError> {
   var fileName = defaultUnitFile(unit)
@@ -430,7 +430,7 @@ pub fn appendBodyAndReconcileDiags(
         .group = code.defaultGroup(),
         .defaultSeverity = bd.isError ? Severity.Error : Severity.Warning,
         .tokenIndex = pIdx,
-        .detail = ByteBuf.new(a),
+        .detail = try ByteBuf.fromSlice(a, declSess.getDiagDetail(bd.detailIdx)),
         .localPragmaOverrides = Vec<PragmaDelta>.new(a),
         .fromSystemHeaderMacro = bdInSys,
       }
@@ -563,6 +563,7 @@ pub fn checkBodiesAndReconcile(
     unit,
     bodies.asSlice(),
     plan.diags.asSlice(),
+    &*declSess,
     policy
   )
   return .Ok(errors)
@@ -3412,6 +3413,7 @@ fn replayParserDiagsInto(
   unit: &PreprocessedUnit,
   fileName: &[u8],
   pDiags: &[ParserDiag],
+  declSess: &DeclSession,
   policy: &WarningPolicy,
   allDiags: &mut Vec<ResolvedDiagnostic>,
 ) -> Result<bool, AllocError> {
@@ -3443,7 +3445,7 @@ fn replayParserDiagsInto(
       .group = pd.code.defaultGroup(),
       .defaultSeverity = pd.code.defaultSeverity(),
       .tokenIndex = tokKey,
-      .detail = ByteBuf.new(a),
+      .detail = try ByteBuf.fromSlice(a, declSess.getDiagDetail(pd.detailIdx)),
       .localPragmaOverrides = Vec<PragmaDelta>.new(a),
       .fromSystemHeaderMacro = false,
     }
@@ -4396,7 +4398,7 @@ pub fn compileLinkedUnit(
 
   var allDiags = Vec<ResolvedDiagnostic>.new(a)
   var fileName = defaultUnitFile(unit)
-  _ = try replayParserDiagsInto(a, unit, fileName, parsed.diags.asSlice(), policy, &mut allDiags)
+  _ = try replayParserDiagsInto(a, unit, fileName, parsed.diags.asSlice(), &*declSess, policy, &mut allDiags)
 
   var a64Frag = A64Fragment.new(a)
   var x86Frag = X86Fragment.new(a)
@@ -4461,6 +4463,7 @@ pub fn compileLinkedUnit(
     unit,
     bodies.asSlice(),
     plan.diags.asSlice(),
+    &*declSess,
     policy
   )
   if (hasResolvedError(allDiags.asSlice())) {

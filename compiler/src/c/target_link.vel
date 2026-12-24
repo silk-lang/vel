@@ -1250,6 +1250,7 @@ pub fn lowerCFileToSsaUnit(
     &ppUnit,
     bodies.asSlice(),
     plan.diags.asSlice(),
+    &declSess,
     &policy
     ))
   var rdSlice = resolvedDiags.asSlice()

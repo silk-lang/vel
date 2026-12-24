@@ -77,7 +77,6 @@ pub enum BodyDiagKind {
   SwitchExprNotInteger,
   BreakOutsideLoopOrSwitch,
   ContinueOutsideLoop,
-  ReturnValueInVoidFunc,
   EmptyReturnInNonVoidFunc,
   ReturnTypeIncompatible,
   ReturnInNoreturnFunc,
@@ -100,6 +99,8 @@ pub struct BodyDiag {
   pub parserCode: DiagCode,
   pub isError: bool,
   pub span: Span,
+  /// As in `ParserDiag`.
+  pub detailIdx: u32,
 }
 
 /// Discriminant of a checked C statement in [`TypedBody.stmts`].
@@ -474,6 +475,7 @@ impl BodyChecker {
       .parserCode = DiagCode.UnexpectedToken,
       .isError = isError,
       .span = span,
+      .detailIdx = P.NO_DIAG_DETAIL,
     })
     return .Ok(true)
   }
@@ -493,6 +495,7 @@ impl BodyChecker {
         .parserCode = pd.code,
         .isError = isErr,
         .span = pd.span,
+        .detailIdx = pd.detailIdx,
       })
     }
     return .Ok(true)
@@ -924,6 +927,7 @@ impl BodyChecker {
             .parserCode = DiagCode.FeatureDisabledVla,
             .isError = true,
             .span = decl.span,
+            .detailIdx = P.NO_DIAG_DETAIL,
           })
         }
       }
@@ -1523,7 +1527,7 @@ impl BodyChecker {
       try ScopeTable.pushScope(&mut self.parser.scope, ScopeKind.Block)
     }
     try Parser.requirePunct(&mut self.parser, Tok.TK_LPAREN, chunkPool, embedPool, idents)
-    const condId = try Parser.parseExpr(&mut self.parser, &mut *session, chunkPool, embedPool, idents)
+    const condId = try Parser.parseCondition(&mut self.parser, &mut *session, chunkPool, embedPool, idents)
     try Parser.requirePunct(&mut self.parser, Tok.TK_RPAREN, chunkPool, embedPool, idents)
     try BodyChecker.drainParserDiags(&mut *self)
     const thenStmt = try BodyChecker.parseStmt(&mut *self, &mut *session, chunkPool, embedPool, idents)
@@ -1598,7 +1602,7 @@ impl BodyChecker {
       try ScopeTable.pushScope(&mut self.parser.scope, ScopeKind.Block)
     }
     try Parser.requirePunct(&mut self.parser, Tok.TK_LPAREN, chunkPool, embedPool, idents)
-    const condId = try Parser.parseExpr(&mut self.parser, &mut *session, chunkPool, embedPool, idents)
+    const condId = try Parser.parseCondition(&mut self.parser, &mut *session, chunkPool, embedPool, idents)
     try Parser.requirePunct(&mut self.parser, Tok.TK_RPAREN, chunkPool, embedPool, idents)
     try BodyChecker.drainParserDiags(&mut *self)
     self.loopDepth = self.loopDepth + 1
@@ -1636,7 +1640,7 @@ impl BodyChecker {
       try Parser.emitDiag(&mut self.parser, DiagCode.ExpectedToken, Span.fromToken(wTok))
     }
     try Parser.requirePunct(&mut self.parser, Tok.TK_LPAREN, chunkPool, embedPool, idents)
-    const condId = try Parser.parseExpr(&mut self.parser, &mut *session, chunkPool, embedPool, idents)
+    const condId = try Parser.parseCondition(&mut self.parser, &mut *session, chunkPool, embedPool, idents)
     try Parser.requirePunct(&mut self.parser, Tok.TK_RPAREN, chunkPool, embedPool, idents)
     try Parser.requirePunct(&mut self.parser, Tok.TK_SEMI, chunkPool, embedPool, idents)
     try BodyChecker.drainParserDiags(&mut *self)
@@ -1697,7 +1701,7 @@ impl BodyChecker {
 
     var condId = NO_EXPR
     if (!(try Parser.peekPunct(&mut self.parser, Tok.TK_SEMI, chunkPool, embedPool, idents))) {
-      condId = try Parser.parseExpr(&mut self.parser, &mut *session, chunkPool, embedPool, idents)
+      condId = try Parser.parseCondition(&mut self.parser, &mut *session, chunkPool, embedPool, idents)
     }
     try Parser.requirePunct(&mut self.parser, Tok.TK_SEMI, chunkPool, embedPool, idents)
 
@@ -1807,14 +1811,9 @@ impl BodyChecker {
     }
     retExpr = try Parser.parseExpr(&mut self.parser, &mut *session, chunkPool, embedPool, idents)
     const semi = try Parser.expectPunct(&mut self.parser, Tok.TK_SEMI, chunkPool, embedPool, idents)
-    try BodyChecker.drainParserDiags(&mut *self)
     const sp = Span.merge(startSpan, Span.fromToken(semi))
-    if (isVoidRet) {
-      const retExprTy = self.parser.typed.getExpr(retExpr).ty
-      if (!(self.parser.mode.gnuExtensions && session.types.isVoid(retExprTy))) {
-        try BodyChecker.emit(&mut *self, BodyDiagKind.ReturnValueInVoidFunc, true, sp)
-      }
-    }
+    try Parser.checkReturnValue(&mut self.parser, retExpr, sp, &mut *session, idents)
+    try BodyChecker.drainParserDiags(&mut *self)
     if (self.isNoreturn) {
       try BodyChecker.emit(&mut *self, BodyDiagKind.ReturnInNoreturnFunc, false, sp)
     }
@@ -2023,7 +2022,7 @@ pub fn parseFunctionBody(
   const retTy = (fnNode.kind == TypeKind.Function) ? fnNode.inner : session.types.intType()
   const isVar = fnNode.kind == TypeKind.Function && fnNode.isVariadic
 
-  var parser = try Parser.makeForBody(a, unitChunks, body, fileScope, bodyScope, mode, target, hosted)
+  var parser = try Parser.makeForBody(a, unitChunks, body, retTy, fileScope, bodyScope, mode, target, hosted)
 
   // Push parameter scope (depth 1) and bind every named parameter!
   try ScopeTable.pushScope(&mut parser.scope, ScopeKind.Block)

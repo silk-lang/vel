@@ -1732,6 +1732,26 @@ impl TypeArena {
     return self.unqualified(fields[0].ty)
   }
 
+  /// Whether a call can pass an argument of type `argTy` to a parameter of type `paramTy`
+  /// (6.5.2.2p2): as if by assignment, or to any member of a transparent union.
+  pub fn canPassArgument(
+    self: &Self,
+    paramTy: TypeId,
+    argTy: TypeId,
+    argIsNullPtrConst: bool,
+    target: &CTarget,
+    mode: LanguageMode,
+  ) -> bool {
+    if (self.canAssign(paramTy, argTy, argIsNullPtrConst, target, mode)) { return true }
+    const n = self.node(self.lvalueConvert(paramTy))
+    if (n.kind != TypeKind.Tag || !self.tagRecord(n.tag).isTransparentUnion) { return false }
+    const fields = self.tagRecord(n.tag).fields.asSlice()
+    for (var i = 0usize; i < fields.len; i++) {
+      if (self.canAssign(fields[i].ty, argTy, argIsNullPtrConst, target, mode)) { return true }
+    }
+    return false
+  }
+
   // Whether `paramTy`, a parameter type, is a transparent union with a member compatible with `argTy`.
   fn transparentUnionAccepts(
     self: &Self,
