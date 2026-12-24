@@ -6052,8 +6052,8 @@ fn compileParsedUnit<'a>(
     }
     return .Ok(cuErr2)
   }
-  // There is nothing left that keeps LLVM from getting this.
-  if (declSess.velEnabled && cfg.backend == UnitBackend.Llvm && !cfg.emitDebug) { llvm_native.loadEarly() }
+  // There is nothing left that keeps LLVM from getting this, unless only lines moved.
+  if (declSess.velEnabled && cfg.backend == UnitBackend.Llvm && (!cfg.emitDebug || bodyCache.bodiesRun != 0)) { llvm_native.loadEarly() }
 
   stageSsa := cfg.stagesSsa()
   opt := OptOutputs.empty(a)
