@@ -61,6 +61,7 @@ import lang.driver_runtime as RT
 import lang.fiber_rt as FiberRt
 import lang.generics { TemplateEnvKind }
 import lang.llvm_codegen as LLVM
+import lang.llvm_ahead { AheadPlan, LlvmAhead }
 import lang.llvm_codegen { CcTools, ModuleCompileJob, ModuleOptions }
 import lang.module_graph as MG { ImportItem, ModuleGraph, ModuleImportEdge, ModuleNode, TestGraphResult }
 import lang.module_interface as MI { DependencyView, DependencyRef, ModuleInterface }
@@ -978,6 +979,28 @@ fn llvmCacheDir(
   return codegen_cache.directoryFor(a, outBuf.asStr())
 }
 
+// Where the output goes, or nothing.
+fn llvmOutput(a: AllocRef, opts: &CcOptions, workingDir: &[u8]) -> Result<ByteBuf, AllocError> {
+  outPath := ByteBuf.new(a)
+  if (Type.isVariant(&opts.output, .Some)) {
+    oPath := &Type.payload(&opts.output, .Some)
+    outPath = try resolveAgainst(a, workingDir, oPath.asBytes())
+  } else if (opts.action == CcAction.Link) {
+    aOut: &[u8] = "a.out"
+    outPath = try joinPath(a, workingDir, aOut)
+  }
+  return .Ok(outPath)
+}
+
+// Keep mutable linker scratch and runtime files beside the output.
+// Only immutable, content-addressed LLVM objects may cross projects.
+fn llvmObjects(a: AllocRef, opts: &CcOptions, cacheDir: &[u8]) -> Result<ByteBuf, AllocError> {
+  if (!opts.noDiskCache && Type.isVariant(&opts.cacheDir, .None)) {
+    if let .Some(root) = try PersistCache.defaultCompilerRoot(a, "") { return path_mod.join(a, root.asStr(), "llvm-obj") }
+  }
+  return ByteBuf.fromSlice(a, cacheDir)
+}
+
 fn buildLlvmNativeLinkInputs(
   a: AllocRef,
   objSlice: &[ByteBuf],
@@ -1162,14 +1185,7 @@ fn runLlvmBackend<'a>(
     }
     sji = sji + 1
   }
-  outPath := ByteBuf.new(a)
-  if (Type.isVariant(&opts.output, .Some)) {
-    oPath := &Type.payload(&opts.output, .Some)
-    outPath = try resolveAgainst(a, build.workingDir, oPath.asBytes())
-  } else if (isLink) {
-    aOut: &[u8] = "a.out"
-    outPath = try joinPath(a, build.workingDir, aOut)
-  }
+  outPath := try llvmOutput(a, opts, build.workingDir)
   cacheDir := try llvmCacheDir(a, build.workingDir, &opts.cacheDir, outPath.asBytes())
 
   // Adaptive CGU strategy matching Stage 0 `Driver.silk`.
@@ -1180,15 +1196,7 @@ fn runLlvmBackend<'a>(
   }
   nativeActive := try LLVM.nativeBackendActive(a, target, probeOpts)
   workerCount: usize = (opts.jobs > 0) ? @cast<usize>(opts.jobs) : 4
-  // Keep mutable linker scratch and runtime files beside the output.
-  // Only immutable, content-addressed LLVM objects may cross projects.
-  objectsDir := ByteBuf.new(a)
-  if (!opts.noDiskCache && Type.isVariant(&opts.cacheDir, .None)) {
-    if let .Some(root) = try PersistCache.defaultCompilerRoot(a, "") {
-      objectsDir = try path_mod.join(a, root.asStr(), "llvm-obj")
-    }
-  }
-  if (objectsDir.isEmpty()) { objectsDir = try cacheDir.clone(a) }
+  objectsDir := try llvmObjects(a, opts, cacheDir.asBytes())
   jobs := Vec<ModuleCompileJob>.new(a)
   divided := Vec<LlvmUnit>.new(a)
   // By object, where the lines of its functions start.
@@ -1319,7 +1327,7 @@ fn runLlvmBackend<'a>(
     const importBodies := isLink && !thinLto && !lines && fragSlice.len > 1 && !LLVM.isWasm(target)
     && (opts.optLevel == CcOptLevel.O2 || opts.optLevel == CcOptLevel.O3)
     const importStart := Instant.now()
-    imports := importBodies ? try bitcode_mod.crossUnitImports(a, fragSlice) : Vec<ByteBuf>.new(a)
+    imports := importBodies ? try llvm_units.copiesOf(a, fragSlice, workerCount) : Vec<ByteBuf>.new(a)
     if (importBodies && opts.trace) {
       try errOut.pushStr("[3/link] cross-unit imports (")
       try errOut.pushU64(Instant.now().since(importStart).asMs())
@@ -4015,9 +4023,21 @@ fn commitAvailable(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule, 
   return .Ok(true)
 }
 
+fn borrowsJob(ahead: &Option<LlvmAhead>) -> bool {
+  return match ahead { .Some(llvm) => llvm.lend(), .None => false }
+}
+
+fn placeOf(graph: &ModuleGraph, id: u32) -> usize {
+  const order := graph.topoOrder.asSlice()
+  for (n: usize = 0; n < order.len; n++) {
+    if (order[n] == id) { return n }
+  }
+  return order.len
+}
+
 fn scheduleModules(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule,
   queue: &Arc<VelWorkerQueue>, pool: &Arc<ModulePool>, handles: &mut Vec<ModuleHandle>, encodePerMod: bool,
-  cacheable: bool, mods: &mut Modules, persist: &mut PersistCache,
+  cacheable: bool, ahead: &mut Option<LlvmAhead>, mods: &mut Modules, persist: &mut PersistCache,
   errors: &mut ByteBuf) -> Result<bool, AllocError> {
   nodes := graph.modules.asSlice()
   tasks := Vec<VelWorkerModuleTask>.new(b.alloc)
@@ -4041,14 +4061,14 @@ fn scheduleModules(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule,
     // When only a single branch remains, the coordinator can compile it
     // directly. Its function passes can still use every other job slot.
     completed := Option<VelWorkerUnitResult>.None
-    while (!tasks.isEmpty() && reserveModule(q)) {
+    while (!tasks.isEmpty() && (reserveModule(q) || borrowsJob(ahead))) {
       if let .Some(task) = tasks.pop() {
         const id := task.modId
         spec := try moduleWorkerSpec(b, queue, encodePerMod, cacheable, persist.committed(), task)
         // The coordinator must stay available to dispatch newly unblocked
         // users. Checked allocators cannot transfer a live interface.
         static if (!Build.cfg("allocChecks")) {
-          spec.publishEarly = b.cfg.backend == CU.UnitBackend.Direct && b.cfg.optLevel != Level.O3
+          spec.publishEarly = b.cfg.backend != CU.UnitBackend.Wasm && b.cfg.optLevel != Level.O3
             && !plan.users.asSlice()[id].isEmpty()
         }
         if (active == 0 && tasks.isEmpty() && !spec.publishEarly) {
@@ -4093,6 +4113,20 @@ fn scheduleModules(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule,
     }
     const id := r.modId
     _ := q.spareJobs.fetchAdd(1, Ordering.Relaxed)
+    if let .Some(llvm) = &mut *ahead {
+      // The link is as soon for the last module when there is nothing else. Only the link knows what functions
+      // of cached modules there are to copy.
+      if (r.ok && (llvm.started() || mods.completed + 1 < nodes.len) && (!llvm.copies() || mods.reused == 0)) {
+        const node := &nodes[id]
+        const edges := node.imports.asSlice()
+        needs := Vec<usize>.new(b.workerAlloc.asAllocRef())
+        for (e: usize = 0; llvm.copies() && e < edges.len; e++) {
+          if (!edges[e].isCImport) { try needs.push(@cast<usize>(edges[e].targetModuleId)) }
+        }
+        _ := try llvm.offer(@cast<usize>(id), r.encodedLlvm.asBytes(), node.filePath.asBytes(), placeOf(graph, id), needs)
+      }
+      llvm.wake()
+    }
     if (r.ok && mods.ifaceLoaded.asSlice()[id]) {
       // The worker has already transferred ownership. Never replace a slot
       // while another worker can hold an immutable reference to it.
@@ -4106,6 +4140,29 @@ fn scheduleModules(b: BuildCtx, graph: &ModuleGraph, plan: &mut ModuleSchedule,
       plan.results.asMutSlice()[id] = .Some(r)
   }
   return .Ok(true)
+}
+
+// For a program that LLVM compiles in this process, module by module (`runLlvmBackend`).
+fn startAhead(b: BuildCtx, encodePerMod: bool, workers: usize, queue: &Arc<VelWorkerQueue>) -> Result<Option<LlvmAhead>, AllocError> {
+  const a := b.alloc
+  const opts := b.opts
+  if (b.cfg.backend != CU.UnitBackend.Llvm || !encodePerMod || opts.lto != CcLto.None || opts.differential || LLVM.isWasm(b.target)) {
+    return .Ok(.None)
+  }
+  const options: ModuleOptions = { .optLevel = opts.optLevel, .lto = CcLto.None, .wasmSjlj = false }
+  if (!(try LLVM.nativeBackendActive(a, b.target, options))) { return .Ok(.None) }
+  const wa := b.workerAlloc.asAllocRef()
+  const output := try llvmOutput(a, opts, b.workingDir)
+  const beside := try llvmCacheDir(a, b.workingDir, &opts.cacheDir, output.asBytes())
+  const lines := opts.debugLevel > 0
+  const plan: AheadPlan = {
+    .target = b.target.id(), .options = options, .directory = try llvmObjects(wa, opts, beside.asBytes()),
+    .identity = try LLVM.moduleIdentity(wa, &CcTools.none(a), b.target, options, true),
+    .movable = b.target.id() == TargetId.X8664UnknownLinuxGnu, .prefix = ByteBuf.new(wa),
+    .imports = !lines && (opts.optLevel == CcOptLevel.O2 || opts.optLevel == CcOptLevel.O3),
+    .lines = lines, .workingDir = try ByteBuf.fromSlice(wa, b.workingDir), .spare = &queue.get().spareJobs,
+  }
+  return .Ok(.Some(try LlvmAhead.new(b.workerAlloc, plan, workers)))
 }
 
 fn compileReadyModules(b: BuildCtx, graph: &ModuleGraph, workers: usize, encodePerMod: bool, cacheable: bool,
@@ -4132,8 +4189,12 @@ fn compileReadyModules(b: BuildCtx, graph: &ModuleGraph, workers: usize, encodeP
     .available = Condvar.new(),
     .finished = Mutex<Vec<VelWorkerUnitResult>>.new(try Vec<VelWorkerUnitResult>.withCapacity(wa, limit)),
   })
-  workers := Workers { .handles = try Vec<ModuleHandle>.withCapacity(b.alloc, limit) }
-  outcome := scheduleModules(b, graph, &mut plan, &queue, &pool, &mut workers.handles, encodePerMod, cacheable, mods, persist, errors)
+  threads := Workers { .handles = try Vec<ModuleHandle>.withCapacity(b.alloc, limit) }
+  ahead := try startAhead(b, encodePerMod, workers, &queue)
+  outcome := scheduleModules(b, graph, &mut plan, &queue, &pool, &mut threads.handles, encodePerMod, cacheable, &mut ahead, mods, persist, errors)
+  if let .Some(llvm) = &mut ahead {
+    llvm.finish(match &outcome { .Ok(whole) => !*whole, .Err(_) => true })
+  }
   // On early exit discard queued work and wait for in-flight jobs, which can still hold pointers
   // to published slots.
   pool.get().close()
@@ -4142,7 +4203,7 @@ fn compileReadyModules(b: BuildCtx, graph: &ModuleGraph, workers: usize, encodeP
     try errors.pushStr("vel: incomplete parallel module graph\n")
     return .Ok(false)
   }
-  mods.workers = workers
+  mods.workers = threads
   return .Ok(true)
 }
 
