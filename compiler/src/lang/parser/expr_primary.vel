@@ -597,6 +597,7 @@ fn buildConstFnSubParser(
     .nextTestIdx = 0,
     .inUnaryMinus = false,
     .keyBindings = Vec<KeyBinding>.new(p.alloc),
+    .paramDefaults = Vec<TypeId>.new(p.alloc),
   }
   return .Ok(sub)
 }
@@ -2178,7 +2179,9 @@ fn hoistClosure(
   var args = try Vec<TypeId>.fromSlice(p.alloc, session.types.node(fnTy).params.asSlice())
   const hoisted = match try Hoist.captureClosure(p, startSpan, args.asSlice(), retTy, session, chunkPool, embedPool, idents) {
     .Some(h) => h,
-    .None => { return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), startSpan))) },
+    .None => {
+      return .Ok(try p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), startSpan)))
+    },
   }
   if (!session.types.isVoid(session.types.unqualified(retTy))) { try args.push(retTy) }
   const inst = try Parser.instantiateGenericFn(p, hoisted.templateIdx, args, hoisted.span, session, chunkPool, embedPool, idents)
@@ -3914,6 +3917,10 @@ fn evalTypeQuerySingleArg(
   }
   if (sameBytes(pred, "variantCount")) {
     const szTy = session.types.sizeType(&p.target)
+    // A type parameter that call-site inference has not resolved yet stands in for any enum.
+    if (Slices.isVelInferTVarTag(&session.types, uqb)) {
+      return .Ok(try C.makeVelConstUIntExpr(p, 1, szTy, ExprKind.IntLit, endSp, session))
+    }
     if (uqb.isValid() && session.types.node(uqb).kind == TypeKind.Tag) {
       const rec = session.types.tagRecord(session.types.node(uqb).tag)
       if (rec.isComplete && (rec.kind == TypeTagKind.Enum || rec.isTaggedEnum)) {

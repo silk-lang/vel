@@ -1791,7 +1791,7 @@ impl DiagCode {
     }
     if (text[0] == 86) {
       // C0221 occupies ordinal 318. Later Vel codes follow it.
-      if (ord >= 98 && ord <= 100) { return DiagCode.fromOrdinal(221 + ord) }
+      if (ord >= 98 && ord <= 101) { return DiagCode.fromOrdinal(221 + ord) }
       if (ord < 1 || ord > 97) {
         return .None
       }
@@ -3777,7 +3777,7 @@ pub fn replayDeclDiagnostics(
   return .Ok(out)
 }
 
-test "Vel DiagCode catalog V0001..V0100, WarningPolicy replay, formatting, and outer notes" {
+test "Vel DiagCode catalog V0001..V0101, WarningPolicy replay, formatting, and outer notes" {
   var a = testAlloc()
   expectEqual<u32>(DiagCode.catalogCount(), 322)
   const c1 = expectSome<DiagCode>(DiagCode.parse("C0001"))
@@ -3788,7 +3788,7 @@ test "Vel DiagCode catalog V0001..V0100, WarningPolicy replay, formatting, and o
   expectEqual<u32>(c220.ordinal(), 220)
   expectStrEqual(c220.ledgerGroup(), "LEG-12")
 
-  // Verify Vel codes V0001..V0100 round-trip cleanly and reject out-of-range codes.
+  // Verify Vel codes V0001..V0101 round-trip cleanly and reject out-of-range codes.
   const v1 = expectSome<DiagCode>(DiagCode.parse("V0001"))
   expectEqual<u32>(v1.ordinal(), 221)
   expectStrEqual(v1.spelling(), "V0001")
@@ -3837,7 +3837,7 @@ test "Vel DiagCode catalog V0001..V0100, WarningPolicy replay, formatting, and o
     .Some(_) => { expectTrue(false) },
     .None => {},
   }
-  match DiagCode.parse("V0101") {
+  match DiagCode.parse("V0102") {
     .Some(_) => { expectTrue(false) },
     .None => {},
   }

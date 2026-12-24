@@ -13,10 +13,14 @@ import c.ident as Ident { IdentTable }
 import c.macro_table { ChunkPool }
 import c.token as Tok
 import lang.diag { DiagCode }
-import lang.generics as Gen { GenericParamBound, GenericTemplate, GenericTemplateKind, TemplateAliasMember, TemplateEnvBinding }
+import lang.generics as Gen {
+  GenericParamBound, GenericTemplate, GenericTemplateKind, TemplateAliasMember, TemplateEnvBinding
+}
 import lang.literal { Keyword }
 import lang.parser.core as C
-import lang.parser.types { DeclSession, KeyBinding, optIsNone, optIsSome, Parser, isPunct, sameBytes, appendDecU32Bytes }
+import lang.parser.types {
+  DeclSession, KeyBinding, optIsNone, optIsSome, Parser, isPunct, sameBytes, appendDecU32Bytes
+}
 import lang.token_stream as TS { CToken, CTokenKind, TokenStream }
 import lang.type as Ty { TypeId, TypeKind }
 import lang.typed_tree { Span }
@@ -180,6 +184,7 @@ fn registerTemplate(
     .methodName = ByteBuf.new(p.alloc),
     .targetTypeParamCount = 0,
     .targetConcreteTy = TypeId.invalid(),
+    .paramDefaults = Vec<TypeId>.new(p.alloc),
     .receiverKind = 0,
     .receiverFieldMask = 0,
     .lifetimeParamIdents = Vec<u32>.new(p.alloc),
@@ -231,11 +236,16 @@ pub fn captureClosure(
     _ = try C.expectPunct(p, Tok.TK_PIPE, chunkPool, embedPool, idents)
   }
 
-  // Every parameter that is left out must carry the value of a surrounding key.
+  // Inside a keyed entry, trailing parameters can be left out. Those that carry the value of a
+  // surrounding key give its pattern meaning, the others just go unused.
+  const NO_KEY = ~0usize
   var keys = Vec<usize>.new(p.alloc)
   var fits = count <= paramTys.len && paramTys.len <= MAX_PARAMS
   for (var i = count; fits && i < paramTys.len; i++) {
-    if let .Some(k) = bindingFor(p, paramTys[i], session) { try keys.push(k) } else { fits = false }
+    if let .Some(k) = bindingFor(p, paramTys[i], session) { try keys.push(k) } else {
+      try keys.push(NO_KEY)
+      fits = p.keyBindings.len() > 0
+    }
     if (i > 0) { try glue(p, ",", pipe, false, &mut toks, idents) }
     try glueIndexed(p, "__p", i, pipe, &mut toks, idents)
     try glue(p, ":", pipe, false, &mut toks, idents)
@@ -252,6 +262,7 @@ pub fn captureClosure(
   var opened = 0
   const ks = keys.asSlice()
   for (var i = 0usize; i < ks.len; i++) {
+    if (ks[i] == NO_KEY) { continue }
     const kb = &p.keyBindings.asSlice()[ks[i]]
     if (kb.pattern.len() == 0) { continue }
     // Payloads that can be copied are bound by value, like any other closure argument.

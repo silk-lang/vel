@@ -195,6 +195,8 @@ owned struct EvalState {
   errCode: DiagCode,
   errDetail: ByteBuf,
   errSpan: Span,
+  /// The error came from a `compileError`, which speaks to whoever called the function.
+  thrown: bool,
 }
 
 fn sameBytes(a: &[u8], b: &[u8]) -> bool {
@@ -1993,6 +1995,7 @@ fn evalCallInto<'a>(
   state.depth = state.depth - 1u32
   _ = state.frames.pop()
   if (state.failed) {
+    if (state.thrown && state.depth == 0) { state.errSpan = ex.span }
     return .Ok(false)
   }
   return writeCallReturn(a, state, fnBody.retTy, savedFlow, ex.span, ctx, out)
@@ -3024,6 +3027,7 @@ fn evalCompileErrorExpr<'a>(
     .Some(value) => value,
     .None => try ByteBuf.fromSlice(a, "compileError invoked in static evaluation"),
   }
+  if (!state.failed) { state.thrown = true }
   setEvalError(state, DiagCode.StaticEvalError, msgBytes, ex.span)
   return .Ok(placeholderConstVal())
 }
@@ -3259,7 +3263,9 @@ fn scanBody<'a, 'b>(a: AllocRef, scan: &mut VariantScan<'a>, bodyIdx: usize, ctx
         const init = body.getInit(ex.lhs)
         if (init.itemsLen > 0 && ctx.types.unqualified(ctx.types.unbrandValue(ex.ty)).equals(scan.target)) {
           const tagInit = body.getInit(body.initItems.at(@cast<usize>(init.itemsStart)).initId)
-          if (tagInit.constValIdx != NO_CONST) { markVariant(scan, &ctx.constVals[@cast<usize>(tagInit.constValIdx)], ctx.types) }
+          if (tagInit.constValIdx != NO_CONST) {
+            markVariant(scan, &ctx.constVals[@cast<usize>(tagInit.constValIdx)], ctx.types)
+          }
         }
       },
       ExprKind.EnumConstRef | ExprKind.StaticVal | ExprKind.DeclRef => {
@@ -3314,7 +3320,9 @@ fn evalFnVariants<'a>(
   const tagRec = ctx.types.tagRecord(ctx.types.node(ctx.types.unqualified(elemTy)).tag)
   var tags = Vec<ConstVal>.new(a)
   for (var i = 0usize; i < count; i++) {
-    if (scan.seen[i]) { try tags.push(ConstVal.fromUnsigned(tagRec.enumerators.at(i).value.toU128Bits(), elemTy)) }
+    if (scan.seen[i]) {
+      try tags.push(ConstVal.fromUnsigned(tagRec.enumerators.at(i).value.toU128Bits(), elemTy))
+    }
   }
   return .Ok(ConstVal.fromSlice(tags, elemTy, true, ex.ty))
 }
@@ -3829,6 +3837,7 @@ fn makeInitialState(a: AllocRef) -> EvalState {
     .errCode = DiagCode.StaticEvalError,
     .errDetail = ByteBuf.new(a),
     .errSpan = Span.empty(),
+    .thrown = false,
   }
 }
 
@@ -3865,7 +3874,7 @@ pub fn evalConstFnCall<'a>(
     return .Ok(EvalOutcome.Error {
       .code = state.errCode,
       .detail = detail,
-      .span = state.errSpan,
+      .span = state.thrown ? callSpan : state.errSpan,
     })
   }
   if (containsEscapingComptimeValue(&res, ctx.types, 0u32)) {
@@ -4203,6 +4212,7 @@ test "lang.static_eval const fn, static if, loops, pointers, recursion limit, an
     .retTy = intTy,
     .bodyTyped = fnUnit,
     .rootStmtId = sFnRootId,
+    .symbol = ByteBuf.new(a),
     .inProgress = false,
     .evaluatedOk = true,
   }))
@@ -4305,6 +4315,7 @@ test "lang.static_eval recursion depth limit" {
     .retTy = intTy,
     .bodyTyped = recUnit,
     .rootStmtId = sRecRootId,
+    .symbol = ByteBuf.new(a),
     .inProgress = false,
     .evaluatedOk = true,
   }))

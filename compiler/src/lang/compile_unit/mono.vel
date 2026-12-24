@@ -152,7 +152,7 @@ fn resolveUnitMonoIdx(
   // A closure hoisted out of a constant has one definition, in this module. Another module's
   // constant may copy its address, so the symbol keeps its name.
   const hoisted = @cast<usize>(entry.templateIdx) < declSess.generics.templates.len()
-    && declSess.generics.templates.asSlice()[@cast<usize>(entry.templateIdx)].nameIdent == Ident.NONE
+  && declSess.generics.templates.asSlice()[@cast<usize>(entry.templateIdx)].nameIdent == Ident.NONE
   const linkage = hoisted ? Linkage.External : Linkage.Internal
   const declId = try parsed.typed.addDecl(TypedDecl {
     .declId = NO_DECL,

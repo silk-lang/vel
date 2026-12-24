@@ -1981,7 +1981,7 @@ pub fn peekIsVelPrefixType(
         TokenStream.restore(&mut p.stream, cp)
         return .Ok(matched)
       }
-      if (sameBytes(sp, "mut") || sameBytes(sp, "unsafe")) {
+      if (sameBytes(sp, "mut") || sameBytes(sp, "unsafe") || (sawPrefix && sameBytes(sp, "effect"))) {
         const cpFnM = TokenStream.save(&p.stream)
         _ = try skip(p, chunkPool, embedPool, idents)
         var nextIsFn = false

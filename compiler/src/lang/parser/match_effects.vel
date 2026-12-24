@@ -2454,6 +2454,9 @@ pub fn parseMatchExpr(
             try C.emitDiag(p, DiagCode.MatchArmTypeMismatch, fullSpan)
           }
           resIsNpc = false
+        } else if (resTy.equals(t) && session.types.node(resTy).kind == TypeKind.Tag) {
+          // Arms of one enum keep it. C would promote them to an integer.
+          resIsNpc = false
         } else if let .Some(joined) = try session.types.conditionalResultType(
           resTy,
           t,
@@ -2612,6 +2615,11 @@ pub fn parseRunExpr(
       // `try f(x) |> Effect.op(...)`: the call is a lazy value, not a direct run.
       const dcEx = p.typed.getExpr(operandId)
       const dcCallee = p.typed.getExpr(dcEx.lhs)
+      if (dcCallee.kind != ExprKind.DeclRef || dcCallee.declKind != DeclKind.Function) {
+        // A call through a pointer has no lazy form.
+        try C.emitDiag(p, DiagCode.InvalidEffectOperand, dcEx.span)
+        return p.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), dcEx.span))
+      }
       if let .Some(dcSpec) = DeclSession.findEffectFn(session, dcCallee.declId) {
         operandId = try finishEffectFnCall(p, dcEx.lhs, dcEx.rhs, dcEx.extra, false, dcEx.span, dcSpec, session, chunkPool, embedPool, idents)
       }
@@ -2652,13 +2660,22 @@ pub fn finishRun(
     calleeDeclId = calleeEx.declId
     argsStart = operand.rhs
     argCount = operand.extra
-    if let .Some(sIdx) = DeclSession.findEffectFn(session, calleeEx.declId) {
+    const named = calleeEx.kind == ExprKind.DeclRef && calleeEx.declKind == DeclKind.Function
+    const spec = named ? DeclSession.findEffectFn(session, calleeEx.declId) : Option<usize>.None
+    if let .Some(sIdx) = spec {
       const sp0 = &session.effectFns.asSlice()[sIdx]
       resTy = sp0.meta.retTy
       errTy = sp0.meta.errTy
       wireTy = sp0.meta.wireRetTy
       opSuspendible = sp0.meta.isSuspendible
       svcs = try copyTypeIds(p.alloc, sp0.meta.services.asSlice())
+    } else if let .Some(info) = try Effects.effectFnPtrInfo(p.alloc, try session.types.decay(calleeEx.ty), &mut session.types) {
+      calleeDeclId = NO_DECL
+      resTy = info.retTy
+      errTy = info.errTy
+      wireTy = info.wireTy
+      opSuspendible = true
+      svcs = try copyTypeIds(p.alloc, info.services.asSlice())
     }
   } else {
     if (!Effects.isEffectValType(&session.types, operand.ty)) {

@@ -1275,7 +1275,7 @@ fn splitGenericCloseTokens(a: AllocRef, src: &[u8], toks: &mut Vec<FmtTok>) -> R
                 || sameBytes(sp, "-=")
                 || sameBytes(sp, "*=")
                 || sameBytes(sp, "/=")
-                || sameBytes(sp, "=")
+                || (!afterDeclKw && sameBytes(sp, "="))
                 || sameBytes(sp, "|>")
                 || sameBytes(sp, "=>")
               ) {
@@ -1521,7 +1521,7 @@ fn checkVelGenericAt(src: &[u8], toks: &[FmtTok], ltIdx: usize) -> usize {
       if (sameBytes(sp, ";") || sameBytes(sp, "{") || sameBytes(sp, "}") || sameBytes(sp, "&&") || sameBytes(sp, "||")
         || sameBytes(sp, "==") || sameBytes(sp, "!=") || sameBytes(sp, "<=") || sameBytes(sp, ">=")
         || sameBytes(sp, "+=") || sameBytes(sp, "-=") || sameBytes(sp, "*=") || sameBytes(sp, "/=")
-        || sameBytes(sp, "=") || sameBytes(sp, "|>") || sameBytes(sp, "=>")) {
+        || (!afterDeclKw && sameBytes(sp, "=")) || sameBytes(sp, "|>") || sameBytes(sp, "=>")) {
         return ~0usize
       }
       if (sameBytes(sp, "(")) { paren = paren + 1 }

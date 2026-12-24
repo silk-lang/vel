@@ -58,6 +58,7 @@ import lang.lower_ssa.state {
   unwrapMoveAndBrandExpr,
 }
 import lang.parser { DeclSession }
+import lang.scope { DeclKind }
 import lang.slices as Slices
 import lang.stmt { TypedBody }
 import lang.type { ScalarKind, TagId, TypeArena, TypeId, TypeKind }
@@ -839,17 +840,26 @@ fn lowerEffectRunCall(
   var userCount = @cast<usize>(er.argCount)
   var calleeDeclId = er.calleeDeclId
   var calleeSym = Ident.NONE
+  var calleePtrId = NO_EXPR
   if (er.isDirectCall && er.operandId != NO_EXPR && body.typed.exprRef(er.operandId).kind == ExprKind.Call) {
     const opEx = body.typed.exprRef(er.operandId)
     userStart = @cast<usize>(opEx.rhs)
     userCount = @cast<usize>(opEx.extra)
     if (opEx.lhs != NO_EXPR) {
       const ce = body.typed.exprRef(opEx.lhs)
-      if (ce.kind == ExprKind.DeclRef) {
+      if (ce.kind == ExprKind.DeclRef && ce.declKind == DeclKind.Function) {
         calleeDeclId = ce.declId
         calleeSym = ce.symIdent
+      } else {
+        calleePtrId = opEx.lhs
       }
     }
+  }
+
+  // `run f(x)` with `f: *effect fn(...)`: the pointer comes first, then the arguments.
+  var calleePtr = none()
+  if (calleePtrId != NO_EXPR) {
+    calleePtr = try ctx.callLowerExpr(calleePtrId, body, unitDecls, session, embedPool, idents)
   }
 
   // Evaluate service arguments (and, for direct calls, the user arguments before them).
@@ -880,6 +890,28 @@ fn lowerEffectRunCall(
     si = si + 1usize
   }
 
+  if (calleePtrId != NO_EXPR) {
+    const ptrTy = session.types.unbrandValue(body.typed.exprRef(calleePtrId).ty)
+    const emptySym: &[u8] = ""
+    return Calls.lowerCallValues(
+      ctx,
+      session.types.unbrandValue(session.types.node(ptrTy).inner),
+      er.wireRetTy,
+      false,
+      emptySym,
+      calleePtr,
+      false,
+      none(),
+      TypeId.invalid(),
+      vals.asSlice(),
+      tys.asSlice(),
+      body,
+      unitDecls,
+      session,
+      embedPool,
+      idents
+    )
+  }
   if (er.isDirectCall) {
     const di = @cast<usize>(calleeDeclId)
     var calleeName = Ident.NONE

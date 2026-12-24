@@ -391,6 +391,9 @@ test "ModuleCases taggedEnumsAndMatch diagnostics" {
   reject(a, "fn f(opt: &mut Option<i32>) -> i32 {\n  if let .Some(x) = opt {\n    *opt = Option<i32>.None\n    return *x\n  }\n  return 0\n}\n", DiagCode.BorrowConflict, "S5: reject mutating scrutinee while &mut if let binding is live")
   var empty = noImports(a)
   _ = checkModule(a, "enum_conditional", 1, false, "enum M { A, B, C }\nfn f(g: M, c: bool) -> bool { var m = c ? M.A : g\n  return m == .C }\n", &empty, true)
+  _ = checkModule(a, "slice_parts", 2, false, "struct P { a: i32, b: i32 }\nconst FIRST = 1\nconst T: []const P = { { FIRST, 2 }, { 3, 4 } }\nfn f(ps: &[P], n: usize) -> i32 {\n  const x: &[P] = { ps.ptr, n }\n  const y: &[P] = { unsafe { ps.ptr + 1 }, n }\n  return x[0].a + y[0].b\n}\n", &empty, true)
+  reject(a, "enum Key { A, B }\nstruct Entry { key: TagOf<Key>, value: i32 }\nconst T: []const Entry = { .A = 1, .B = 2, .A = 3 }\n", DiagCode.DuplicateKey, "S12: V0101 reject a key listed twice")
+  reject(a, "enum Key { A }\nstruct Entry { key: TagOf<Key>, value: *fn(i32) -> i32 }\nconst T: []const Entry = { .A = |x, y| x }\n", DiagCode.ClosureArityMismatch, "S12: V0043 a constant closure cannot take more than its type gives")
 }
 
 test "ModuleCases genericsAndMonoCache diagnostics" {
@@ -414,6 +417,7 @@ test "ModuleCases genericsAndMonoCache diagnostics" {
   reject(a, "struct Node<T> { v: T, }\nfn f(x: Node<Missing>) -> i32 { return 1 }\n", DiagCode.UndeclaredIdentifier, "report an unknown generic type argument")
   reject(a, "fn f() -> Missing { return 1 }\n", DiagCode.UndeclaredIdentifier, "report an unknown return type")
   reject(a, "struct T { a: i32, s: Self, }\n", DiagCode.MemberIncompleteType, "reject Self by value inside its own struct")
+  reject(a, "struct Bad<A = i32, B> { a: A, b: B }\n", DiagCode.InvalidGenericTypeParam, "S6: reject a parameter without a default after one with a default")
 }
 
 test "ModuleCases types used before their definition" {
@@ -537,6 +541,8 @@ test "ModuleCases effectsAndServices diagnostics" {
   reject(a, "interface Counter {\n  fn bump(self: &mut Self, by: i32) -> i32\n}\ninterface Other {\n  fn poke(self: &mut Self) -> i32\n}\nstruct Acc {\n  total: i32,\n}\nimpl Counter for Acc {\n  fn bump(self: &mut Self, by: i32) -> i32 { return by }\n}\nimpl Other for Acc {\n  fn poke(self: &mut Self) -> i32 { return 1 }\n}\neffect fn noSvc() -> i32 {\n  var c = Service.get<Counter>()\n  return 0\n}\n", DiagCode.ServiceNotInScope, "S10: V0056 reject Service.get for service not required")
   reject(a, "interface Counter {\n  fn bump(self: &mut Self, by: i32) -> i32\n}\ninterface Other {\n  fn poke(self: &mut Self) -> i32\n}\nstruct Acc {\n  total: i32,\n}\nimpl Counter for Acc {\n  fn bump(self: &mut Self, by: i32) -> i32 { return by }\n}\nimpl Other for Acc {\n  fn poke(self: &mut Self) -> i32 { return 1 }\n}\neffect fn plainOne() -> i32 {\n  return 1\n}\neffect fn main() -> i32 {\n  var acc: Acc = { 0 }\n  return run plainOne() |> Effect.provide(&mut acc)\n}\n", DiagCode.ServiceNotInScope, "S10: V0056 reject Effect.provide for service not required")
   reject(a, "interface Counter {\n  fn bump(self: &mut Self, by: i32) -> i32\n}\ninterface Other {\n  fn poke(self: &mut Self) -> i32\n}\nstruct Acc {\n  total: i32,\n}\nimpl Counter for Acc {\n  fn bump(self: &mut Self, by: i32) -> i32 { return by }\n}\nimpl Other for Acc {\n  fn poke(self: &mut Self) -> i32 { return 1 }\n}\neffect fn plainOne() -> i32 {\n  return 1\n}\neffect fn main() -> i32 {\n  var acc: Acc = { 0 }\n  return run plainOne() |> Effect.provide<Counter>(&mut acc)\n}\n", DiagCode.ServiceNotInScope, "S10: V0056 reject Effect.provide<Iface> for service not required")
+  reject(a, "effect fn f(n: i32) -> i32 { return n }\nfn g() -> i32 {\n  const p: *effect fn(i32) -> i32 = f\n  const lazy = p(1)\n  return 0\n}\n", DiagCode.InvalidEffectOperand, "S10: V0053 a pointer to an effect fn has no lazy form")
+  reject(a, "effect fn f(n: i32) -> i32 { return n }\nfn g() { const p: *effect fn(u32) -> i32 = f }\n", DiagCode.IncompatiblePointerConversion, "S10: reject an effect fn with other parameters")
 }
 
 test "ModuleCases brandTypes diagnostics" {

@@ -511,6 +511,21 @@ fn unifyTagTypePattern(
     return
   }
   const aRec = types.tagRecord(an.tag)
+  if (pRec.isExitWire && aRec.isExitWire) {
+    // What an `effect fn` returns, matched against the `T ! E` of a `*effect fn` parameter.
+    const pOk = pRec.variants.asSlice()[0].payloadTy
+    const aOk = aRec.variants.asSlice()[0].payloadTy
+    if (pOk.isValid()) {
+      unifyTypePattern(pOk, aOk.isValid() ? aOk : types.voidType(), false, tvars, bound, types, target, mode, hasConflict, depth + 1)
+    }
+    if (pRec.variants.len() == 3 && aRec.variants.len() == 3) {
+      unifyTypePattern(
+        pRec.variants.asSlice()[1].payloadTy, aRec.variants.asSlice()[1].payloadTy,
+        false, tvars, bound, types, target, mode, hasConflict, depth + 1
+      )
+    }
+    return
+  }
   if (unifyHeapWrapperPattern(
     pRec.identity.tagName.asBytes(),
     aRec.identity.tagName.asBytes(),
@@ -839,6 +854,30 @@ fn parseGenericDeclHeader(
   })
 }
 
+fn mixParamDefaults(base: ContentHash, defaults: &[TypeId], types: &TypeArena) -> ContentHash {
+  if (defaults.len == 0usize) { return base }
+  var s = ContentHash.stream()
+  ContentHash.append(&mut s, "vel-gen-defaults-v1:")
+  ContentHash.appendWord(&mut s, base.high, 8)
+  ContentHash.appendWord(&mut s, base.low, 8)
+  for (var i = 0usize; i < defaults.len; i++) {
+    const digest = typeDigest(types, defaults[i])
+    ContentHash.appendWord(&mut s, digest.high, 8)
+    ContentHash.appendWord(&mut s, digest.low, 8)
+  }
+  return ContentHash.finish(s)
+}
+
+/// Completes explicit type arguments with the declared defaults of the parameters left out.
+fn fillParamDefaults(args: &mut Vec<TypeId>, templateIdx: usize, session: &DeclSession) -> Result<bool, AllocError> {
+  const tmpl = session.generics.templates.at(templateIdx)
+  const count = tmpl.typeParamIdents.len()
+  const defaults = tmpl.paramDefaults.asSlice()
+  if (args.len() >= count || count - args.len() > defaults.len) { return .Ok(false) }
+  for (var i = args.len(); i < count; i++) { try args.push(defaults[defaults.len + i - count]) }
+  return .Ok(true)
+}
+
 fn registerGenericTemplateDecl(
   p: &mut Parser,
   hdr: GenericDeclHeader,
@@ -849,6 +888,7 @@ fn registerGenericTemplateDecl(
   ltIdents: Vec<u32>,
   tpIdents: Vec<u32>,
   tpBounds: Vec<GenericParamBound>,
+  defaults: Vec<TypeId>,
   tmplTokens: Vec<CToken>,
   tmplArena: ByteBuf,
   sigEndIdx: usize,
@@ -864,7 +904,8 @@ fn registerGenericTemplateDecl(
   )
   const boundHash = Gen.mixGenericBoundsHash(baseHash, tpBounds.asSlice())
   const ltHash = Gen.mixGenericLifetimeParamsHash(boundHash, ltIdents.asSlice(), idents)
-  const tokHash = Gen.mixGenericTemplateMetaHash(ltHash, hdr.isOwnedGen, hdr.isUnsafeGen, "", "", "", 0, 0, 0)
+  const defHash = mixParamDefaults(ltHash, defaults.asSlice(), &session.types)
+  const tokHash = Gen.mixGenericTemplateMetaHash(defHash, hdr.isOwnedGen, hdr.isUnsafeGen, "", "", "", 0, 0, 0)
   const tmplIdx = @cast<u32>(session.generics.templates.len())
   try session.generics.templates.push(GenericTemplate {
     .kind = hdr.tKind,
@@ -884,6 +925,7 @@ fn registerGenericTemplateDecl(
     .methodName = ByteBuf.new(p.alloc),
     .targetTypeParamCount = 0,
     .targetConcreteTy = TypeId.invalid(),
+    .paramDefaults = defaults,
     .receiverKind = 0,
     .receiverFieldMask = 0,
     .lifetimeParamIdents = ltIdents,
@@ -960,6 +1002,7 @@ pub fn parseVelGenericDecl(
     embedPool,
     idents
   )
+  const tpDefaults = replace<Vec<TypeId>>(&mut p.paramDefaults, Vec<TypeId>.new(p.alloc))
 
   var tmplTokens = Vec<CToken>.new(p.alloc)
   var tmplArena = ByteBuf.new(p.alloc)
@@ -1012,6 +1055,7 @@ pub fn parseVelGenericDecl(
     ltIdents,
     tpIdents,
     tpBounds,
+    tpDefaults,
     tmplTokens,
     tmplArena,
     sigEndIdx,
@@ -1266,7 +1310,9 @@ pub fn instantiateGenericType(
     return .Ok(session.types.intType())
   }
   const expectedCount = session.generics.templates.asSlice()[tIdx].typeParamIdents.len()
-  if (rawArgTypes.len() != expectedCount) {
+  var argTypes = rawArgTypes
+  _ = try fillParamDefaults(&mut argTypes, tIdx, session)
+  if (argTypes.len() != expectedCount) {
     try C.emitDiag(p, DiagCode.GenericArityMismatch, sp)
     return .Ok(session.types.intType())
   }
@@ -1275,7 +1321,6 @@ pub fn instantiateGenericType(
   // wraps it in `TypeKind.LifetimeApp` to preserve explicit `'a`/`'b`/`'static` bounds, `#6` §2.3).
   var rawLts = Vec<u16>.new(p.alloc)
   var hasExplicitRawLt = false
-  var argTypes = rawArgTypes
   _ = try collectAndEraseGenericTypeArgs(argTypes.asMutSlice(), &mut rawLts, &mut hasExplicitRawLt, session)
 
   try C.checkGenericBounds(p, templateIdx, argTypes.asSlice(), sp, session)
@@ -1737,13 +1782,14 @@ pub fn instantiateGenericFn(
     return .Ok(MonoFnInstResult { .monoIdx = 0, .funcTy = dummyFn })
   }
   const expectedCount = session.generics.templates.asSlice()[tIdx].typeParamIdents.len()
-  if (rawArgTypes.len() != expectedCount) {
+  var argTypes = rawArgTypes
+  _ = try fillParamDefaults(&mut argTypes, tIdx, session)
+  if (argTypes.len() != expectedCount) {
     try C.emitDiag(p, DiagCode.GenericArityMismatch, sp)
     const intTy = session.types.intType()
     const dummyFn = try session.types.functionOf(intTy, Vec<TypeId>.new(p.alloc), false, true, FuncAttrs.none())
     return .Ok(MonoFnInstResult { .monoIdx = 0, .funcTy = dummyFn })
   }
-  var argTypes = rawArgTypes
   const rawFnSlice = argTypes.asMutSlice()
   var efi = 0usize
   while (efi < rawFnSlice.len) {

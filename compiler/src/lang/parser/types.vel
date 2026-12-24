@@ -780,6 +780,8 @@ pub owned struct Parser {
   pub inUnaryMinus: bool,
   /// Keys around the initializer being parsed, outermost first (`S12e`).
   pub keyBindings: Vec<KeyBinding>,
+  /// Default types of the generic parameter list parsed last (`S6`).
+  pub paramDefaults: Vec<TypeId>,
 }
 
 /// The key of a keyed literal entry: `.Charged(receipt) = ...` binds `receipt` in the entry.

@@ -689,6 +689,7 @@ fn makeBaseParser(
     .nextTestIdx = 0,
     .inUnaryMinus = false,
     .keyBindings = Vec<KeyBinding>.new(a),
+    .paramDefaults = Vec<TypeId>.new(a),
   }
 }
 
@@ -918,6 +919,27 @@ fn keyAhead(p: &mut Parser, chunkPool: &ChunkPool, embedPool: &EmbedPool, idents
   return .Ok(found)
 }
 
+/// `{ .ptr = p, .len = n }` and `{ p, n }` spell out the two parts of a slice instead of its
+/// elements. Elements are constant, so a local variable or `unsafe` in front means parts.
+fn slicePartsAhead(p: &mut Parser, session: &DeclSession, chunkPool: &ChunkPool, embedPool: &EmbedPool, idents: &IdentTable) -> Result<bool, AllocError> {
+  const first = try C.peek(p, chunkPool, embedPool, idents)
+  if (first.kind == CTokenKind.Ident) {
+    if (sameBytes(IdentTable.spelling(idents, first.ident), "unsafe")) { return .Ok(true) }
+    return .Ok(match try ScopeTable.lookupOrdinary(&mut p.scope, first.ident) {
+      .Some(rec) => rec.kind == DeclKind.Object && rec.scopeDepth > 0 && C.getConstexprValIdx(p, session, first.ident, rec.declId) == NO_CONST,
+      .None => false,
+    })
+  }
+  if (!isPunct(first, Tok.TK_DOT)) { return .Ok(false) }
+  const cp = TokenStream.save(&p.stream)
+  _ = try C.next(p, chunkPool, embedPool, idents)
+  const name = try C.next(p, chunkPool, embedPool, idents)
+  const found = name.kind == CTokenKind.Ident && isPunct(try C.peek(p, chunkPool, embedPool, idents), Tok.TK_EQ)
+  && (sameBytes(IdentTable.spelling(idents, name.ident), "ptr") || sameBytes(IdentTable.spelling(idents, name.ident), "len"))
+  TokenStream.restore(&mut p.stream, cp)
+  return .Ok(found)
+}
+
 struct EntryKey {
   index: usize,
   span: Span,
@@ -1064,7 +1086,9 @@ fn parseSliceInitializer(
         var fields = try Vec<ConstVal>.withCapacity(p.alloc, 2)
         try fields.push(e.isUnsigned ? ConstVal.fromUnsigned(e.value.toU128Bits(), keyTy) : ConstVal.fromSigned(e.value, keyTy))
         try fields.push(try CE.cloneConstVal(p.alloc, session.getConstVal(value.constValIdx)))
-        try values.push(ConstVal.Aggregate { .elements = fields, .activeUnionMember = -1, .isUnion = false, .ty = session.types.unqualified(session.types.unbrandValue(elemTy)) })
+        try values.push(ConstVal.Aggregate {
+          .elements = fields, .activeUnionMember = -1, .isUnion = false, .ty = session.types.unqualified(session.types.unbrandValue(elemTy))
+        })
       }
     } else {
       const id = try parseSubInitializer(p, elemTy, isConstexpr, true, session, chunkPool, embedPool, idents)
@@ -1145,6 +1169,42 @@ fn closureHasValue(p: &mut Parser, chunkPool: &ChunkPool, embedPool: &EmbedPool,
   }
   TokenStream.restore(&mut p.stream, cp)
   return .Ok(value)
+}
+
+/// `.Name` where an `Option` of an enum is expected names a variant of that enum when `Option` has
+/// none by that name, so optional members take the same literals as required ones (`S12e`).
+fn optionalVariant(
+  p: &mut Parser,
+  session: &DeclSession,
+  ty: TypeId,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable,
+) -> Result<Option<usize>, AllocError> {
+  if (!ty.isValid() || session.types.node(ty).kind != TypeKind.Tag) { return .Ok(.None) }
+  const rec = session.types.tagRecord(session.types.node(ty).tag)
+  if (!rec.isTaggedEnum || rec.variants.len() != 2) { return .Ok(.None) }
+  const vs = rec.variants.asSlice()
+  if (!sameBytes(vs[0].name.asBytes(), "None") || !sameBytes(vs[1].name.asBytes(), "Some")) { return .Ok(.None) }
+  const inner = session.types.unqualified(session.types.unbrandValue(vs[1].payloadTy))
+  if (!inner.isValid() || session.types.node(inner).kind != TypeKind.Tag) { return .Ok(.None) }
+  const cp = TokenStream.save(&p.stream)
+  _ = try C.next(p, chunkPool, embedPool, idents)
+  const name = try C.next(p, chunkPool, embedPool, idents)
+  TokenStream.restore(&mut p.stream, cp)
+  if (name.kind != CTokenKind.Ident) { return .Ok(.None) }
+  const spelling = IdentTable.spelling(idents, name.ident)
+  if (sameBytes(spelling, "None") || sameBytes(spelling, "Some")) { return .Ok(.None) }
+  const target = session.types.tagRecord(session.types.node(inner).tag)
+  const es = target.enumerators.asSlice()
+  for (var i = 0usize; i < es.len; i++) {
+    if (sameBytes(es[i].name.asBytes(), spelling)) { return .Ok(.Some(1)) }
+  }
+  const ts = target.variants.asSlice()
+  for (var i = 0usize; i < ts.len; i++) {
+    if (sameBytes(ts[i].name.asBytes(), spelling)) { return .Ok(.Some(1)) }
+  }
+  return .Ok(.None)
 }
 
 /// The variant of a tagged enum that a closure literal stands for: the only one whose payload is
@@ -1860,7 +1920,8 @@ fn parseBracedInitializer(
     })
   }
 
-  if (p.velEnabled && Slices.isSliceFatPtrType(&session.types, dst) && Slices.sliceIsConst(&session.types, dst)) {
+  if (p.velEnabled && Slices.isSliceFatPtrType(&session.types, dst) && Slices.sliceIsConst(&session.types, dst)
+    && !(try slicePartsAhead(p, session, chunkPool, embedPool, idents))) {
     return parseSliceInitializer(p, targetTy, dst, startSpan, isConstexpr, requireConst, session, chunkPool, embedPool, idents)
   }
 
@@ -1955,6 +2016,17 @@ pub fn parseInitializerForStorage(
       Span.fromToken(st),
       session
     )
+  }
+
+  if (p.velEnabled && isPunct(tok, Tok.TK_DOT)) {
+    if let .Some(vi) = try optionalVariant(p, session, dst, chunkPool, embedPool, idents) {
+      const innerTy = session.types.tagRecord(session.types.node(dst).tag).variants.asSlice()[vi].payloadTy
+      const innerId = try parseInitializerForStorage(p, innerTy, isConstexpr, requireConst, materializeValue, session, chunkPool, embedPool, idents)
+      const inner = p.typed.getInit(innerId)
+      const value = try ME.finishEnumVariantValue(p, session.types.unqualified(dst), vi, innerId, inner.isConst, inner.constValIdx, inner.span, inner.span, session)
+      const checked = try checkScalarInitExpr(p, targetTy, value, isConstexpr, requireConst, session)
+      return .Ok(try p.typed.addInit(checked))
+    }
   }
 
   // A closure literal selects the function variant of an enum such as `Option<*fn() -> T>`.
@@ -3862,6 +3934,7 @@ pub fn parseExternalDecl(
             .methodName = ByteBuf.new(p.alloc),
             .targetTypeParamCount = 0,
             .targetConcreteTy = TypeId.invalid(),
+            .paramDefaults = Vec<TypeId>.new(p.alloc),
             .receiverKind = 0,
             .receiverFieldMask = 0,
             .lifetimeParamIdents = Vec<u32>.new(p.alloc),
@@ -4164,6 +4237,7 @@ fn ensurePreludeEnumTemplate(
     .methodName = ByteBuf.new(a),
     .targetTypeParamCount = 0,
     .targetConcreteTy = TypeId.invalid(),
+    .paramDefaults = Vec<TypeId>.new(a),
     .receiverKind = 0,
     .receiverFieldMask = 0,
     .lifetimeParamIdents = Vec<u32>.new(a),
@@ -4279,6 +4353,7 @@ fn ensurePreludeFnTemplate(
     .methodName = ByteBuf.new(a),
     .targetTypeParamCount = 0,
     .targetConcreteTy = TypeId.invalid(),
+    .paramDefaults = Vec<TypeId>.new(a),
     .receiverKind = 0,
     .receiverFieldMask = 0,
     .lifetimeParamIdents = Vec<u32>.new(a),
@@ -4866,6 +4941,7 @@ fn injectVelPrelude(
         .methodName = ByteBuf.new(a),
         .targetTypeParamCount = 0,
         .targetConcreteTy = TypeId.invalid(),
+        .paramDefaults = Vec<TypeId>.new(a),
         .receiverKind = 0,
         .receiverFieldMask = 0,
         .lifetimeParamIdents = Vec<u32>.new(a),
