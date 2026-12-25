@@ -27,6 +27,7 @@ import backend.aarch64_object {
 }
 import backend.dwarf_debug { DwarfUnit }
 import backend.dwarf_link { DebugImage }
+import backend.bitcode { runtimeDemandBit }
 import backend.fragment_icf as fragment_icf
 import backend.fragment_icf { AddressSignificance }
 import backend.ssa_data as ssa_data
@@ -1364,23 +1365,6 @@ fn appendA64ComplexDivHelpersIfNeeded(a: AllocRef, frag: &mut A64Fragment) -> Re
   return .Ok(true)
 }
 
-fn x86FragNeedsSymbol(frag: &X86Fragment, sym: &[u8]) -> bool {
-  var fns = frag.functions.asSlice()
-  var fi: usize = 0
-  while (fi < fns.len) {
-    var syms = fns[fi].symbols.asSlice()
-    var si: usize = 0
-    while (si < syms.len) {
-      if (sameBytes(syms[si].asBytes(), sym)) {
-        return true
-      }
-      si = si + 1
-    }
-    fi = fi + 1
-  }
-  return false
-}
-
 fn x86FragDefinesSymbol(frag: &X86Fragment, sym: &[u8]) -> bool {
   var fns = frag.functions.asSlice()
   var fi: usize = 0
@@ -1697,159 +1681,55 @@ fn x86FragNeedsInt128Helpers(frag: &X86Fragment) -> bool {
   return false
 }
 
-fn a64UnitsNeedAnySymbol(units: &[CompiledUnit], syms: &[&[u8]]) -> bool {
-  var si: usize = 0
-  while (si < syms.len) {
-    var targetSym = syms[si]
-    var needed = false
-    var defined = false
-    var ui: usize = 0
-    while (ui < units.len) {
-      var frag = &units[ui].a64Fragment
-      if (a64FragNeedsSymbol(frag, targetSym)) {
-        needed = true
-      }
-      if (a64FragDefinesSymbol(frag, targetSym)) {
-        defined = true
-      }
-      var xfrag = &units[ui].x86Fragment
-      if (x86FragNeedsSymbol(xfrag, targetSym)) {
-        needed = true
-      }
-      if (x86FragDefinesSymbol(xfrag, targetSym)) {
-        defined = true
-      }
-      ui = ui + 1
+fn callsMissingRuntime(units: &[CompiledUnit], called: &[ByteBuf], bit: u8) -> bool {
+  for (var i: usize = 0; i < called.len; i++) {
+    const name = called[i].asBytes()
+    if (runtimeDemandBit(name) != bit) { continue }
+    var isDefined = false
+    for (var u: usize = 0; u < units.len && !isDefined; u++) {
+      isDefined = a64FragDefinesSymbol(&units[u].a64Fragment, name) || x86FragDefinesSymbol(&units[u].x86Fragment, name)
     }
-    if (needed && !defined) {
-      return true
-    }
-    si = si + 1
+    if (!isDefined) { return true }
   }
   return false
 }
 
-/// Returns `true` when any linked A64 unit references a non-lock-free `RT-3` `libatomic` helper
-/// that no user unit already defines.
+// Whether the units call a helper of the runtime group `bit` (see `runtimeDemandBit`) that none defines.
+fn unitsNeedRuntime(units: &[CompiledUnit], bit: u8) -> bool {
+  for (var u: usize = 0; u < units.len; u++) {
+    const a64 = units[u].a64Fragment.functions.asSlice()
+    for (var f: usize = 0; f < a64.len; f++) {
+      if (callsMissingRuntime(units, a64[f].symbols.asSlice(), bit)) { return true }
+    }
+    const x86 = units[u].x86Fragment.functions.asSlice()
+    for (var f: usize = 0; f < x86.len; f++) {
+      if (callsMissingRuntime(units, x86[f].symbols.asSlice(), bit)) { return true }
+    }
+  }
+  return false
+}
+
+/// Whether a linked unit calls a `libatomic` function for objects without lock-free access (`RT-3`)
+/// that no unit defines.
 pub fn a64UnitsNeedAtomicRt(units: &[CompiledUnit]) -> bool {
-  var s0: &[u8] = "__atomic_load"
-  var s1: &[u8] = "__atomic_store"
-  var s2: &[u8] = "__atomic_exchange"
-  var s3: &[u8] = "__atomic_compare_exchange"
-  var s4: &[u8] = "__atomic_is_lock_free"
-  var syms: [5]&[u8] = { s0, s1, s2, s3, s4 }
-  return a64UnitsNeedAnySymbol(units, syms[0..5])
+  return unitsNeedRuntime(units, 1)
 }
 
-fn startsWithBytesCu(text: &[u8], prefix: &[u8]) -> bool {
-  if (text.len < prefix.len) {
-    return false
-  }
-  var i: usize = 0
-  while (i < prefix.len) {
-    if (text[i] != prefix[i]) {
-      return false
-    }
-    i = i + 1
-  }
-  return true
-}
-
-fn a64FragNeedsPrefix(frag: &A64Fragment, prefix: &[u8]) -> bool {
-  var fns = frag.functions.asSlice()
-  var fi: usize = 0
-  while (fi < fns.len) {
-    var syms = fns[fi].symbols.asSlice()
-    var si: usize = 0
-    while (si < syms.len) {
-      if (startsWithBytesCu(syms[si].asBytes(), prefix)) {
-        return true
-      }
-      si = si + 1
-    }
-    fi = fi + 1
-  }
-  return false
-}
-
-fn a64UnitsNeedPrefix(units: &[CompiledUnit], prefix: &[u8]) -> bool {
-  var ui: usize = 0
-  while (ui < units.len) {
-    if (a64FragNeedsPrefix(&units[ui].a64Fragment, prefix)) {
-      return true
-    }
-    ui = ui + 1
-  }
-  return false
-}
-
-/// Returns `true` when any linked A64 unit references an `RT-2` complex/soft-float helper
-/// (`__muldc3`/`__mulsc3`/`__divdc3`/`__divsc3`/`__extendhfsf2`/`__truncsfhf2`/`__*tf*`) not defined by user units.
+/// Whether a linked unit calls a helper for complex, half, extended or quadruple precision numbers
+/// (`RT-2`) that no unit defines.
 pub fn a64UnitsNeedFloatRt(units: &[CompiledUnit]) -> bool {
-  var s0: &[u8] = "__muldc3"
-  var s1: &[u8] = "__mulsc3"
-  var s2: &[u8] = "__divdc3"
-  var s3: &[u8] = "__divsc3"
-  var s4: &[u8] = "__extendhfsf2"
-  var s5: &[u8] = "__truncsfhf2"
-  var s6: &[u8] = "__truncdfhf2"
-  var s7: &[u8] = "__addtf3"
-  var s8: &[u8] = "__subtf3"
-  var s9: &[u8] = "__multf3"
-  var s10: &[u8] = "__divtf3"
-  var s11: &[u8] = "__eqtf2"
-  var s12: &[u8] = "__netf2"
-  var s13: &[u8] = "__lttf2"
-  var s14: &[u8] = "__letf2"
-  var s15: &[u8] = "__gttf2"
-  var s16: &[u8] = "__getf2"
-  var s17: &[u8] = "__extendsftf2"
-  var s18: &[u8] = "__extenddftf2"
-  var s19: &[u8] = "__trunctfsf2"
-  var s20: &[u8] = "__trunctfdf2"
-  var s21: &[u8] = "__floatditf"
-  var s22: &[u8] = "__fixtfdi"
-  var s23: &[u8] = "__addxf3"
-  var s24: &[u8] = "__subxf3"
-  var s25: &[u8] = "__mulxf3"
-  var s26: &[u8] = "__divxf3"
-  var s27: &[u8] = "__eqxf2"
-  var s28: &[u8] = "__nexf2"
-  var s29: &[u8] = "__ltxf2"
-  var s30: &[u8] = "__lexf2"
-  var s31: &[u8] = "__gtxf2"
-  var s32: &[u8] = "__gexf2"
-  var s33: &[u8] = "__unordxf2"
-  var s34: &[u8] = "__extendsfxf2"
-  var s35: &[u8] = "__extenddfxf2"
-  var s36: &[u8] = "__truncxfsf2"
-  var s37: &[u8] = "__truncxfdf2"
-  var s38: &[u8] = "__floatdixf"
-  var s39: &[u8] = "__floatundixf"
-  var s40: &[u8] = "__fixxfdi"
-  var syms: [41]&[u8] = {
-    s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16, s17, s18, s19,
-    s20, s21, s22, s23, s24, s25, s26, s27, s28, s29, s30, s31, s32, s33, s34, s35, s36, s37,
-    s38, s39, s40,
-  }
-  return a64UnitsNeedAnySymbol(units, syms[0..41])
+  return unitsNeedRuntime(units, 4)
 }
 
-/// Returns `true` when any linked A64 unit references an `RT-2` IEEE 754 BID decimal floating helper
-/// (`__bid_*` / `__silk_bid_*`).
+/// Whether a linked unit calls an IEEE 754 BID decimal floating helper (`__bid_*` / `__silk_bid_*`).
 pub fn a64UnitsNeedDecimalRt(units: &[CompiledUnit]) -> bool {
-  var p0: &[u8] = "__bid_"
-  var p1: &[u8] = "__silk_bid_"
-  return a64UnitsNeedPrefix(units, p0) || a64UnitsNeedPrefix(units, p1)
+  return unitsNeedRuntime(units, 2)
 }
 
-/// Returns `true` when any linked A64 unit references a wide `_BitInt` or 128-bit integer runtime
-/// helper (`__silk_bitint_*` / `__udivti3` / `__divti3` / etc.).
+/// Whether a linked unit calls a wide `_BitInt` helper (`__silk_bitint_*`), or an A64 unit a helper for
+/// 128-bit division.
 pub fn a64UnitsNeedIntRt(units: &[CompiledUnit]) -> bool {
-  var p0: &[u8] = "__silk_bitint_"
-  if (a64UnitsNeedPrefix(units, p0)) {
-    return true
-  }
+  if (unitsNeedRuntime(units, 8)) { return true }
   var ui: usize = 0
   while (ui < units.len) {
     if (a64FragNeedsInt128Helpers(&units[ui].a64Fragment)) {

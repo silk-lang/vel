@@ -477,3 +477,117 @@ void SILK_RT_PREFIX(__silk_bitint_sdivmod)(
     else { for (uint32_t i = 0; i < n; i++) r[i] = ur[i]; }
   }
 }
+
+/* The magnitude of `a`, whose limbs are all in `out`. Returns whether `a` is negative. */
+static int silk_magnitude(uint32_t *out, const uint32_t *a, uint32_t bits, int32_t is_signed) {
+  if (is_signed && silk_bit_get(a, bits - 1u)) {
+    silk_u_neg(out, a, bits);
+    return 1;
+  }
+  for (uint32_t i = 0; i < silk_limbs(bits); i++) out[i] = a[i];
+  silk_mask_top(out, bits);
+  return 0;
+}
+
+/* Converts `a` to a binary128 number (low word first) of at most `precision` significant bits,
+ * rounded to even, which the narrower type then holds exactly or not at all. */
+void SILK_RT_PREFIX(__silk_bitint_to_real)(
+    uint64_t *out, const uint32_t *a, uint32_t bits, int32_t is_signed, uint32_t precision) {
+  uint32_t m[64];
+  uint64_t sign = silk_magnitude(m, a, bits, is_signed) ? 1ULL << 63 : 0;
+  uint32_t length = bits;
+  while (length > 0u && !silk_bit_get(m, length - 1u)) length--;
+  out[0] = 0;
+  out[1] = sign;
+  if (length == 0u) return;
+  silk_u128 top = 0;
+  for (uint32_t i = 0; i < precision; i++) {
+    top = (top << 1) | (silk_u128)(i < length ? silk_bit_get(m, length - 1u - i) : 0);
+  }
+  if (length > precision) {
+    uint32_t below = length - precision;
+    int more = 0;
+    for (uint32_t i = 0; i + 1u < below; i++) more |= silk_bit_get(m, i);
+    if (silk_bit_get(m, below - 1u) && (more || (top & 1u))) top++;
+    if (top >> precision) {
+      top >>= 1;
+      length++;
+    }
+  }
+  top <<= 113u - precision;
+  out[0] = (uint64_t)top;
+  out[1] = sign | ((uint64_t)(16382u + length) << 48) | ((uint64_t)(top >> 64) & 0xffffffffffffULL);
+}
+
+/* Converts a finite binary128 number to an integer of `bits` bits, discarding its fraction. */
+void SILK_RT_PREFIX(__silk_bitint_from_real)(uint32_t *dst, const uint64_t *in, uint32_t bits) {
+  uint32_t n = silk_limbs(bits);
+  int32_t shift = (int32_t)((in[1] >> 48) & 0x7fffu) - 16383 - 112;
+  silk_u128 m = ((silk_u128)((in[1] & 0xffffffffffffULL) | (1ULL << 48)) << 64) | in[0];
+  for (uint32_t i = 0; i < n; i++) dst[i] = 0u;
+  for (int32_t i = shift < 0 ? -shift : 0; i < 113 && i + shift < (int32_t)bits; i++) {
+    if ((m >> i) & 1u) silk_bit_set(dst, (uint32_t)(i + shift));
+  }
+  if (in[1] >> 63) silk_u_neg(dst, dst, bits);
+}
+
+static uint32_t silk_u_divide_by_10(uint32_t *m, uint32_t n) {
+  uint64_t rem = 0;
+  for (uint32_t i = n; i > 0u; i--) {
+    uint64_t cur = (rem << 32) | m[i - 1u];
+    m[i - 1u] = (uint32_t)(cur / 10u);
+    rem = cur % 10u;
+  }
+  return (uint32_t)rem;
+}
+
+/* Converts `a` to a decimal128 number (low word first) of at most `digits` digits, rounded to even. */
+void SILK_RT_PREFIX(__silk_bitint_to_decimal)(
+    uint64_t *out, const uint32_t *a, uint32_t bits, int32_t is_signed, uint32_t digits) {
+  uint32_t m[64];
+  uint32_t n = silk_limbs(bits);
+  uint64_t sign = silk_magnitude(m, a, bits, is_signed) ? 1ULL << 63 : 0;
+  silk_u128 limit = 1;
+  for (uint32_t i = 0; i < digits; i++) limit *= 10u;
+  uint64_t exponent = 6176;
+  uint32_t last = 0;
+  int more = 0;
+  silk_u128 c = 0;
+  for (;;) {
+    int is_wide = 0;
+    for (uint32_t i = 4; i < n; i++) is_wide |= m[i] != 0u;
+    c = 0;
+    for (uint32_t i = n < 4u ? n : 4u; i > 0u; i--) c = (c << 32) | m[i - 1u];
+    if (!is_wide && c < limit) break;
+    more |= last != 0u;
+    last = silk_u_divide_by_10(m, n);
+    exponent++;
+  }
+  if (last > 5u || (last == 5u && (more || (c & 1u)))) c++;
+  if (c == limit) {
+    c = limit / 10u;
+    exponent++;
+  }
+  out[0] = (uint64_t)c;
+  out[1] = sign | (exponent << 49) | (uint64_t)(c >> 64);
+}
+
+/* Converts a finite decimal128 number to an integer of `bits` bits, discarding its fraction. */
+void SILK_RT_PREFIX(__silk_bitint_from_decimal)(uint32_t *dst, const uint64_t *in, uint32_t bits) {
+  uint32_t n = silk_limbs(bits);
+  silk_u128 c = ((silk_u128)(in[1] & 0x1ffffffffffffULL) << 64) | in[0];
+  int32_t exponent = (int32_t)((in[1] >> 49) & 0x3fffu) - 6176;
+  if (((in[1] >> 61) & 3u) == 3u) c = 0;
+  for (; exponent < 0 && c != 0; exponent++) c /= 10u;
+  for (uint32_t i = 0; i < n; i++) dst[i] = i < 4u ? (uint32_t)(c >> (32u * i)) : 0u;
+  for (; exponent > 0 && c != 0; exponent--) {
+    uint64_t carry = 0;
+    for (uint32_t i = 0; i < n; i++) {
+      carry += (uint64_t)dst[i] * 10u;
+      dst[i] = (uint32_t)carry;
+      carry >>= 32;
+    }
+  }
+  silk_mask_top(dst, bits);
+  if (in[1] >> 63) silk_u_neg(dst, dst, bits);
+}

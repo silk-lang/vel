@@ -125,7 +125,8 @@ pub fn computeHighFree(a: AllocRef, function: &SsaFunction) -> Result<Vec<u8>, A
     var stores = false
     match inst.operation {
       Operation.Store { .. } => { stores = true },
-      Operation.Binary { operation } => { arithmetic = keepsLowBits(operation) },
+      // What combines two flags leaves the register as it is, and its readers rely on that.
+      Operation.Binary { operation } => { arithmetic = inst.kind.bits != 1 && keepsLowBits(operation) },
       Operation.Compare { .. } => { arithmetic = true },
       Operation.Cast { operation } => {
         const bits = function.kindOf(ops[0]).bits

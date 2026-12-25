@@ -52,6 +52,7 @@ import c.ident { IdentTable }
 import c.inline_asm { AsmCode, UNTIED }
 import c.layout as Layout
 import c.layout { FieldLayout, RecordLayout }
+import c.library_functions { isLibraryFunction, libraryFunction, librarySymbol }
 import c.loc as Loc
 import c.loc { LineCol, LineDirectiveMark }
 import c.lower_data as LD
@@ -60,6 +61,7 @@ import c.macro_table { ChunkPool, PpToken }
 import c.parser as P
 import c.parser { DeclSession, parseTranslationUnit }
 import c.pragma_state { StdcSwitch }
+import c.real { Real, RealFormat }
 import c.scope { BodyScope, DeclKind, Linkage }
 import c.standard { LanguageMode }
 import c.stmt {
@@ -206,6 +208,13 @@ fn toAbiExtension(ext: Extension) -> AbiExtension {
   }
 }
 
+// How a function of the runtime takes or returns a number: as an integer or a floating-point number, as
+// two 64-bit integers, or as the C ABI passes binary128, x87 extended and binary16 numbers.
+enum NumberForm { Plain, Pair, Quad, X87, Half }
+
+// The two letters for a format in the names of runtime functions, and how the numbers travel.
+struct NumberMode<'a> { name: &'a [u8], form: NumberForm, kind: Kind }
+
 /// The kind of a binary128 number that a register of floating-point numbers holds.
 fn quadKind() -> Kind {
   return Kind.vector(Kind.floating(64), 2)
@@ -324,14 +333,15 @@ fn isFloat16CType(types: &TypeArena, ty: TypeId) -> bool {
   return n.kind == TypeKind.Scalar && (n.scalar == ScalarKind.Float16 || n.scalar == ScalarKind.ImaginaryFloat16)
 }
 
-fn isFloat128CType(types: &TypeArena, ty: TypeId) -> bool {
+// Whether numbers of the real or imaginary type `ty` have the binary128 format.
+fn isQuadCType(types: &TypeArena, ty: TypeId, target: &CTarget) -> bool {
   if (!ty.isValid()) { return false }
-  const u = types.lvalueConvert(ty)
-  const n = types.node(u)
-  if (n.kind != TypeKind.Scalar) { return false }
-  return match n.scalar {
+  const node = types.valueNode(ty)
+  if (node.kind != TypeKind.Scalar) { return false }
+  return match node.scalar {
     ScalarKind.Float128 | ScalarKind.Float64x | ScalarKind.Float128x
       | ScalarKind.ImaginaryFloat128 | ScalarKind.ImaginaryFloat64x | ScalarKind.ImaginaryFloat128x => true,
+    ScalarKind.LongDouble | ScalarKind.ImaginaryLongDouble => target.longDoubleFormat() == LongDoubleFormat.Binary128,
     _ => false,
   }
 }
@@ -344,45 +354,6 @@ fn isX87LongDoubleCType(types: &TypeArena, ty: TypeId, target: &CTarget) -> bool
     && (n.scalar == ScalarKind.LongDouble || n.scalar == ScalarKind.ImaginaryLongDouble)
 }
 
-fn f64BitsToX87LoSsa(bits: u64) -> u64 {
-  const exp = ((bits >> 52) & 0x7ff)
-  const frac = (bits & 0x000fffffffffffffu64)
-  if (exp == 0x7ff) {
-    if (frac == 0) { return 0x8000000000000000u64 }
-    return (0xc000000000000000u64 | (frac << 11))
-  }
-  if (exp == 0) {
-    if (frac == 0) { return 0 }
-    var m = frac
-    while ((m & 0x0010000000000000u64) == 0) {
-      m = (m << 1)
-    }
-    return (m << 11)
-  }
-  return (0x8000000000000000u64 | (frac << 11))
-}
-
-fn f64BitsToX87HiSsa(bits: u64) -> u64 {
-  const sign = ((bits >> 63) << 15)
-  const exp = ((bits >> 52) & 0x7ff)
-  const frac = (bits & 0x000fffffffffffffu64)
-  if (exp == 0x7ff) {
-    return (sign | 0x7fff)
-  }
-  if (exp == 0) {
-    if (frac == 0) { return sign }
-    var m = frac
-    var e80: i64 = (1 - 1023) + 16383
-    while ((m & 0x0010000000000000u64) == 0) {
-      m = (m << 1)
-      e80 = e80 - 1
-    }
-    return (sign | @cast<u64>(e80))
-  }
-  const e80 = (@cast<i64>(exp) - 1023) + 16383
-  return (sign | @cast<u64>(e80))
-}
-
 fn sameBytesSsa(a: &[u8], b: &[u8]) -> bool {
   if (a.len != b.len) { return false }
   var i = 0usize
@@ -391,6 +362,14 @@ fn sameBytesSsa(a: &[u8], b: &[u8]) -> bool {
     i = i + 1usize
   }
   return true
+}
+
+// The place of a floating format among the others: a conversion to a later one is an "extend".
+fn modeRank(name: &[u8]) -> usize {
+  const order: &[u8] = "hfsfsddfddxftftd"
+  var at = 0usize
+  while (at < order.len && !sameBytesSsa(order[at..at + 2], name)) { at += 2 }
+  return at
 }
 
 fn emptyU64() -> &'static [u64] {
@@ -446,7 +425,9 @@ fn resolveFileLinkSymbol(
       return .Ok(try ByteBuf.fromSlice(a, raw))
     }
   }
-  return .Ok(try ByteBuf.fromSlice(a, idents.spelling(symIdent)))
+  const name = idents.spelling(symIdent)
+  if (!fact.occupied && isLibraryFunction(name)) { return ByteBuf.fromSlice(a, librarySymbol(name, target)) }
+  return .Ok(try ByteBuf.fromSlice(a, name))
 }
 
 /// Build once per emitted unit. At most half the slots are occupied, so each
@@ -510,6 +491,27 @@ fn isLocallyDefinedFunc(symIdent: u32, unitDecls: &[TypedDecl]) -> bool {
     i = i + 1usize
   }
   return false
+}
+
+// The bits of a floating number, all of them and without the sign, and what they are compared with.
+struct NumberBits {
+  whole: u64,
+  magnitude: u64,
+  signMask: u64,
+  infinity: u64,
+  leastNormal: u64,
+}
+
+enum ComplexPart { None, Real, Imaginary, Conjugate }
+
+/// What the library function `name` does with a complex number whose parts are of type `scalar`.
+fn complexPart(name: &[u8], scalar: ScalarKind) -> ComplexPart {
+  const suffix = scalar == ScalarKind.Float ? 'f' : scalar == ScalarKind.LongDouble ? 'l' : scalar == ScalarKind.Double ? '\0' : '?'
+  const length = name.len - (suffix != '\0' && name.len > 0 ? 1usize : 0usize)
+  if (suffix != '\0' && (length == name.len || name[length] != suffix)) { return ComplexPart.None }
+  if (sameBytesSsa(name[0..length], "creal")) { return ComplexPart.Real }
+  if (sameBytesSsa(name[0..length], "cimag")) { return ComplexPart.Imaginary }
+  return sameBytesSsa(name[0..length], "conj") ? ComplexPart.Conjugate : ComplexPart.None
 }
 
 /// The library function that takes an absolute value of this type and returns it.
@@ -589,6 +591,15 @@ fn isReturnsTwiceTarget(symIdent: u32, facts: &[LinkFact], idents: &IdentTable) 
   return facts[linkFactSlot(facts, symIdent)].returnsTwice
 }
 
+fn doesNotReturn(symIdent: u32, facts: &[LinkFact], idents: &IdentTable) -> bool {
+  const fact = &facts[linkFactSlot(facts, symIdent)]
+  if (fact.occupied) { return fact.noReturn }
+  return match libraryFunction(idents.spelling(symIdent)) {
+    .Some(library) => library.isNoreturn(),
+    .None => false,
+  }
+}
+
 fn scalarBitWidth(types: &TypeArena, ty: TypeId, target: &CTarget) -> usize {
   const u = types.unqualified(ty)
   const n = types.node(u)
@@ -638,10 +649,8 @@ fn cTypeToSsaKind(types: &TypeArena, ty: TypeId, target: &CTarget) -> Kind {
         return Kind.floating(64)
       },
       ScalarKind.LongDouble | ScalarKind.ImaginaryLongDouble => {
-        if (target.longDoubleFormat() == LongDoubleFormat.X87Extended80) {
-          return Kind.integer(128)
-        }
-        return Kind.floating(64)
+        if (target.longDoubleFormat() == LongDoubleFormat.Binary64) { return Kind.floating(64) }
+        return Kind.integer(128)
       },
       ScalarKind.Float16 | ScalarKind.ImaginaryFloat16 => { return Kind.integer(16) },
       ScalarKind.Float128 | ScalarKind.Float64x | ScalarKind.Float128x
@@ -958,59 +967,6 @@ fn bodyHasLabelDiff(body: &TypedBody) -> bool {
   return false
 }
 
-fn f64BitsToF16Ssa(bits: u64) -> u64 {
-  const sign = (bits >> 63)
-  const exp = ((bits >> 52) & 0x7ff)
-  const frac = (bits & 0x000fffffffffffffu64)
-  if (exp == 0x7ff) {
-    const f16Frac: u64 = (frac != 0) ? (0x0200) : (0)
-    return ((sign << 15) | (0x7c00 | f16Frac))
-  }
-  if (exp == 0 && frac == 0) {
-    return (sign << 15)
-  }
-  const unbiased = @cast<i64>(exp) - 1023
-  const newExp = unbiased + 15
-  if (newExp >= 31) {
-    return ((sign << 15) | 0x7c00)
-  }
-  if (newExp <= 0) {
-    const shift = 1 - newExp
-    if (shift > 11) { return (sign << 15) }
-    const fullSig = ((1u64 << 52) | frac)
-    const mant = (fullSig >> @cast<u64>(42 + shift))
-    return ((sign << 15) | mant)
-  }
-  const mant = (frac >> 42)
-  const roundBit = ((frac >> 41) & 1)
-  const sticky = (frac & 0x000001ffffffffffu64) != 0
-  var res = ((@cast<u64>(newExp) << 10) | mant)
-  if (roundBit != 0 && (sticky || (mant & 1) != 0)) {
-    res = res + 1
-  }
-  return ((sign << 15) | res)
-}
-
-fn f64BitsToF128HiSsa(bits: u64) -> u64 {
-  const sign = ((bits >> 63) << 63)
-  const exp = ((bits >> 52) & 0x7ff)
-  const frac = (bits & 0x000fffffffffffffu64)
-  if (exp == 0x7ff) {
-    const qbit: u64 = (frac != 0) ? (0x0000800000000000u64) : (0)
-    return (sign | (0x7fff000000000000u64 | qbit))
-  }
-  if (exp == 0 && frac == 0) { return sign }
-  const exp128 = (@cast<i64>(exp) - 1023) + 16383
-  return (sign | ((@cast<u64>(exp128) << 48) | (frac >> 4)))
-}
-
-fn f64BitsToF128LoSsa(bits: u64) -> u64 {
-  const exp = ((bits >> 52) & 0x7ff)
-  const frac = (bits & 0x000fffffffffffffu64)
-  if (exp == 0x7ff || (exp == 0 && frac == 0)) { return 0 }
-  return ((frac & 0xf) << 60)
-}
-
 fn atomicOrderingFromCode(code: u64) -> AtomicOrdering {
   if (code == 0) { return AtomicOrdering.Relaxed }
   if (code == 1 || code == 2) { return AtomicOrdering.Acquire }
@@ -1297,6 +1253,81 @@ impl SsaLowerer {
     return .Ok(try targetSizeAlign(self._alloc, types, ty, &self.target))
   }
 
+  // The bits of `value`, of type `ty`, as a floating number: a `double` unless `ty` is a binary
+  // floating type.
+  fn numberBits(self: &mut Self, value: u64, ty: TypeId, types: &TypeArena) -> Result<NumberBits, AllocError> {
+    var number = value
+    var numberTy = types.lvalueConvert(ty)
+    if (!types.isBinaryRealFloating(numberTy)) {
+      number = try self.convertValue(value, numberTy, types.doubleType(), types)
+      numberTy = types.doubleType()
+    }
+    const format = types.realFormat(numberTy, &self.target)
+    // The sign, the exponent of infinity and that of the least normal number, in the highest word.
+    var top: u64 = 0x8000
+    var exponents: u64 = 0x7fff
+    var least: u64 = 1
+    match format {
+      RealFormat.Binary16 => {
+        exponents = 0x7c00
+        least = 0x0400
+      },
+      RealFormat.Binary32 => {
+        top = 0x80000000
+        exponents = 0x7f800000
+        least = 0x00800000
+      },
+      RealFormat.Binary64 => {
+        top = 0x8000000000000000u64
+        exponents = 0x7ff0000000000000u64
+        least = 0x0010000000000000u64
+      },
+      RealFormat.Binary128 => {
+        top = 0x8000000000000000u64
+        exponents = 0x7fff000000000000u64
+        least = 0x0001000000000000u64
+      },
+      RealFormat.Extended80 => {},
+    }
+    const kind = self.f.kindOf(number)
+    const whole = kind.isFloat() ? try self.f.cast(Cast.Bitcast, number, Kind.integer(kind.bits)) : number
+    var signMask: u64 = 0
+    var rest: u64 = 0
+    var infinity: u64 = 0
+    var leastNormal: u64 = 0
+    if (kind.bits > 64) {
+      // The x87 stores the leading bit.
+      const leading: u64 = format == RealFormat.Extended80 ? 0x8000000000000000u64 : 0
+      signMask = try self.f.wideConstant(0, top)
+      rest = try self.f.wideConstant(~0u64, top - 1)
+      infinity = try self.f.wideConstant(leading, exponents)
+      leastNormal = try self.f.wideConstant(leading, least)
+    } else {
+      const held = Kind.integer(kind.bits)
+      signMask = try self.f.constant(held, top)
+      rest = try self.f.constant(held, top - 1)
+      infinity = try self.f.constant(held, exponents)
+      leastNormal = try self.f.constant(held, least)
+    }
+    const magnitude = try self.f.binary(Binary.And, whole, rest)
+    return .Ok(NumberBits {
+      .whole = whole, .magnitude = magnitude, .signMask = signMask, .infinity = infinity, .leastNormal = leastNormal,
+    })
+  }
+
+  // One for a number with its sign set and zero for others, as an `int`.
+  fn signOf(self: &mut Self, number: &NumberBits) -> Result<u64, AllocError> {
+    const kind = self.f.kindOf(number.whole)
+    if (kind.bits > 64) {
+      const sign = try self.f.binary(Binary.And, number.whole, number.signMask)
+      const flag = try self.f.nonzeroInteger(sign, kind)
+      return self.f.cast(Cast.ZExt, flag, Kind.integer(32))
+    }
+    const at = try self.f.constant(kind, @cast<u64>(kind.bits - 1))
+    const bit = try self.f.binary(Binary.LShr, number.whole, at)
+    return kind.bits == 32 ? .Ok(bit) : self.f.cast(kind.bits == 64 ? Cast.Trunc : Cast.ZExt, bit, Kind.integer(32))
+  }
+
   /// The absolute value of an integer, or of a floating number by clearing its sign.
   fn absolute(self: &mut Self, value: u64) -> Result<u64, AllocError> {
     const kind = self.f.kindOf(value)
@@ -1339,13 +1370,6 @@ impl SsaLowerer {
     if (isWideBitIntCType(types, srcTy)) {
       return .Ok(try self.convertFromWideBitInt(val, srcTy, dstU, types))
     }
-    // Decimal floating-point conversions (`TY-7`, `CV-5`, `AN-D`).
-    if (isDecimalCType(types, dstU)) {
-      return .Ok(try self.convertToDecimal(val, srcTy, dstU, types))
-    }
-    if (isDecimalCType(types, srcTy)) {
-      return .Ok(try self.convertFromDecimal(val, srcTy, dstU, types))
-    }
     // Pure `_Imaginary` conversions (ISO C23 Annex G.4.2, `TY-9`).
     if (isImaginaryCType(types, dstU)) {
       if (isImaginaryCType(types, srcTy)) {
@@ -1379,44 +1403,6 @@ impl SsaLowerer {
       if (dk.bits > 64) { return .Ok(try self.f.wideConstant(0, 0)) }
       return .Ok(try self.f.constant(dk, 0))
     }
-    // Annex H `_Float16` (`binary16`) conversions (`TY-10`, `RT-2`).
-    if (isFloat16CType(types, dstU)) {
-      if (isFloat16CType(types, srcTy)) { return .Ok(val) }
-      if (isFloat128CType(types, srcTy)) {
-        return .Ok(try self.convertFromFloat128(val, dstU, types))
-      }
-      if (isX87LongDoubleCType(types, srcTy, &self.target)) {
-        return .Ok(try self.convertFromX87(val, dstU, types))
-      }
-      const sk = self.f.kindOf(val)
-      if (sk.isFloat() && sk.bits == 64) {
-        return .Ok(try self.f64ToFloat16(val))
-      }
-      const f32v = try self.convertValue(val, srcTy, types.floatType(), types)
-      return .Ok(try self.f32ToFloat16(f32v))
-    }
-    if (isFloat16CType(types, srcTy)) {
-      if (isBoolCType(types, dstU)) {
-        const fl = try self.float16ToBool(val)
-        return .Ok(try self.f.cast(Cast.ZExt, fl, Kind.integer(8)))
-      }
-      const f32v = try self.float16ToF32(val)
-      return .Ok(try self.convertValue(f32v, types.floatType(), dstU, types))
-    }
-    // Annex H `_Float128` / `_Float64x` / `_Float128x` (`binary128`) conversions (`TY-10`, `RT-2`).
-    if (isFloat128CType(types, dstU)) {
-      return .Ok(try self.convertToFloat128(val, srcTy, types))
-    }
-    if (isFloat128CType(types, srcTy)) {
-      return .Ok(try self.convertFromFloat128(val, dstU, types))
-    }
-    // x87 80-bit extended `long double` (`X87Extended80`) conversions (`RT-2`).
-    if (isX87LongDoubleCType(types, dstU, &self.target)) {
-      return .Ok(try self.convertToX87(val, srcTy, types))
-    }
-    if (isX87LongDoubleCType(types, srcTy, &self.target)) {
-      return .Ok(try self.convertFromX87(val, dstU, types))
-    }
     // Real/complex -> `_Complex` conversion (`CV-6`).
     if (isComplexType(types, dstU)) {
       return .Ok(try self.convertToComplex(val, srcTy, dstU, types))
@@ -1432,6 +1418,9 @@ impl SsaLowerer {
       const elemAl = (try self.layoutOf(types, elemTy)).align
       const re = try self.f.load(elemKind, val, 0, @cast<usize>(elemAl))
       return .Ok(try self.convertValue(re, elemTy, dstU, types))
+    }
+    if (self.isComputedByRuntime(srcTy, types) || self.isComputedByRuntime(dstU, types)) {
+      return self.convertWithRuntime(val, srcTy, dstU, types)
     }
     return self.convertPlainValue(val, srcTy, dstU, types)
   }
@@ -1546,6 +1535,54 @@ impl SsaLowerer {
     return .Ok(try self.f.binary(Binary.LShr, up, shC))
   }
 
+  // Reduces the result of an operation in the bit-precise type `ty` to its width. Other types keep `value`.
+  fn wrapBitInt(self: &mut Self, value: u64, ty: TypeId, types: &TypeArena) -> Result<u64, AllocError> {
+    const node = types.node(types.lvalueConvert(ty))
+    if (node.kind != TypeKind.BitInt || isWideBitIntCType(types, ty)) { return .Ok(value) }
+    return .Ok(try self.maskBitInt(value, @cast<usize>(node.bitIntWidth), node.bitIntSigned))
+  }
+
+  // Whether arithmetic modulo the `size` bytes of an object of type `ty` gives its new value.
+  fn wrapsLikeInteger(self: &Self, ty: TypeId, size: u64, types: &TypeArena) -> bool {
+    const node = types.node(types.lvalueConvert(ty))
+    if (node.kind == TypeKind.BitInt) { return @cast<u64>(node.bitIntWidth) == size * 8 }
+    return !isFloatCType(types, ty) && !isBoolCType(types, ty) && !isComplexType(types, ty) && !isDecimalCType(types, ty)
+  }
+
+  // The opposite of `value`, of the real type `ty` with at most 128 bits.
+  fn negated(self: &mut Self, value: u64, ty: TypeId, types: &TypeArena) -> Result<u64, AllocError> {
+    if (isDecimalCType(types, ty)) { return .Ok(try self.lowerDecimalUnaryNeg(value, ty, types)) }
+    if (isFloat16CType(types, ty)) {
+      const signMask = try self.f.integer(16, 0x8000)
+      return .Ok(try self.f.binary(Binary.Xor, value, signMask))
+    }
+    if (isQuadCType(types, ty, &self.target)) { return .Ok(try self.lowerFloat128UnaryNeg(value)) }
+    if (isX87LongDoubleCType(types, ty, &self.target)) { return .Ok(try self.lowerX87UnaryNeg(value)) }
+    if (isFloatCType(types, ty)) { return .Ok(try self.f.negate(value)) }
+    const zero = try self.f.constant(self.f.kindOf(value), 0)
+    const result = try self.f.binary(Binary.Sub, zero, value)
+    return .Ok(try self.wrapBitInt(result, ty, types))
+  }
+
+  // The value of `value + 1` or `value - 1` for an arithmetic type `ty`.
+  fn stepValue(self: &mut Self, value: u64, ty: TypeId, isInc: bool, types: &TypeArena) -> Result<u64, AllocError> {
+    if (isBoolCType(types, ty)) {
+      if (isInc) { return .Ok(try self.f.integer(8, 1)) }
+      const flag = try self.toBoolFlag(value, ty, types)
+      const isSet = try self.f.flag(true)
+      const inverted = try self.f.binary(Binary.Xor, flag, isSet)
+      return .Ok(try self.f.cast(Cast.ZExt, inverted, Kind.integer(8)))
+    }
+    const opTy = types.lvalueConvert(ty)
+    const op = isInc ? BinaryOpKind.Add : BinaryOpKind.Sub
+    const intOne = try self.f.integer(32, 1)
+    const one = try self.convertValue(intOne, types.intType(), opTy, types)
+    if (isComplexType(types, opTy)) { return .Ok(try self.lowerComplexBinOp(op, value, one, opTy, false, true, types)) }
+    const stepped = try self.applyBinOp(op, value, one, opTy, types)
+    self.promiseExact(stepped, opTy, types)
+    return .Ok(stepped)
+  }
+
   /// Materializes a `_Complex` value in a fresh stack slot from any real or complex value (`CV-6`).
   fn convertToComplex(
     self: &mut Self,
@@ -1612,7 +1649,7 @@ impl SsaLowerer {
     if (isFloat16CType(types, srcTy)) {
       return .Ok(try self.float16ToBool(val))
     }
-    if (isFloat128CType(types, srcTy)) {
+    if (isQuadCType(types, srcTy, &self.target)) {
       return .Ok(try self.float128ToBool(val))
     }
     if (isX87LongDoubleCType(types, srcTy, &self.target)) {
@@ -1624,9 +1661,8 @@ impl SsaLowerer {
       const elemKind = cTypeToSsaKind(types, elemTy, &self.target)
       const re = try self.f.load(elemKind, val, 0, @cast<usize>(elemLay.align))
       const im = try self.f.load(elemKind, val, elemLay.size, @cast<usize>(elemLay.align))
-      const z = try self.f.exactConstant(elemKind, 0, 0)
-      const reNz = try self.f.compare(Predicate.Une, re, z)
-      const imNz = try self.f.compare(Predicate.Une, im, z)
+      const reNz = try self.toBoolFlag(re, elemTy, types)
+      const imNz = try self.toBoolFlag(im, elemTy, types)
       return .Ok(try self.f.binary(Binary.Or, reNz, imNz))
     }
     const k = self.f.kindOf(val)
@@ -2380,67 +2416,20 @@ impl SsaLowerer {
           if (w == 64) { return .Ok(try self.f.integer(64, 0x31C0000000000000u64)) }
           return .Ok(try self.f.wideConstant(0, 0x3040000000000000u64))
         }
-        if (isFloat16CType(&session.types, uqTy)) {
-          if (ex.constValIdx != NO_CONST) {
-            const cv = session.getConstVal(ex.constValIdx)
-            if (Type.isVariant(cv, .Float)) {
-              return .Ok(try self.f.integer(16, f64BitsToF16Ssa((&Type.payload(cv, .Float)).bits)))
-            }
-            if (Type.isVariant(cv, .Imaginary)) {
-              return .Ok(try self.f.integer(16, f64BitsToF16Ssa((&Type.payload(cv, .Imaginary)).bits)))
-            }
-          }
-          return .Ok(try self.f.integer(16, 0))
-        }
-        if (isFloat128CType(&session.types, uqTy)) {
-          if (ex.constValIdx != NO_CONST) {
-            const cv = session.getConstVal(ex.constValIdx)
-            if (Type.isVariant(cv, .Float)) {
-              const bits = (&Type.payload(cv, .Float)).bits
-              return .Ok(try self.f.wideConstant(f64BitsToF128LoSsa(bits), f64BitsToF128HiSsa(bits)))
-            }
-            if (Type.isVariant(cv, .Imaginary)) {
-              const bits = (&Type.payload(cv, .Imaginary)).bits
-              return .Ok(try self.f.wideConstant(f64BitsToF128LoSsa(bits), f64BitsToF128HiSsa(bits)))
-            }
-          }
-          return .Ok(try self.f.wideConstant(0, 0))
-        }
-        if (isX87LongDoubleCType(&session.types, uqTy, &self.target)) {
-          if (ex.constValIdx != NO_CONST) {
-            const cv = session.getConstVal(ex.constValIdx)
-            if (Type.isVariant(cv, .Float)) {
-              const bits = (&Type.payload(cv, .Float)).bits
-              return .Ok(try self.f.wideConstant(f64BitsToX87LoSsa(bits), f64BitsToX87HiSsa(bits)))
-            }
-            if (Type.isVariant(cv, .Imaginary)) {
-              const bits = (&Type.payload(cv, .Imaginary)).bits
-              return .Ok(try self.f.wideConstant(f64BitsToX87LoSsa(bits), f64BitsToX87HiSsa(bits)))
-            }
-          }
-          return .Ok(try self.f.wideConstant(0, 0))
-        }
-        const k = cTypeToSsaKind(&session.types, uqTy, &self.target)
+        var value = Real.zero(false)
         if (ex.constValIdx != NO_CONST) {
           const cv = session.getConstVal(ex.constValIdx)
           if (Type.isVariant(cv, .Float)) {
-            const bits = (&Type.payload(cv, .Float)).bits
-            if (k.bits == 32) {
-              const d = try self.f.exactConstant(Kind.floating(64), bits, 0)
-              return .Ok(try self.f.cast(Cast.FPTrunc, d, Kind.floating(32)))
-            }
-            return .Ok(try self.f.exactConstant(Kind.floating(64), bits, 0))
-          }
-          if (Type.isVariant(cv, .Imaginary)) {
-            const bits = (&Type.payload(cv, .Imaginary)).bits
-            if (k.bits == 32) {
-              const d = try self.f.exactConstant(Kind.floating(64), bits, 0)
-              return .Ok(try self.f.cast(Cast.FPTrunc, d, Kind.floating(32)))
-            }
-            return .Ok(try self.f.exactConstant(Kind.floating(64), bits, 0))
+            value = (&Type.payload(cv, .Float)).value
+          } else if (Type.isVariant(cv, .Imaginary)) {
+            value = (&Type.payload(cv, .Imaginary)).value
           }
         }
-        return .Ok(try self.f.exactConstant(k, 0, 0))
+        const k = cTypeToSsaKind(&session.types, uqTy, &self.target)
+        // Formats that no register holds are integers.
+        const format = k.bits == 64 ? RealFormat.Binary64 : session.types.realFormat(uqTy, &self.target)
+        const bits = value.encode(format)
+        return .Ok(try self.f.exactConstant(k, bits.lo, bits.hi))
       },
       ExprKind.NullPtrLit => {
         return .Ok(try self.f.null())
@@ -3233,23 +3222,6 @@ impl SsaLowerer {
           const conv = try self.convertValue(v, srcEx.ty, ex.ty, &session.types)
           return .Ok(try self.lowerWideBitIntUnary(UnaryOpKind.Minus, conv, ex.ty, &session.types))
         }
-        if (isDecimalCType(&session.types, ex.ty)) {
-          const conv = try self.convertValue(v, srcEx.ty, ex.ty, &session.types)
-          return .Ok(try self.lowerDecimalUnaryNeg(conv, ex.ty, &session.types))
-        }
-        if (isFloat16CType(&session.types, ex.ty)) {
-          const conv = try self.convertValue(v, srcEx.ty, ex.ty, &session.types)
-          const signMask = try self.f.integer(16, 0x8000)
-          return .Ok(try self.f.binary(Binary.Xor, conv, signMask))
-        }
-        if (isFloat128CType(&session.types, ex.ty)) {
-          const conv = try self.convertValue(v, srcEx.ty, ex.ty, &session.types)
-          return .Ok(try self.lowerFloat128UnaryNeg(conv))
-        }
-        if (isX87LongDoubleCType(&session.types, ex.ty, &self.target)) {
-          const conv = try self.convertValue(v, srcEx.ty, ex.ty, &session.types)
-          return .Ok(try self.lowerX87UnaryNeg(conv))
-        }
         if (isComplexType(&session.types, ex.ty)) {
           const cSlot = try self.convertToComplex(v, srcEx.ty, ex.ty, &session.types)
           const elemTy = session.types.complexElementType(ex.ty)
@@ -3257,20 +3229,15 @@ impl SsaLowerer {
           const elemKind = cTypeToSsaKind(&session.types, elemTy, &self.target)
           const re = try self.f.load(elemKind, cSlot, 0, @cast<usize>(elemLay.align))
           const im = try self.f.load(elemKind, cSlot, elemLay.size, @cast<usize>(elemLay.align))
-          const nRe = try self.f.negate(re)
-          const nIm = try self.f.negate(im)
+          const nRe = try self.negated(re, elemTy, &session.types)
+          const nIm = try self.negated(im, elemTy, &session.types)
           const out = try self.f.slotOf(elemLay.size * 2, elemLay.align)
           try self.f.store(nRe, out, 0, @cast<usize>(elemLay.align))
           try self.f.store(nIm, out, elemLay.size, @cast<usize>(elemLay.align))
           return .Ok(out)
         }
         const conv = try self.convertValue(v, srcEx.ty, ex.ty, &session.types)
-        if (isFloatCType(&session.types, ex.ty)) {
-          return .Ok(try self.f.negate(conv))
-        }
-        const k = self.f.kindOf(conv)
-        const z = try self.f.constant(k, 0)
-        return .Ok(try self.f.binary(Binary.Sub, z, conv))
+        return self.negated(conv, ex.ty, &session.types)
       },
       UnaryOpKind.BitNot => {
         const v = try self.lowerExpr(ex.lhs, body, unitDecls, session, embedPool, idents)
@@ -3287,7 +3254,8 @@ impl SsaLowerer {
         } else {
           allOnes = try self.f.constant(k, ~0u64)
         }
-        return .Ok(try self.f.binary(Binary.Xor, conv, allOnes))
+        const result = try self.f.binary(Binary.Xor, conv, allOnes)
+        return .Ok(try self.wrapBitInt(result, ex.ty, &session.types))
       },
       UnaryOpKind.LogNot => {
         const v = try self.lowerExpr(ex.lhs, body, unitDecls, session, embedPool, idents)
@@ -3327,13 +3295,13 @@ impl SsaLowerer {
               const newInt = try self.f.binary((isInc) ? (Binary.Add) : (Binary.Sub), oldInt, deltaC)
               return .Ok(try self.atomicIntToScalar((isPre) ? (newInt) : (oldInt), dstKind))
             }
-            if (!isFloatCType(&session.types, lv.ty) && !isBoolCType(&session.types, lv.ty)) {
+            if (self.wrapsLikeInteger(lv.ty, lay.size, &session.types)) {
               const oneC = try self.f.constant(intKind, 1)
               const oldInt = try self.f.atomicModify((isInc) ? (Modify.Add) : (Modify.Sub), lv.addr, oneC)
               const newInt = try self.f.binary((isInc) ? (Binary.Add) : (Binary.Sub), oldInt, oneC)
               return .Ok(try self.atomicIntToScalar((isPre) ? (newInt) : (oldInt), dstKind))
             }
-            // CAS loop for atomic float / `_Bool` `++`/`--`.
+            // CAS loop for the types without a read-modify-write instruction.
             const retryBlk = try self.f.newBlock()
             const doneBlk = try self.f.newBlock()
             const resParam = try self.f.addParameter(doneBlk, dstKind)
@@ -3341,19 +3309,7 @@ impl SsaLowerer {
             self.f.startBlock(retryBlk)
             const oldRaw = try self.f.atomicLoad(intKind, lv.addr)
             const oldVal = try self.atomicIntToScalar(oldRaw, dstKind)
-            var nextVal: u64 = 0
-            if (isFloatCType(&session.types, lv.ty)) {
-              const oneBits: u64 = (dstKind.bits == 32) ? (0x3F800000) : (0x3FF0000000000000u64)
-              const oneC = try self.f.exactConstant(dstKind, oneBits, 0)
-              nextVal = try self.f.binary((isInc) ? (Binary.Add) : (Binary.Sub), oldVal, oneC)
-            } else if (isInc) {
-              nextVal = try self.f.integer(8, 1)
-            } else {
-              const fl = try self.toBoolFlag(oldVal, lv.ty, &session.types)
-              const tFlag = try self.f.flag(true)
-              const inv = try self.f.binary(Binary.Xor, fl, tFlag)
-              nextVal = try self.f.cast(Cast.ZExt, inv, Kind.integer(8))
-            }
+            const nextVal = try self.stepValue(oldVal, lv.ty, isInc, &session.types)
             const nextRaw = try self.scalarToAtomicInt(nextVal, lay.size)
             const chk = try self.f.compareExchange(lv.addr, oldRaw, nextRaw)
             const retV = (isPre) ? (nextVal) : (oldVal)
@@ -3363,7 +3319,13 @@ impl SsaLowerer {
             return .Ok(resParam)
           }
         }
-        const oldVal = try self.loadLValue(lv, &session.types)
+        var oldVal = try self.loadLValue(lv, &session.types)
+        if (!isPre && (isWideBitIntCType(&session.types, lv.ty) || isComplexType(&session.types, lv.ty))) {
+          // These load as the address of the object that is about to change.
+          const old = try self.fixedSlot(lv.ty, 0, &session.types)
+          try self.f.copyBytes(old, oldVal, (try self.layoutOf(&session.types, lv.ty)).size)
+          oldVal = old
+        }
         var newVal: u64 = 0
         if (session.types.isPointer(lv.ty)) {
           const pNode = session.types.node(session.types.lvalueConvert(lv.ty))
@@ -3375,28 +3337,8 @@ impl SsaLowerer {
             const stride = (try self.layoutOf(&session.types, pNode.inner)).size
             newVal = try self.f.offset(oldVal, isInc ? stride : 0 - stride)
           }
-        } else if (isX87LongDoubleCType(&session.types, lv.ty, &self.target)) {
-          const oneX87 = try self.f.wideConstant(0x8000000000000000u64, 0x3fff)
-          newVal = try self.lowerX87BinOp((isInc) ? (BinaryOpKind.Add) : (BinaryOpKind.Sub), oldVal, oneX87)
-        } else if (isFloatCType(&session.types, lv.ty)) {
-          const k = self.f.kindOf(oldVal)
-          const oneBits: u64 = (k.bits == 32) ? (0x3F800000) : (0x3FF0000000000000u64)
-          const oneC = try self.f.exactConstant(k, oneBits, 0)
-          newVal = try self.f.binary((isInc) ? (Binary.Add) : (Binary.Sub), oldVal, oneC)
-        } else if (isBoolCType(&session.types, lv.ty)) {
-          if (isInc) {
-            newVal = try self.f.integer(8, 1)
-          } else {
-            const fl = try self.toBoolFlag(oldVal, lv.ty, &session.types)
-            const tFlag = try self.f.flag(true)
-            const inv = try self.f.binary(Binary.Xor, fl, tFlag)
-            newVal = try self.f.cast(Cast.ZExt, inv, Kind.integer(8))
-          }
         } else {
-          const k = self.f.kindOf(oldVal)
-          const oneC = try self.f.constant(k, 1)
-          newVal = try self.f.binary((isInc) ? (Binary.Add) : (Binary.Sub), oldVal, oneC)
-          self.promiseExact(newVal, lv.ty, &session.types)
+          newVal = try self.stepValue(oldVal, lv.ty, isInc, &session.types)
         }
         const stored = try self.storeLValue(lv, newVal, lv.ty, &session.types)
         return .Ok((isPre) ? (stored) : (oldVal))
@@ -3404,16 +3346,26 @@ impl SsaLowerer {
     }
   }
 
-  /// Lowers `_Complex` binary `+`, `-`, `*`, `/` (`TY-8`, `LIB-5`, Annex G `__mul*c3`/`__div*c3`).
+  // Lowers `+`, `-`, `*` and `/` of complex numbers in memory. As in GCC, an operand that was real
+  // before its conversion takes no part in the imaginary half as a zero.
   fn lowerComplexBinOp(
     self: &mut Self,
     op: BinaryOpKind,
     lhsSlot: u64,
     rhsSlot: u64,
     complexTy: TypeId,
+    isLeftReal: bool,
+    isRightReal: bool,
     types: &TypeArena,
   ) -> Result<u64, AllocError> {
     const elemTy = types.complexElementType(complexTy)
+    if (isFloat16CType(types, elemTy)) {
+      const wideTy = types.scalar(ScalarKind.ComplexFloat)
+      const left = try self.convertToComplex(lhsSlot, complexTy, wideTy, types)
+      const right = try self.convertToComplex(rhsSlot, complexTy, wideTy, types)
+      const wide = try self.lowerComplexBinOp(op, left, right, wideTy, isLeftReal, isRightReal, types)
+      return self.convertToComplex(wide, wideTy, complexTy, types)
+    }
     const elemLay = try self.layoutOf(types, elemTy)
     const elemKind = cTypeToSsaKind(types, elemTy, &self.target)
     const al = @cast<usize>(elemLay.align)
@@ -3421,141 +3373,100 @@ impl SsaLowerer {
     const b = try self.f.load(elemKind, lhsSlot, elemLay.size, al)
     const c = try self.f.load(elemKind, rhsSlot, 0, al)
     const d = try self.f.load(elemKind, rhsSlot, elemLay.size, al)
-
-    if (op == BinaryOpKind.Add || op == BinaryOpKind.AddAssign) {
-      const re = try self.f.binary(Binary.Add, a, c)
-      const im = try self.f.binary(Binary.Add, b, d)
-      const out = try self.f.slotOf(elemLay.size * 2, elemLay.align)
-      try self.f.store(re, out, 0, al)
-      try self.f.store(im, out, elemLay.size, al)
-      return .Ok(out)
-    }
-    if (op == BinaryOpKind.Sub || op == BinaryOpKind.SubAssign) {
-      const re = try self.f.binary(Binary.Sub, a, c)
-      const im = try self.f.binary(Binary.Sub, b, d)
-      const out = try self.f.slotOf(elemLay.size * 2, elemLay.align)
-      try self.f.store(re, out, 0, al)
-      try self.f.store(im, out, elemLay.size, al)
-      return .Ok(out)
-    }
-
-    // `*` and `/`: use fast algebraic formula when `#pragma STDC CX_LIMITED_RANGE ON`, else Annex G
-    // runtime helpers (`__mulsc3`, `__muldc3`, `__divsc3`, `__divdc3`).
     const isMul = op == BinaryOpKind.Mul || op == BinaryOpKind.MulAssign
-    if (self.cxLimitedRange) {
-      const out = try self.f.slotOf(elemLay.size * 2, elemLay.align)
-      if (isMul) {
-        const ac = try self.f.binary(Binary.Mul, a, c)
-        const bd = try self.f.binary(Binary.Mul, b, d)
-        const ad = try self.f.binary(Binary.Mul, a, d)
-        const bc = try self.f.binary(Binary.Mul, b, c)
-        const re = try self.f.binary(Binary.Sub, ac, bd)
-        const im = try self.f.binary(Binary.Add, ad, bc)
-        try self.f.store(re, out, 0, al)
-        try self.f.store(im, out, elemLay.size, al)
+    const isSub = op == BinaryOpKind.Sub || op == BinaryOpKind.SubAssign
+    var re: u64 = 0
+    var im: u64 = 0
+    if (isSub || op == BinaryOpKind.Add || op == BinaryOpKind.AddAssign) {
+      re = try self.applyBinOp(op, a, c, elemTy, types)
+      if (isRightReal) {
+        im = b
+      } else if (isLeftReal) {
+        im = isSub ? try self.negated(d, elemTy, types) : d
       } else {
-        const cc = try self.f.binary(Binary.Mul, c, c)
-        const dd = try self.f.binary(Binary.Mul, d, d)
-        const denom = try self.f.binary(Binary.Add, cc, dd)
-        const ac = try self.f.binary(Binary.Mul, a, c)
-        const bd = try self.f.binary(Binary.Mul, b, d)
-        const bc = try self.f.binary(Binary.Mul, b, c)
-        const ad = try self.f.binary(Binary.Mul, a, d)
-        const numRe = try self.f.binary(Binary.Add, ac, bd)
-        const numIm = try self.f.binary(Binary.Sub, bc, ad)
-        const re = try self.f.binary(Binary.SDiv, numRe, denom)
-        const im = try self.f.binary(Binary.SDiv, numIm, denom)
-        try self.f.store(re, out, 0, al)
-        try self.f.store(im, out, elemLay.size, al)
+        im = try self.applyBinOp(op, b, d, elemTy, types)
       }
-      return .Ok(out)
-    }
-
-    // Call Annex G helper `helper(a, b, c, d)` using exact target `CAbiClassifier` return ABI!
-    const isF32 = elemKind.bits == 32
-    const isLongDoubleCx = types.node(types.unqualified(complexTy)).scalar == ScalarKind.ComplexLongDouble
-    const ldFmt = self.target.longDoubleFormat()
-    var helperSym: &[u8] = ""
-    if (isMul) {
-      if (isF32) {
-        helperSym = "__mulsc3"
-      } else if (isLongDoubleCx && ldFmt == LongDoubleFormat.X87Extended80) {
-        helperSym = "__mulxc3"
-      } else if (isLongDoubleCx && ldFmt == LongDoubleFormat.Binary128) {
-        helperSym = "__multc3"
-      } else {
-        helperSym = "__muldc3"
-      }
+    } else if (isRightReal || (isLeftReal && isMul)) {
+      re = try self.applyBinOp(op, a, c, elemTy, types)
+      im = isRightReal ? try self.applyBinOp(op, b, c, elemTy, types) : try self.applyBinOp(op, a, d, elemTy, types)
+    } else if (!self.cxLimitedRange) {
+      const parts: [4]u64 = { a, b, c, d }
+      return self.callComplexHelper(isMul, parts[..], complexTy, types)
     } else {
-      if (isF32) {
-        helperSym = "__divsc3"
-      } else if (isLongDoubleCx && ldFmt == LongDoubleFormat.X87Extended80) {
-        helperSym = "__divxc3"
-      } else if (isLongDoubleCx && ldFmt == LongDoubleFormat.Binary128) {
-        helperSym = "__divtc3"
-      } else {
-        helperSym = "__divdc3"
+      // `#pragma STDC CX_LIMITED_RANGE ON` allows the usual formulas.
+      const mul = BinaryOpKind.Mul
+      const ac = try self.applyBinOp(mul, a, c, elemTy, types)
+      const bd = try self.applyBinOp(mul, b, d, elemTy, types)
+      const ad = try self.applyBinOp(mul, a, d, elemTy, types)
+      const bc = try self.applyBinOp(mul, b, c, elemTy, types)
+      re = try self.applyBinOp(isMul ? BinaryOpKind.Sub : BinaryOpKind.Add, ac, bd, elemTy, types)
+      im = isMul ? try self.applyBinOp(BinaryOpKind.Add, ad, bc, elemTy, types)
+      : try self.applyBinOp(BinaryOpKind.Sub, bc, ad, elemTy, types)
+      if (!isMul) {
+        const cc = try self.applyBinOp(mul, c, c, elemTy, types)
+        const dd = try self.applyBinOp(mul, d, d, elemTy, types)
+        const denominator = try self.applyBinOp(BinaryOpKind.Add, cc, dd, elemTy, types)
+        re = try self.applyBinOp(BinaryOpKind.Div, re, denominator, elemTy, types)
+        im = try self.applyBinOp(BinaryOpKind.Div, im, denominator, elemTy, types)
       }
     }
-    const tObj = self.target.target()
-    const retShape = match try Layout.toAbiShape(self._alloc, types, complexTy, &self.target) {
+    const out = try self.f.slotOf(elemLay.size * 2, elemLay.align)
+    try self.f.store(re, out, 0, al)
+    try self.f.store(im, out, elemLay.size, al)
+    return .Ok(out)
+  }
+
+  // Calls the function of the runtime that multiplies or divides two complex numbers, given by their
+  // four `parts`, with the special cases of Annex G.
+  fn callComplexHelper(
+    self: &mut Self, isMul: bool, parts: &[u64], complexTy: TypeId, types: &TypeArena
+  ) -> Result<u64, AllocError> {
+    const elemTy = types.complexElementType(complexTy)
+    const elemLay = try self.layoutOf(types, elemTy)
+    const mode = self.numberMode(elemTy, types)
+    var sym = try ByteBuf.fromStr(self._alloc, isMul ? "__mul" : "__div")
+    try sym.push(mode.name[0])
+    try sym.pushStr("c3")
+    const machine = self.target.target()
+    const shape = match try Layout.toAbiShape(self._alloc, types, complexTy, &self.target) {
       .Some(value) => value,
       .None => Shape.unit(self._alloc),
     }
-    const retCls = match try CAbi.classify(self._alloc, &retShape, &tObj, true) {
+    const returned = match try CAbi.classify(self._alloc, &shape, &machine, true) {
       .Some(value) => value,
       .None => ignoredClassification(self._alloc),
     }
-    var callArgs = Vec<u64>.new(self._alloc)
-    var pAbis = Vec<ParameterAbi>.new(self._alloc)
-    var sretSlot = none()
-    if (retCls.passing == Passing.Indirect) {
-      sretSlot = try self.f.slotOf(elemLay.size * 2, elemLay.align)
-      try callArgs.push(sretSlot)
-      try pAbis.push(ParameterAbi {
-        .extension = AbiExtension.None, .byvalSize = 0, .byvalAlignment = 0usize, .sret = true, .groupRemaining = 0, .stackAlignment = 0usize
-      })
-    }
-    try callArgs.push(a)
-    try callArgs.push(b)
-    try callArgs.push(c)
-    try callArgs.push(d)
-    var k: u32 = 0
-    while (k < 4) {
-      try pAbis.push(ParameterAbi {
-        .extension = AbiExtension.None, .byvalSize = 0, .byvalAlignment = 0usize, .sret = false, .groupRemaining = 0, .stackAlignment = 0usize
-      })
-      k = k + 1
-    }
-    var r1 = Kind.unit()
-    var r2 = Kind.unit()
-    var r3 = Kind.unit()
-    var r4 = Kind.unit()
-    if (retCls.passing == Passing.Direct) {
-      r1 = (isF32) ? (Kind.integer(64)) : (Kind.floating(64))
-    } else if (retCls.passing == Passing.Coerce) {
-      const ps = retCls.pieces.asSlice()
-      if (ps.len >= 1) { r1 = pieceToSsaKind(ps[0], self.ptrBits) }
-      if (ps.len >= 2) { r2 = pieceToSsaKind(ps[1], self.ptrBits) }
-      if (ps.len >= 3) { r3 = pieceToSsaKind(ps[2], self.ptrBits) }
-      if (ps.len >= 4) { r4 = pieceToSsaKind(ps[3], self.ptrBits) }
-    }
-    const abiIdx = try self.f.addCallAbi(CallingConvention.C, toAbiExtension(retCls.extension), pAbis.asSlice())
-    const firstRes = try self.f.callWithAbi4(helperSym, callArgs.asSlice(), r1, r2, r3, r4, abiIdx)
-    if (retCls.passing == Passing.Indirect) {
-      return .Ok(sretSlot)
-    }
     const out = try self.f.slotOf(elemLay.size * 2, elemLay.align)
-    if (retCls.passing == Passing.Coerce) {
-      const ps = retCls.pieces.asSlice()
-      var pi = 0usize
-      while (pi < ps.len && pi < 4) {
-        try self.f.store(firstRes + @cast<u64>(pi), out, @cast<u64>(ps[pi].offset), 1usize)
-        pi = pi + 1usize
-      }
-      return .Ok(out)
+    var args = Vec<u64>.new(self._alloc)
+    var params = Vec<ParameterAbi>.new(self._alloc)
+    var classes = Vec<AbiValueClass>.new(self._alloc)
+    if (returned.passing == Passing.Indirect) {
+      try args.push(out)
+      var result = ParameterAbi.plain()
+      result.sret = true
+      try params.push(result)
+      try classes.push(AbiValueClass.Default)
     }
-    try self.f.store(firstRes, out, 0, 1usize)
+    for (var i = 0usize; i < parts.len; i++) { try self.pushRuntimeArgument(parts[i], mode, &mut args) }
+    while (params.len() < args.len()) {
+      try params.push(ParameterAbi.plain())
+      try classes.push(mode.form == NumberForm.X87 ? AbiValueClass.X87 : AbiValueClass.Default)
+    }
+    var kinds: [4]Kind = { Kind.unit(), Kind.unit(), Kind.unit(), Kind.unit() }
+    const pieces = returned.pieces.asSlice()
+    const isCoerced = returned.passing == Passing.Coerce
+    if (returned.passing == Passing.Direct) { kinds[0] = Kind.integer(64) }
+    for (var i = 0usize; isCoerced && i < pieces.len && i < 4; i++) { kinds[i] = pieceToSsaKind(pieces[i], self.ptrBits) }
+    const isOnX87 = isCoerced && pieces.len > 0 && pieces[0].class == RegisterClass.X87
+    const abi = try self.f.addCallAbiWithClasses(
+      CallingConvention.C, toAbiExtension(returned.extension), isOnX87 ? AbiValueClass.X87 : AbiValueClass.Default,
+      params.asSlice(), classes.asSlice()
+    )
+    const first = try self.f.callWithAbi4(sym.asBytes(), args.asSlice(), kinds[0], kinds[1], kinds[2], kinds[3], abi)
+    if (returned.passing == Passing.Direct) { try self.f.store(first, out, 0, 1usize) }
+    for (var i = 0usize; isCoerced && i < pieces.len && i < 4; i++) {
+      try self.f.store(first + @cast<u64>(i), out, @cast<u64>(pieces[i].offset), 1usize)
+    }
     return .Ok(out)
   }
 
@@ -3586,7 +3497,7 @@ impl SsaLowerer {
       }
       return .Ok(try self.f32ToFloat16(r32))
     }
-    if (isFloat128CType(types, opTy)) {
+    if (isQuadCType(types, opTy, &self.target)) {
       return .Ok(try self.lowerFloat128BinOp(op, lhsVal, rhsVal))
     }
     if (isX87LongDoubleCType(types, opTy, &self.target)) {
@@ -3608,9 +3519,18 @@ impl SsaLowerer {
       try self.emitAnalyzableTrapIf(isZ)
     }
     match op {
-      BinaryOpKind.Add | BinaryOpKind.AddAssign => { return .Ok(try self.f.binary(Binary.Add, lhsVal, rhsVal)) },
-      BinaryOpKind.Sub | BinaryOpKind.SubAssign => { return .Ok(try self.f.binary(Binary.Sub, lhsVal, rhsVal)) },
-      BinaryOpKind.Mul | BinaryOpKind.MulAssign => { return .Ok(try self.f.binary(Binary.Mul, lhsVal, rhsVal)) },
+      BinaryOpKind.Add | BinaryOpKind.AddAssign => {
+        const result = try self.f.binary(Binary.Add, lhsVal, rhsVal)
+        return .Ok(try self.wrapBitInt(result, opTy, types))
+      },
+      BinaryOpKind.Sub | BinaryOpKind.SubAssign => {
+        const result = try self.f.binary(Binary.Sub, lhsVal, rhsVal)
+        return .Ok(try self.wrapBitInt(result, opTy, types))
+      },
+      BinaryOpKind.Mul | BinaryOpKind.MulAssign => {
+        const result = try self.f.binary(Binary.Mul, lhsVal, rhsVal)
+        return .Ok(try self.wrapBitInt(result, opTy, types))
+      },
       BinaryOpKind.Div | BinaryOpKind.DivAssign => {
         return .Ok(try self.f.binary((isFlt || isSig) ? Binary.SDiv : Binary.UDiv, lhsVal, rhsVal))
       },
@@ -3620,7 +3540,10 @@ impl SsaLowerer {
       BinaryOpKind.BitAnd | BinaryOpKind.AndAssign => { return .Ok(try self.f.binary(Binary.And, lhsVal, rhsVal)) },
       BinaryOpKind.BitXor | BinaryOpKind.XorAssign => { return .Ok(try self.f.binary(Binary.Xor, lhsVal, rhsVal)) },
       BinaryOpKind.BitOr | BinaryOpKind.OrAssign => { return .Ok(try self.f.binary(Binary.Or, lhsVal, rhsVal)) },
-      BinaryOpKind.Shl | BinaryOpKind.ShlAssign => { return .Ok(try self.f.binary(Binary.Shl, lhsVal, rhsVal)) },
+      BinaryOpKind.Shl | BinaryOpKind.ShlAssign => {
+        const result = try self.f.binary(Binary.Shl, lhsVal, rhsVal)
+        return .Ok(try self.wrapBitInt(result, opTy, types))
+      },
       BinaryOpKind.Shr | BinaryOpKind.ShrAssign => {
         return .Ok(try self.f.binary(isSig ? Binary.AShr : Binary.LShr, lhsVal, rhsVal))
       },
@@ -3652,6 +3575,16 @@ impl SsaLowerer {
       || (self.hasX86Fma && isX86Target)
   }
 
+  // Whether `left op right` holds, for real values of type `ty`, as a flag.
+  fn compareFlag(
+    self: &mut Self, op: BinaryOpKind, left: u64, right: u64, ty: TypeId, types: &TypeArena
+  ) -> Result<u64, AllocError> {
+    const held = try self.compareValues(op, left, right, ty, true, types)
+    const kind = self.f.kindOf(held)
+    if (kind.equals(Kind.flag())) { return .Ok(held) }
+    return self.f.nonzeroInteger(held, kind)
+  }
+
   // Whether `lc op rc` holds, for real values or enumerations of type `cmpTy`: a flag with `flagOnly`,
   // else an `int`.
   fn compareValues(
@@ -3681,7 +3614,7 @@ impl SsaLowerer {
       if (flagOnly) { return .Ok(fl) }
       return .Ok(try self.f.cast(Cast.ZExt, fl, Kind.integer(32)))
     }
-    if (isFloat128CType(types, cmpTy)) {
+    if (isQuadCType(types, cmpTy, &self.target)) {
       return .Ok(try self.lowerFloat128Cmp(op, lc, rc))
     }
     if (isX87LongDoubleCType(types, cmpTy, &self.target)) {
@@ -3820,7 +3753,7 @@ impl SsaLowerer {
     for (var i = 0u64; i < count; i++) {
       const value = try self.loadLane(vector, lane, i, types)
       var negative: u64 = 0
-      if (isFloat128CType(types, lane)) {
+      if (isQuadCType(types, lane, &self.target)) {
         negative = try self.lowerFloat128UnaryNeg(value)
       } else if (isFloat16CType(types, lane)) {
         const sign = try self.f.integer(16, 0x8000)
@@ -3956,7 +3889,7 @@ impl SsaLowerer {
         const bEx = body.typed.exprRef(rhsEx.rhs)
         if (isFloatCType(&session.types, opTy)
           && !isImaginaryCType(&session.types, opTy)
-          && !isX87LongDoubleCType(&session.types, opTy, &self.target)
+          && !self.isComputedByRuntime(opTy, &session.types)
           && !isImaginaryCType(&session.types, aEx.ty)
           && !isImaginaryCType(&session.types, bEx.ty)
           && session.types.unqualified(rhsEx.ty).equals(session.types.unqualified(opTy))) {
@@ -4003,7 +3936,7 @@ impl SsaLowerer {
             const newInt = try self.f.binary((ex.binaryOp == BinaryOpKind.AddAssign) ? (Binary.Add) : (Binary.Sub), oldInt, delta)
             return .Ok(try self.atomicIntToScalar(newInt, dstKind))
           }
-          const isDirectRmw = !isFloatCType(&session.types, baseLvTy) && !isBoolCType(&session.types, baseLvTy)
+          const isDirectRmw = self.wrapsLikeInteger(baseLvTy, lay.size, &session.types)
           && (ex.binaryOp == BinaryOpKind.AddAssign || ex.binaryOp == BinaryOpKind.SubAssign
             || ex.binaryOp == BinaryOpKind.AndAssign || ex.binaryOp == BinaryOpKind.OrAssign
             || ex.binaryOp == BinaryOpKind.XorAssign)
@@ -4060,7 +3993,9 @@ impl SsaLowerer {
         const opTy = self.commonArithType(lv.ty, rhsEx.ty, &session.types)
         const lC = try self.convertToComplex(lhsCur, lv.ty, opTy, &session.types)
         const rC = try self.convertToComplex(rhsV, rhsEx.ty, opTy, &session.types)
-        const comp = try self.lowerComplexBinOp(ex.binaryOp, lC, rC, opTy, &session.types)
+        const isLeftReal = !isComplexType(&session.types, lv.ty) && !isImaginaryCType(&session.types, lv.ty)
+        const isRightReal = !isComplexType(&session.types, rhsEx.ty) && !isImaginaryCType(&session.types, rhsEx.ty)
+        const comp = try self.lowerComplexBinOp(ex.binaryOp, lC, rC, opTy, isLeftReal, isRightReal, &session.types)
         return .Ok(try self.storeLValue(lv, comp, opTy, &session.types))
       }
       if (session.types.isPointer(lv.ty)
@@ -4115,7 +4050,7 @@ impl SsaLowerer {
     if (self.hasHwFma() && !self.f.isStrictFloat() && ex.fpContract && !ex.fenvAccess
       && isFloatCType(&session.types, ex.ty)
       && !isImaginaryCType(&session.types, ex.ty)
-      && !isX87LongDoubleCType(&session.types, ex.ty, &self.target)
+      && !self.isComputedByRuntime(ex.ty, &session.types)
       && (ex.binaryOp == BinaryOpKind.Add || ex.binaryOp == BinaryOpKind.Sub)) {
       if (lhsEx.kind == ExprKind.BinaryOp && lhsEx.binaryOp == BinaryOpKind.Mul && lhsEx.fpContract
         && lhsEx.ty.equals(ex.ty)) {
@@ -4226,18 +4161,11 @@ impl SsaLowerer {
         const lIm = try self.f.load(elemKind, lSlot, elemLay.size, al)
         const rRe = try self.f.load(elemKind, rSlot, 0, al)
         const rIm = try self.f.load(elemKind, rSlot, elemLay.size, al)
-        if (ex.binaryOp == BinaryOpKind.Eq) {
-          const eqRe = try self.f.compare(Predicate.Oeq, lRe, rRe)
-          const eqIm = try self.f.compare(Predicate.Oeq, lIm, rIm)
-          const both = try self.f.binary(Binary.And, eqRe, eqIm)
-          if (flagOnly) { return .Ok(both) }
-          return .Ok(try self.f.cast(Cast.ZExt, both, Kind.integer(32)))
-        }
-        const neRe = try self.f.compare(Predicate.Une, lRe, rRe)
-        const neIm = try self.f.compare(Predicate.Une, lIm, rIm)
-        const any = try self.f.binary(Binary.Or, neRe, neIm)
-        if (flagOnly) { return .Ok(any) }
-        return .Ok(try self.f.cast(Cast.ZExt, any, Kind.integer(32)))
+        const reFlag = try self.compareFlag(ex.binaryOp, lRe, rRe, elemTy, &session.types)
+        const imFlag = try self.compareFlag(ex.binaryOp, lIm, rIm, elemTy, &session.types)
+        const both = try self.f.binary(ex.binaryOp == BinaryOpKind.Eq ? Binary.And : Binary.Or, reFlag, imFlag)
+        if (flagOnly) { return .Ok(both) }
+        return .Ok(try self.f.cast(Cast.ZExt, both, Kind.integer(32)))
       }
       const cmpTyPre = self.commonArithType(lhsEx.ty, rhsEx.ty, &session.types)
       if (!lhsIsPtr && !rhsIsPtr && isWideBitIntCType(&session.types, cmpTyPre)) {
@@ -4305,14 +4233,7 @@ impl SsaLowerer {
         if (ex.binaryOp == BinaryOpKind.Mul) {
           // `(a*i) * (b*i) = -(a * b)` (real!)
           const prod = try self.applyBinOp(BinaryOpKind.Mul, lv, rv, realTy, &session.types)
-          if (isFloat128CType(&session.types, realTy)) {
-            return .Ok(try self.lowerFloat128UnaryNeg(prod))
-          }
-          if (isFloat16CType(&session.types, realTy)) {
-            const signMask = try self.f.integer(16, 0x8000)
-            return .Ok(try self.f.binary(Binary.Xor, prod, signMask))
-          }
-          return .Ok(try self.f.negate(prod))
+          return self.negated(prod, realTy, &session.types)
         }
         if (ex.binaryOp == BinaryOpKind.Div) {
           // `(a*i) / (b*i) = a / b` (real!)
@@ -4328,9 +4249,9 @@ impl SsaLowerer {
           var im = (lIsImag) ? (lv) : (rv)
           if (ex.binaryOp == BinaryOpKind.Sub) {
             if (lIsImag) {
-              re = try self.f.negate(re)
+              re = try self.negated(re, realTy, &session.types)
             } else {
-              im = try self.f.negate(im)
+              im = try self.negated(im, realTy, &session.types)
             }
           }
           try self.f.store(re, out, 0, al)
@@ -4343,7 +4264,7 @@ impl SsaLowerer {
         if (ex.binaryOp == BinaryOpKind.Div) {
           const q = try self.applyBinOp(BinaryOpKind.Div, lv, rv, realTy, &session.types)
           if (lIsImag) { return .Ok(q) }
-          return .Ok(try self.f.negate(q))
+          return self.negated(q, realTy, &session.types)
         }
       }
     }
@@ -4352,7 +4273,9 @@ impl SsaLowerer {
     if (isComplexType(&session.types, ex.ty)) {
       const lSlot = try self.convertToComplex(lhsV, lhsEx.ty, ex.ty, &session.types)
       const rSlot = try self.convertToComplex(rhsV, rhsEx.ty, ex.ty, &session.types)
-      return .Ok(try self.lowerComplexBinOp(ex.binaryOp, lSlot, rSlot, ex.ty, &session.types))
+      const isLeftReal = !isComplexType(&session.types, lhsEx.ty) && !lIsImag
+      const isRightReal = !isComplexType(&session.types, rhsEx.ty) && !rIsImag
+      return self.lowerComplexBinOp(ex.binaryOp, lSlot, rSlot, ex.ty, isLeftReal, isRightReal, &session.types)
     }
 
     // Decimal floating-point arithmetic (`TY-7`, `AN-D`) honoring `FENV_DEC_ROUND` pragma!
@@ -4664,6 +4587,32 @@ impl SsaLowerer {
         const raw = try self.lowerExpr(argId, body, unitDecls, session, embedPool, idents)
         const value = try self.convertValue(raw, argEx.ty, uqRet, &session.types)
         return .Ok(try self.absolute(value))
+      }
+    }
+    // The parts of a complex number and its conjugate need no call either.
+    if (isDirect && @cast<usize>(ex.extra) == 1 && fixedParamCount == 1 && session.types.isComplex(fnNode.params.asSlice()[0])
+      && !isLocallyDefinedFunc(calleeEx.symIdent, unitDecls)) {
+      const paramTy = session.types.lvalueConvert(fnNode.params.asSlice()[0])
+      const partTy = session.types.complexElementType(paramTy)
+      const part = complexPart(directSym.asBytes(), session.types.node(partTy).scalar)
+      const wantsPart = part == ComplexPart.Real || part == ComplexPart.Imaginary
+      if (part != ComplexPart.None && session.types.unqualified(retTy).index == (wantsPart ? partTy.index : paramTy.index)) {
+        const argId = body.typed.callArgs.asSlice()[@cast<usize>(ex.rhs)]
+        const raw = try self.lowerExpr(argId, body, unitDecls, session, embedPool, idents)
+        const value = try self.convertValue(raw, body.typed.exprRef(argId).ty, paramTy, &session.types)
+        const layout = try self.layoutOf(&session.types, partTy)
+        const align = @cast<usize>(layout.align)
+        const kind = cTypeToSsaKind(&session.types, partTy, &self.target)
+        if (wantsPart) {
+          return self.f.load(kind, value, part == ComplexPart.Real ? 0u64 : layout.size, align)
+        }
+        const real = try self.f.load(kind, value, 0, align)
+        const imaginary = try self.f.load(kind, value, layout.size, align)
+        const opposite = try self.negated(imaginary, partTy, &session.types)
+        const slot = try self.f.slotOf(layout.size * 2, layout.align)
+        try self.f.store(real, slot, 0, align)
+        try self.f.store(opposite, slot, layout.size, align)
+        return .Ok(slot)
       }
     }
     if (isDirect && @cast<usize>(ex.extra) == 3 && !isLocallyDefinedFunc(calleeEx.symIdent, unitDecls)) {
@@ -5029,7 +4978,7 @@ impl SsaLowerer {
       }
       // Nothing after a function that does not return runs. What follows in the source goes into a
       // block that nothing reaches.
-      if (r1.isUnit() && self.linkFacts.asSlice()[linkFactSlot(self.linkFacts.asSlice(), calleeEx.symIdent)].noReturn) {
+      if (r1.isUnit() && doesNotReturn(calleeEx.symIdent, self.linkFacts.asSlice(), idents)) {
         try self.f.unreachable()
         return .Ok(none())
       }
@@ -5421,9 +5370,7 @@ impl SsaLowerer {
     const inVectors = CAbi.passesWideFloats(&machine)
     var args = Vec<u64>.new(self._alloc)
     for (var i = 0usize; i < values.len; i++) {
-      if (!self.f.kindOf(values[i]).equals(Kind.integer(128))) {
-        try args.push(values[i])
-      } else if (inVectors) {
+      if (inVectors) {
         const slot = try self.f.slotOf(16, 16)
         try self.f.store(values[i], slot, 0, 8)
         const quad = try self.f.load(quadKind(), slot, 0, 8)
@@ -5435,7 +5382,6 @@ impl SsaLowerer {
         try args.push(high)
       }
     }
-    if (result.equals(Kind.integer(128))) { return self.emitPairRetCall(sym, args.asSlice()) }
     if (!result.isVector()) { return self.emitSimpleCCall(sym, args.asSlice(), result) }
     if (!inVectors) { return self.emitPairRetCall(sym, args.asSlice()) }
     const quad = try self.emitSimpleCCall(sym, args.asSlice(), result)
@@ -5547,7 +5493,18 @@ impl SsaLowerer {
       return .Ok(slot)
     }
 
-    // Narrow integer / float / decimal -> wide `_BitInt`: convert to `i128` / `u128` first.
+    if (types.isRealFloating(srcTy)) {
+      const isDecimal = types.isDecimalFloat(srcTy)
+      const wide = try self.convertValue(val, srcTy, types.scalar(isDecimal ? ScalarKind.Decimal128 : ScalarKind.Float128), types)
+      const given = try self.f.slotOf(16, 16)
+      try self.f.store(wide, given, 0, 16)
+      const args: [3]u64 = { slot, given, try self.f.integer(32, @cast<u64>(dstWidth)) }
+      _ = try self.emitSimpleCCall(isDecimal ? "__silk_bitint_from_decimal" : "__silk_bitint_from_real", args[..], Kind.unit())
+      try self.maskWideBitIntTopLimb(slot, dstWidth, dstSigned)
+      return .Ok(slot)
+    }
+
+    // Narrow integer -> wide `_BitInt`: convert to `i128` / `u128` first.
     const srcSigned = isSignedCType(types, srcTy, &self.target)
     const i128Ty = (srcSigned) ? (types.scalar(ScalarKind.Int128)) : (types.scalar(ScalarKind.UnsignedInt128))
     const v128 = try self.convertValue(val, srcTy, i128Ty, types)
@@ -5594,6 +5551,31 @@ impl SsaLowerer {
       return .Ok(try self.f.cast(Cast.ZExt, fl, Kind.integer(8)))
     }
     const srcSigned = isSignedCType(types, srcTy, &self.target)
+    if (types.isRealFloating(dstU)) {
+      const isDecimal = types.isDecimalFloat(dstU)
+      const wideTy = types.scalar(isDecimal ? ScalarKind.Decimal128 : ScalarKind.Float128)
+      var digits: u32 = 0
+      if (isDecimal) {
+        const width = types.decimalWidthBits(dstU)
+        digits = width == 32 ? 7u32 : width == 64 ? 16u32 : 34u32
+      } else {
+        digits = match types.realFormat(dstU, &self.target) {
+          RealFormat.Binary16 => 11u32,
+          RealFormat.Binary32 => 24u32,
+          RealFormat.Binary64 => 53u32,
+          RealFormat.Extended80 => 64u32,
+          RealFormat.Binary128 => 113u32,
+        }
+      }
+      const made = try self.f.slotOf(16, 16)
+      const args: [5]u64 = {
+        made, slot, try self.f.integer(32, @cast<u64>(types.node(types.lvalueConvert(srcTy)).bitIntWidth)),
+        try self.f.integer(32, srcSigned ? 1u64 : 0u64), try self.f.integer(32, @cast<u64>(digits)),
+      }
+      _ = try self.emitSimpleCCall(isDecimal ? "__silk_bitint_to_decimal" : "__silk_bitint_to_real", args[..], Kind.unit())
+      const wide = try self.f.load(Kind.integer(128), made, 0, 16)
+      return self.convertValue(wide, wideTy, dstU, types)
+    }
     const lo64 = try self.f.load(Kind.integer(64), slot, 0, 4)
     const hi64 = try self.f.load(Kind.integer(64), slot, 8, 4)
     const v128 = try self.packI128Pair(lo64, hi64)
@@ -6019,221 +6001,6 @@ impl SsaLowerer {
     return .Ok(try self.f.cast(Cast.ZExt, fl, Kind.integer(32)))
   }
 
-  fn convertToDecimal(
-    self: &mut Self,
-    val: u64,
-    srcTy: TypeId,
-    dstTy: TypeId,
-    types: &TypeArena,
-  ) -> Result<u64, AllocError> {
-    const dstW = types.decimalWidthBits(dstTy)
-    if (isDecimalCType(types, srcTy)) {
-      const srcW = types.decimalWidthBits(srcTy)
-      if (srcW == dstW) { return .Ok(val) }
-      if (srcW == 32 && dstW == 64) {
-        const args: [1]u64 = { val }
-        return .Ok(try self.emitSimpleCCall("__bid_extendsddd2", args[..], Kind.integer(64)))
-      }
-      if (srcW == 32 && dstW == 128) {
-        const args: [1]u64 = { val }
-        return .Ok(try self.emitPairRetCall("__bid_extendsdtd2", args[..]))
-      }
-      if (srcW == 64 && dstW == 32) {
-        const args: [1]u64 = { val }
-        return .Ok(try self.emitSimpleCCall("__bid_truncddsd2", args[..], Kind.integer(32)))
-      }
-      if (srcW == 64 && dstW == 128) {
-        const args: [1]u64 = { val }
-        return .Ok(try self.emitPairRetCall("__bid_extendddtd2", args[..]))
-      }
-      const alo = try self.splitI128Lo(val)
-      const ahi = try self.splitI128Hi(val)
-      const args: [2]u64 = { alo, ahi }
-      if (dstW == 32) {
-        return .Ok(try self.emitSimpleCCall("__bid_trunctdsd2", args[..], Kind.integer(32)))
-      }
-      return .Ok(try self.emitSimpleCCall("__bid_trunctddd2", args[..], Kind.integer(64)))
-    }
-    if (isFloat128CType(types, srcTy)) {
-      const args: [1]u64 = { val }
-      if (dstW == 32) {
-        return .Ok(try self.emitQuadCall("__bid_trunctfsd", args[..], Kind.integer(32)))
-      }
-      if (dstW == 64) {
-        return .Ok(try self.emitQuadCall("__bid_trunctfdd", args[..], Kind.integer(64)))
-      }
-      return .Ok(try self.emitQuadCall("__bid_extendtftd", args[..], Kind.integer(128)))
-    }
-    if (isX87LongDoubleCType(types, srcTy, &self.target)) {
-      const d64 = try self.convertFromX87(val, types.doubleType(), types)
-      const args: [1]u64 = { d64 }
-      if (dstW == 32) {
-        return .Ok(try self.emitSimpleCCall("__bid_truncdfsd", args[..], Kind.integer(32)))
-      }
-      if (dstW == 64) {
-        return .Ok(try self.emitSimpleCCall("__bid_extenddfdd", args[..], Kind.integer(64)))
-      }
-      return .Ok(try self.emitPairRetCall("__bid_extenddftd", args[..]))
-    }
-    if (isFloat16CType(types, srcTy)) {
-      const f32v = try self.float16ToF32(val)
-      const args: [1]u64 = { f32v }
-      if (dstW == 32) {
-        return .Ok(try self.emitSimpleCCall("__bid_extendsfsd", args[..], Kind.integer(32)))
-      }
-      if (dstW == 64) {
-        return .Ok(try self.emitSimpleCCall("__bid_extendsfdd", args[..], Kind.integer(64)))
-      }
-      return .Ok(try self.emitPairRetCall("__bid_extendsftd", args[..]))
-    }
-    if (isFloatCType(types, srcTy)) {
-      const sk = self.f.kindOf(val)
-      const args: [1]u64 = { val }
-      if (sk.bits == 32) {
-        if (dstW == 32) {
-          return .Ok(try self.emitSimpleCCall("__bid_extendsfsd", args[..], Kind.integer(32)))
-        }
-        if (dstW == 64) {
-          return .Ok(try self.emitSimpleCCall("__bid_extendsfdd", args[..], Kind.integer(64)))
-        }
-        return .Ok(try self.emitPairRetCall("__bid_extendsftd", args[..]))
-      }
-      if (dstW == 32) {
-        return .Ok(try self.emitSimpleCCall("__bid_truncdfsd", args[..], Kind.integer(32)))
-      }
-      if (dstW == 64) {
-        return .Ok(try self.emitSimpleCCall("__bid_extenddfdd", args[..], Kind.integer(64)))
-      }
-      return .Ok(try self.emitPairRetCall("__bid_extenddftd", args[..]))
-    }
-    // Integer -> Decimal: promote narrow ints to 64-bit (or 128-bit if >64).
-    const sig = isSignedCType(types, srcTy, &self.target)
-    const int64Ty = (sig) ? (types.scalar(ScalarKind.LongLong)) : (types.scalar(ScalarKind.UnsignedLongLong))
-    const v64 = try self.convertValue(val, srcTy, int64Ty, types)
-    const args: [1]u64 = { v64 }
-    if (dstW == 32) {
-      var sym: &[u8] = ""
-      if (sig) {
-        sym = "__bid_floatdisd"
-      } else {
-        sym = "__bid_floatunsdisd"
-      }
-      return .Ok(try self.emitSimpleCCall(sym, args[..], Kind.integer(32)))
-    }
-    if (dstW == 64) {
-      var sym: &[u8] = ""
-      if (sig) {
-        sym = "__bid_floatdidd"
-      } else {
-        sym = "__bid_floatunsdidd"
-      }
-      return .Ok(try self.emitSimpleCCall(sym, args[..], Kind.integer(64)))
-    }
-    var sym: &[u8] = ""
-    if (sig) {
-      sym = "__bid_floatditd"
-    } else {
-      sym = "__bid_floatunsditd"
-    }
-    return .Ok(try self.emitPairRetCall(sym, args[..]))
-  }
-
-  fn convertFromDecimal(
-    self: &mut Self,
-    val: u64,
-    srcTy: TypeId,
-    dstTy: TypeId,
-    types: &TypeArena,
-  ) -> Result<u64, AllocError> {
-    const dstU = types.lvalueConvert(dstTy)
-    if (isBoolCType(types, dstU)) {
-      const fl = try self.decimalToBool(val, srcTy, types)
-      return .Ok(try self.f.cast(Cast.ZExt, fl, Kind.integer(8)))
-    }
-    const srcW = types.decimalWidthBits(srcTy)
-    if (isFloat128CType(types, dstU)) {
-      if (srcW == 32) {
-        const args: [1]u64 = { val }
-        return .Ok(try self.emitQuadCall("__bid_extendsdtf", args[..], quadKind()))
-      }
-      if (srcW == 64) {
-        const args: [1]u64 = { val }
-        return .Ok(try self.emitQuadCall("__bid_extendddtf", args[..], quadKind()))
-      }
-      const alo = try self.splitI128Lo(val)
-      const ahi = try self.splitI128Hi(val)
-      const args: [2]u64 = { alo, ahi }
-      return .Ok(try self.emitQuadCall("__bid_trunctdtf", args[..], quadKind()))
-    }
-    if (isFloat16CType(types, dstU)) {
-      const d64 = try self.convertFromDecimal(val, srcTy, types.doubleType(), types)
-      return .Ok(try self.f64ToFloat16(d64))
-    }
-    if (isX87LongDoubleCType(types, dstU, &self.target)) {
-      const d64 = try self.convertFromDecimal(val, srcTy, types.doubleType(), types)
-      return .Ok(try self.convertToX87(d64, types.doubleType(), types))
-    }
-    if (isFloatCType(types, dstU)) {
-      const dk = cTypeToSsaKind(types, dstU, &self.target)
-      if (srcW == 32) {
-        const args: [1]u64 = { val }
-        if (dk.bits == 32) {
-          return .Ok(try self.emitSimpleCCall("__bid_truncsdsf", args[..], Kind.floating(32)))
-        }
-        return .Ok(try self.emitSimpleCCall("__bid_extendsddf", args[..], Kind.floating(64)))
-      }
-      if (srcW == 64) {
-        const args: [1]u64 = { val }
-        if (dk.bits == 32) {
-          return .Ok(try self.emitSimpleCCall("__bid_truncddsf", args[..], Kind.floating(32)))
-        }
-        return .Ok(try self.emitSimpleCCall("__bid_truncdddf", args[..], Kind.floating(64)))
-      }
-      const alo = try self.splitI128Lo(val)
-      const ahi = try self.splitI128Hi(val)
-      const args: [2]u64 = { alo, ahi }
-      if (dk.bits == 32) {
-        return .Ok(try self.emitSimpleCCall("__bid_trunctdsf", args[..], Kind.floating(32)))
-      }
-      return .Ok(try self.emitSimpleCCall("__bid_trunctddf", args[..], Kind.floating(64)))
-    }
-    // Decimal -> Integer: convert via 64-bit signed/unsigned helper then narrow/widen.
-    const dstSigned = isSignedCType(types, dstU, &self.target)
-    var i64Val: u64 = 0
-    if (srcW == 32) {
-      var sym: &[u8] = ""
-      if (dstSigned) {
-        sym = "__bid_fixsddi"
-      } else {
-        sym = "__bid_fixunssddi"
-      }
-      const args: [1]u64 = { val }
-      i64Val = try self.emitSimpleCCall(sym, args[..], Kind.integer(64))
-    } else if (srcW == 64) {
-      var sym: &[u8] = ""
-      if (dstSigned) {
-        sym = "__bid_fixdddi"
-      } else {
-        sym = "__bid_fixunsdddi"
-      }
-      const args: [1]u64 = { val }
-      i64Val = try self.emitSimpleCCall(sym, args[..], Kind.integer(64))
-    } else {
-      var sym: &[u8] = ""
-      if (dstSigned) {
-        sym = "__bid_fixtddi"
-      } else {
-        sym = "__bid_fixunstddi"
-      }
-      const alo = try self.splitI128Lo(val)
-      const ahi = try self.splitI128Hi(val)
-      const args: [2]u64 = { alo, ahi }
-      i64Val = try self.emitSimpleCCall(sym, args[..], Kind.integer(64))
-    }
-    const i64Ty = (dstSigned) ? (types.scalar(ScalarKind.LongLong)) : (types.scalar(ScalarKind.UnsignedLongLong))
-    return .Ok(try self.convertValue(i64Val, i64Ty, dstU, types))
-  }
-
   // -------------------------------------------------------------------------
   // Annex H `_Float16` (`binary16`) & `_Float128` (`binary128`) lowering (`rt_float.c`)
   // -------------------------------------------------------------------------
@@ -6248,21 +6015,10 @@ impl SsaLowerer {
     return .Ok(try self.emitSimpleCCall("__extendhfsf2", args[..], Kind.floating(32)))
   }
 
-  fn toFloat16(self: &mut Self, sym: &[u8], from: u64) -> Result<u64, AllocError> {
-    const args: [1]u64 = { from }
-    const machine = self.target.target()
-    if (!CAbi.passesWideFloats(&machine)) { return self.emitSimpleCCall(sym, args[..], Kind.integer(16)) }
-    const held = try self.emitSimpleCCall(sym, args[..], Kind.floating(32))
-    const wide = try self.f.cast(Cast.Bitcast, held, Kind.integer(32))
-    return self.f.cast(Cast.Trunc, wide, Kind.integer(16))
-  }
-
   fn f32ToFloat16(self: &mut Self, f32v: u64) -> Result<u64, AllocError> {
-    return self.toFloat16("__truncsfhf2", f32v)
-  }
-
-  fn f64ToFloat16(self: &mut Self, f64v: u64) -> Result<u64, AllocError> {
-    return self.toFloat16("__truncdfhf2", f64v)
+    const from = NumberMode { .name = "sf", .form = NumberForm.Plain, .kind = Kind.floating(32) }
+    const to = NumberMode { .name = "hf", .form = NumberForm.Half, .kind = Kind.integer(16) }
+    return self.emitConversion("__truncsfhf2", f32v, from, to)
   }
 
   fn float16ToBool(self: &mut Self, h16: u64) -> Result<u64, AllocError> {
@@ -6320,65 +6076,140 @@ impl SsaLowerer {
     return .Ok(try self.f.cast(Cast.ZExt, fl, Kind.integer(32)))
   }
 
-  fn convertToFloat128(self: &mut Self, val: u64, srcTy: TypeId, types: &TypeArena) -> Result<u64, AllocError> {
-    if (isFloat128CType(types, srcTy)) { return .Ok(val) }
-    if (isFloat16CType(types, srcTy)) {
-      const f32v = try self.float16ToF32(val)
-      const args: [1]u64 = { f32v }
-      return .Ok(try self.emitQuadCall("__extendsftf2", args[..], quadKind()))
-    }
-    if (isFloatCType(types, srcTy)) {
-      const sk = self.f.kindOf(val)
-      const args: [1]u64 = { val }
-      var sym: &[u8] = ""
-      if (sk.bits == 32) {
-        sym = "__extendsftf2"
-      } else {
-        sym = "__extenddftf2"
-      }
-      return .Ok(try self.emitQuadCall(sym, args[..], quadKind()))
-    }
-    const sig = isSignedCType(types, srcTy, &self.target)
-    const i64Ty = (sig) ? (types.scalar(ScalarKind.LongLong)) : (types.scalar(ScalarKind.UnsignedLongLong))
-    const v64 = try self.convertValue(val, srcTy, i64Ty, types)
-    const args: [1]u64 = { v64 }
-    var sym: &[u8] = ""
-    if (sig) {
-      sym = "__floatditf"
-    } else {
-      sym = "__floatunditf"
-    }
-    return .Ok(try self.emitQuadCall(sym, args[..], quadKind()))
+  // Whether functions of the runtime compute with the arithmetic type `ty`, for lack of instructions.
+  fn isComputedByRuntime(self: &Self, ty: TypeId, types: &TypeArena) -> bool {
+    return isDecimalCType(types, ty) || isFloat16CType(types, ty) || isQuadCType(types, ty, &self.target)
+    || isX87LongDoubleCType(types, ty, &self.target)
   }
 
-  fn convertFromFloat128(self: &mut Self, val: u64, dstTy: TypeId, types: &TypeArena) -> Result<u64, AllocError> {
-    const dstU = types.lvalueConvert(dstTy)
-    if (isBoolCType(types, dstU)) {
-      const fl = try self.float128ToBool(val)
-      return .Ok(try self.f.cast(Cast.ZExt, fl, Kind.integer(8)))
-    }
-    const args: [1]u64 = { val }
-    if (isFloat16CType(types, dstU)) {
-      const d64 = try self.emitQuadCall("__trunctfdf2", args[..], Kind.floating(64))
-      return .Ok(try self.f64ToFloat16(d64))
-    }
-    if (isFloatCType(types, dstU)) {
-      const dk = cTypeToSsaKind(types, dstU, &self.target)
-      if (dk.bits == 32) {
-        return .Ok(try self.emitQuadCall("__trunctfsf2", args[..], Kind.floating(32)))
+  // The mode in which the runtime takes and returns numbers of the real type `ty`. Integers widen to it first.
+  fn numberMode(self: &Self, ty: TypeId, types: &TypeArena) -> NumberMode<'static> {
+    if (isDecimalCType(types, ty)) {
+      return match types.decimalWidthBits(ty) {
+        32 => NumberMode { .name = "sd", .form = NumberForm.Plain, .kind = Kind.integer(32) },
+        64 => NumberMode { .name = "dd", .form = NumberForm.Plain, .kind = Kind.integer(64) },
+        _ => NumberMode { .name = "td", .form = NumberForm.Pair, .kind = Kind.integer(128) },
       }
-      return .Ok(try self.emitQuadCall("__trunctfdf2", args[..], Kind.floating(64)))
     }
-    const dstSigned = isSignedCType(types, dstU, &self.target)
-    var sym: &[u8] = ""
-    if (dstSigned) {
-      sym = "__fixtfdi"
+    if (isFloat16CType(types, ty)) { return NumberMode { .name = "hf", .form = NumberForm.Half, .kind = Kind.integer(16) } }
+    if (isQuadCType(types, ty, &self.target)) {
+      return NumberMode { .name = "tf", .form = NumberForm.Quad, .kind = Kind.integer(128) }
+    }
+    if (isX87LongDoubleCType(types, ty, &self.target)) {
+      return NumberMode { .name = "xf", .form = NumberForm.X87, .kind = Kind.integer(128) }
+    }
+    const kind = cTypeToSsaKind(types, ty, &self.target)
+    if (kind.isFloat()) {
+      return NumberMode { .name = kind.bits == 32 ? "sf" : "df", .form = NumberForm.Plain, .kind = kind }
+    }
+    if (kind.bits > 64) { return NumberMode { .name = "ti", .form = NumberForm.Pair, .kind = kind } }
+    return NumberMode { .name = "di", .form = NumberForm.Plain, .kind = Kind.integer(64) }
+  }
+
+  // Appends what passes `value`, a number in `mode`, to a function of the runtime.
+  fn pushRuntimeArgument(self: &mut Self, value: u64, mode: NumberMode, args: &mut Vec<u64>) -> Result<bool, AllocError> {
+    const machine = self.target.target()
+    if (mode.form == NumberForm.Quad && CAbi.passesWideFloats(&machine)) {
+      const slot = try self.f.slotOf(16, 16)
+      try self.f.store(value, slot, 0, 8)
+      try args.push(try self.f.load(quadKind(), slot, 0, 8))
+    } else if (mode.form == NumberForm.Pair || mode.form == NumberForm.Quad) {
+      try args.push(try self.splitI128Lo(value))
+      try args.push(try self.splitI128Hi(value))
     } else {
-      sym = "__fixunstfdi"
+      try args.push(value)
     }
-    const v64 = try self.emitQuadCall(sym, args[..], Kind.integer(64))
-    const i64Ty = (dstSigned) ? (types.scalar(ScalarKind.LongLong)) : (types.scalar(ScalarKind.UnsignedLongLong))
-    return .Ok(try self.convertValue(v64, i64Ty, dstU, types))
+    return .Ok(true)
+  }
+
+  // Calls the runtime function `sym` that converts one number between two modes.
+  fn emitConversion(self: &mut Self, sym: &[u8], value: u64, from: NumberMode, to: NumberMode) -> Result<u64, AllocError> {
+    const machine = self.target.target()
+    const inVectors = CAbi.passesWideFloats(&machine)
+    var args = Vec<u64>.new(self._alloc)
+    try self.pushRuntimeArgument(value, from, &mut args)
+    var first = to.kind
+    var second = Kind.unit()
+    if (to.form == NumberForm.Quad && inVectors) {
+      first = quadKind()
+    } else if (to.form == NumberForm.Half && inVectors) {
+      first = Kind.floating(32)
+    } else if (to.form == NumberForm.Pair || to.form == NumberForm.Quad) {
+      first = Kind.integer(64)
+      second = Kind.integer(64)
+    }
+    var params = Vec<ParameterAbi>.new(self._alloc)
+    var classes = Vec<AbiValueClass>.new(self._alloc)
+    for (var i = 0usize; i < args.len(); i++) {
+      try params.push(ParameterAbi.plain())
+      try classes.push(from.form == NumberForm.X87 ? AbiValueClass.X87 : AbiValueClass.Default)
+    }
+    const resultClass = to.form == NumberForm.X87 ? AbiValueClass.X87 : AbiValueClass.Default
+    const abi = try self.f.addCallAbiWithClasses(
+      CallingConvention.C, AbiExtension.None, resultClass, params.asSlice(), classes.asSlice()
+    )
+    const result = try self.f.callWithAbi4(sym, args.asSlice(), first, second, Kind.unit(), Kind.unit(), abi)
+    if (!second.isUnit()) { return self.packI128Pair(result, result + 1) }
+    if (first.isVector()) {
+      const slot = try self.f.slotOf(16, 16)
+      try self.f.store(result, slot, 0, 8)
+      return self.f.load(Kind.integer(128), slot, 0, 8)
+    }
+    if (to.form == NumberForm.Half && inVectors) {
+      const wide = try self.f.cast(Cast.Bitcast, result, Kind.integer(32))
+      return self.f.cast(Cast.Trunc, wide, Kind.integer(16))
+    }
+    return .Ok(result)
+  }
+
+  // Converts between real types of which `isComputedByRuntime` holds for one or both. The functions
+  // have the names that libgcc gives them, and round once.
+  fn convertWithRuntime(self: &mut Self, val: u64, srcTy: TypeId, dstTy: TypeId, types: &TypeArena) -> Result<u64, AllocError> {
+    if (isBoolCType(types, dstTy)) {
+      const flag = try self.toBoolFlag(val, srcTy, types)
+      return .Ok(try self.f.cast(Cast.ZExt, flag, Kind.integer(8)))
+    }
+    if (isFloat16CType(types, srcTy)) {
+      if (isFloat16CType(types, dstTy)) { return .Ok(val) }
+      const single = try self.float16ToF32(val)
+      return self.convertValue(single, types.floatType(), dstTy, types)
+    }
+    const from = self.numberMode(srcTy, types)
+    const to = self.numberMode(dstTy, types)
+    if (sameBytesSsa(from.name, to.name)) { return .Ok(val) }
+    const isBid = isDecimalCType(types, srcTy) || isDecimalCType(types, dstTy)
+    var sym = try ByteBuf.fromStr(self._alloc, isBid ? "__bid_" : "__")
+    if (from.kind.isInteger() && from.name[1] == 'i') {
+      const isSigned = isSignedCType(types, srcTy, &self.target)
+      if (to.form == NumberForm.Half) {
+        // A `float` has every number below the largest `_Float16`.
+        const single = try self.convertPlainValue(val, srcTy, types.floatType(), types)
+        return self.f32ToFloat16(single)
+      }
+      const wide = try self.convertPlainValue(val, srcTy, self.runtimeInteger(from.kind.bits, isSigned, types), types)
+      try sym.pushStr(isSigned ? "float" : (isBid ? "floatuns" : "floatun"))
+      try sym.pushBytes(from.name)
+      try sym.pushBytes(to.name)
+      return self.emitConversion(sym.asBytes(), wide, from, to)
+    }
+    if (to.name[1] == 'i') {
+      const isSigned = isSignedCType(types, dstTy, &self.target)
+      try sym.pushStr(isSigned ? "fix" : "fixuns")
+      try sym.pushBytes(from.name)
+      try sym.pushBytes(to.name)
+      const wide = try self.emitConversion(sym.asBytes(), val, from, to)
+      return self.convertPlainValue(wide, self.runtimeInteger(to.kind.bits, isSigned, types), dstTy, types)
+    }
+    try sym.pushStr(modeRank(from.name) < modeRank(to.name) ? "extend" : "trunc")
+    try sym.pushBytes(from.name)
+    try sym.pushBytes(to.name)
+    if (from.name[1] == to.name[1]) { try sym.push('2') }
+    return self.emitConversion(sym.asBytes(), val, from, to)
+  }
+
+  fn runtimeInteger(self: &Self, bits: usize, isSigned: bool, types: &TypeArena) -> TypeId {
+    if (bits > 64) { return types.scalar(isSigned ? ScalarKind.Int128 : ScalarKind.UnsignedInt128) }
+    return types.scalar(isSigned ? ScalarKind.LongLong : ScalarKind.UnsignedLongLong)
   }
 
   // -------------------------------------------------------------------------
@@ -6458,82 +6289,6 @@ impl SsaLowerer {
     const z32 = try self.f.integer(32, 0)
     const fl = try self.f.compare(pred, raw, z32)
     return .Ok(try self.f.cast(Cast.ZExt, fl, Kind.integer(32)))
-  }
-
-  fn convertToX87(self: &mut Self, val: u64, srcTy: TypeId, types: &TypeArena) -> Result<u64, AllocError> {
-    if (isX87LongDoubleCType(types, srcTy, &self.target)) { return .Ok(val) }
-    if (isFloat16CType(types, srcTy)) {
-      const f32v = try self.float16ToF32(val)
-      const args: [1]u64 = { f32v }
-      const classes: [1]AbiValueClass = { AbiValueClass.Default }
-      return .Ok(try self.emitX87CCall("__extendsfxf2", args[..], classes[..], Kind.integer(128), AbiValueClass.X87))
-    }
-    if (isFloat128CType(types, srcTy)) {
-      const d64 = try self.convertFromFloat128(val, types.doubleType(), types)
-      const args: [1]u64 = { d64 }
-      const classes: [1]AbiValueClass = { AbiValueClass.Default }
-      return .Ok(try self.emitX87CCall("__extenddfxf2", args[..], classes[..], Kind.integer(128), AbiValueClass.X87))
-    }
-    if (isFloatCType(types, srcTy)) {
-      const sk = self.f.kindOf(val)
-      const args: [1]u64 = { val }
-      const classes: [1]AbiValueClass = { AbiValueClass.Default }
-      var sym: &[u8] = ""
-      if (sk.bits == 32) {
-        sym = "__extendsfxf2"
-      } else {
-        sym = "__extenddfxf2"
-      }
-      return .Ok(try self.emitX87CCall(sym, args[..], classes[..], Kind.integer(128), AbiValueClass.X87))
-    }
-    const sig = isSignedCType(types, srcTy, &self.target)
-    const i64Ty = (sig) ? (types.scalar(ScalarKind.LongLong)) : (types.scalar(ScalarKind.UnsignedLongLong))
-    const v64 = try self.convertValue(val, srcTy, i64Ty, types)
-    const args: [1]u64 = { v64 }
-    const classes: [1]AbiValueClass = { AbiValueClass.Default }
-    var sym: &[u8] = ""
-    if (sig) {
-      sym = "__floatdixf"
-    } else {
-      sym = "__floatundixf"
-    }
-    return .Ok(try self.emitX87CCall(sym, args[..], classes[..], Kind.integer(128), AbiValueClass.X87))
-  }
-
-  fn convertFromX87(self: &mut Self, val: u64, dstTy: TypeId, types: &TypeArena) -> Result<u64, AllocError> {
-    const dstU = types.lvalueConvert(dstTy)
-    if (isX87LongDoubleCType(types, dstU, &self.target)) { return .Ok(val) }
-    if (isBoolCType(types, dstU)) {
-      const fl = try self.x87ToBool(val)
-      return .Ok(try self.f.cast(Cast.ZExt, fl, Kind.integer(8)))
-    }
-    const args: [1]u64 = { val }
-    const classes: [1]AbiValueClass = { AbiValueClass.X87 }
-    if (isFloat16CType(types, dstU)) {
-      const d64 = try self.emitX87CCall("__truncxfdf2", args[..], classes[..], Kind.floating(64), AbiValueClass.Default)
-      return .Ok(try self.f64ToFloat16(d64))
-    }
-    if (isFloat128CType(types, dstU)) {
-      const d64 = try self.emitX87CCall("__truncxfdf2", args[..], classes[..], Kind.floating(64), AbiValueClass.Default)
-      return .Ok(try self.convertToFloat128(d64, types.doubleType(), types))
-    }
-    if (isFloatCType(types, dstU)) {
-      const dk = cTypeToSsaKind(types, dstU, &self.target)
-      if (dk.bits == 32) {
-        return .Ok(try self.emitX87CCall("__truncxfsf2", args[..], classes[..], Kind.floating(32), AbiValueClass.Default))
-      }
-      return .Ok(try self.emitX87CCall("__truncxfdf2", args[..], classes[..], Kind.floating(64), AbiValueClass.Default))
-    }
-    const dstSigned = isSignedCType(types, dstU, &self.target)
-    var sym: &[u8] = ""
-    if (dstSigned) {
-      sym = "__fixxfdi"
-    } else {
-      sym = "__fixunsxfdi"
-    }
-    const v64 = try self.emitX87CCall(sym, args[..], classes[..], Kind.integer(64), AbiValueClass.Default)
-    const i64Ty = (dstSigned) ? (types.scalar(ScalarKind.LongLong)) : (types.scalar(ScalarKind.UnsignedLongLong))
-    return .Ok(try self.convertValue(v64, i64Ty, dstU, types))
   }
 
   /// Lowers all M5 compiler builtins (`EXT-1`–`EXT-2`, `EX-18`, `LIB-5`).
@@ -6813,48 +6568,56 @@ impl SsaLowerer {
         return .Ok(try self.f.integer(64, 0))
       },
       BuiltinKind.Fabs => {
-        if (vSlice.len >= 1) {
-          const value = try self.convertValue(vSlice[0], tSlice[0], ex.ty, &session.types)
-          return .Ok(try self.absolute(value))
-        }
-        return .Ok(try self.f.exactConstant(cTypeToSsaKind(&session.types, ex.ty, &self.target), 0, 0))
+        const value = try self.convertValue(vSlice[0], tSlice[0], ex.ty, &session.types)
+        if (self.f.kindOf(value).isFloat()) { return self.absolute(value) }
+        const number = try self.numberBits(value, ex.ty, &session.types)
+        return .Ok(number.magnitude)
       },
       BuiltinKind.Copysign => {
-        if (vSlice.len >= 2) {
-          const fk = cTypeToSsaKind(&session.types, ex.ty, &self.target)
-          const x = try self.convertValue(vSlice[0], tSlice[0], ex.ty, &session.types)
-          const y = try self.convertValue(vSlice[1], tSlice[1], ex.ty, &session.types)
-          const ik = Kind.integer(fk.bits)
-          const absMask: u64 = (fk.bits == 32) ? (0x7fffffff) : (0x7fffffffffffffffu64)
-          const sgnMask: u64 = (fk.bits == 32) ? (0x80000000u64) : (0x8000000000000000u64)
-          const xRaw = try self.f.cast(Cast.Bitcast, x, ik)
-          const absMC = try self.f.constant(ik, absMask)
-          const xb = try self.f.binary(Binary.And, xRaw, absMC)
-          const yRaw = try self.f.cast(Cast.Bitcast, y, ik)
-          const sgnMC = try self.f.constant(ik, sgnMask)
-          const yb = try self.f.binary(Binary.And, yRaw, sgnMC)
-          const merged = try self.f.binary(Binary.Or, xb, yb)
-          return .Ok(try self.f.cast(Cast.Bitcast, merged, fk))
-        }
-        return .Ok(try self.f.exactConstant(cTypeToSsaKind(&session.types, ex.ty, &self.target), 0, 0))
+        const value = try self.convertValue(vSlice[0], tSlice[0], ex.ty, &session.types)
+        const other = try self.convertValue(vSlice[1], tSlice[1], ex.ty, &session.types)
+        const number = try self.numberBits(value, ex.ty, &session.types)
+        const model = try self.numberBits(other, ex.ty, &session.types)
+        const sign = try self.f.binary(Binary.And, model.whole, model.signMask)
+        const merged = try self.f.binary(Binary.Or, number.magnitude, sign)
+        const kind = self.f.kindOf(value)
+        return kind.isFloat() ? self.f.cast(Cast.Bitcast, merged, kind) : .Ok(merged)
       },
       BuiltinKind.IsUnordered | BuiltinKind.IsGreater | BuiltinKind.IsGreaterEqual
         | BuiltinKind.IsLess | BuiltinKind.IsLessEqual | BuiltinKind.IsLessGreater => {
         if (vSlice.len >= 2) {
           const cmpTy = self.commonArithType(tSlice[0], tSlice[1], &session.types)
-          const fTy = (isFloatCType(&session.types, cmpTy)) ? (cmpTy) : (session.types.doubleType())
+          const fTy = session.types.isRealFloating(cmpTy) ? cmpTy : session.types.doubleType()
           const lv = try self.convertValue(vSlice[0], tSlice[0], fTy, &session.types)
           const rv = try self.convertValue(vSlice[1], tSlice[1], fTy, &session.types)
-          const pred = match ex.builtinKind {
-            BuiltinKind.IsUnordered => Predicate.Uno,
-            BuiltinKind.IsGreater => Predicate.Ogt,
-            BuiltinKind.IsGreaterEqual => Predicate.Oge,
-            BuiltinKind.IsLess => Predicate.Olt,
-            BuiltinKind.IsLessEqual => Predicate.Ole,
-            BuiltinKind.IsLessGreater => Predicate.One,
-            _ => Predicate.Uno,
+          var fl: u64 = 0
+          if (self.f.kindOf(lv).isFloat()) {
+            fl = try self.f.compare(match ex.builtinKind {
+              BuiltinKind.IsUnordered => Predicate.Uno,
+              BuiltinKind.IsGreater => Predicate.Ogt,
+              BuiltinKind.IsGreaterEqual => Predicate.Oge,
+              BuiltinKind.IsLess => Predicate.Olt,
+              BuiltinKind.IsLessEqual => Predicate.Ole,
+              _ => Predicate.One,
+            }, lv, rv)
+          } else if (ex.builtinKind == BuiltinKind.IsUnordered) {
+            const left = try self.numberBits(lv, fTy, &session.types)
+            const right = try self.numberBits(rv, fTy, &session.types)
+            const isLeft = try self.f.compare(Predicate.Ugt, left.magnitude, left.infinity)
+            const isRight = try self.f.compare(Predicate.Ugt, right.magnitude, right.infinity)
+            fl = try self.f.binary(Binary.Or, isLeft, isRight)
+          } else if (ex.builtinKind == BuiltinKind.IsLessGreater) {
+            const isLess = try self.compareFlag(BinaryOpKind.Lt, lv, rv, fTy, &session.types)
+            const isGreater = try self.compareFlag(BinaryOpKind.Gt, lv, rv, fTy, &session.types)
+            fl = try self.f.binary(Binary.Or, isLess, isGreater)
+          } else {
+            fl = try self.compareFlag(match ex.builtinKind {
+              BuiltinKind.IsGreater => BinaryOpKind.Gt,
+              BuiltinKind.IsGreaterEqual => BinaryOpKind.Ge,
+              BuiltinKind.IsLess => BinaryOpKind.Lt,
+              _ => BinaryOpKind.Le,
+            }, lv, rv, fTy, &session.types)
           }
-          const fl = try self.f.compare(pred, lv, rv)
           return .Ok(try self.f.cast(Cast.ZExt, fl, Kind.integer(32)))
         }
         return .Ok(try self.f.integer(32, 0))
@@ -6862,67 +6625,28 @@ impl SsaLowerer {
       BuiltinKind.IsNan | BuiltinKind.IsInf | BuiltinKind.IsInfSign | BuiltinKind.IsFinite
         | BuiltinKind.IsNormal | BuiltinKind.Signbit => {
         if (vSlice.len >= 1) {
-          const xVal = vSlice[0]
-          const fk = self.f.kindOf(xVal)
-          var xF: u64 = 0
-          if (fk.isFloat()) {
-            xF = xVal
-          } else {
-            xF = try self.convertValue(xVal, tSlice[0], session.types.doubleType(), &session.types)
-          }
-          const isF32 = self.f.kindOf(xF).bits == 32
-          const ik = Kind.integer((isF32) ? (32) : (64))
-          const bits = try self.f.cast(Cast.Bitcast, xF, ik)
-          const absMask: u64 = (isF32) ? (0x7fffffff) : (0x7fffffffffffffffu64)
-          const infBits: u64 = (isF32) ? (0x7f800000) : (0x7ff0000000000000u64)
-          const minNorm: u64 = (isF32) ? (0x00800000) : (0x0010000000000000u64)
-          const signShift: u64 = (isF32) ? (31) : (63)
-          const absMC = try self.f.constant(ik, absMask)
-          const absB = try self.f.binary(Binary.And, bits, absMC)
-          const infC = try self.f.constant(ik, infBits)
-          if (ex.builtinKind == BuiltinKind.Signbit) {
-            const shC = try self.f.constant(ik, signShift)
-            const s = try self.f.binary(Binary.LShr, bits, shC)
-            if (isF32) {
-              return .Ok(s)
-            }
-            return .Ok(try self.f.cast(Cast.Trunc, s, Kind.integer(32)))
-          }
-          if (ex.builtinKind == BuiltinKind.IsNan) {
-            const fl = try self.f.compare(Predicate.Ugt, absB, infC)
-            return .Ok(try self.f.cast(Cast.ZExt, fl, Kind.integer(32)))
-          }
-          if (ex.builtinKind == BuiltinKind.IsInf) {
-            const fl = try self.f.compare(Predicate.Eq, absB, infC)
-            return .Ok(try self.f.cast(Cast.ZExt, fl, Kind.integer(32)))
-          }
+          const number = try self.numberBits(vSlice[0], tSlice[0], &session.types)
+          if (ex.builtinKind == BuiltinKind.Signbit) { return self.signOf(&number) }
           if (ex.builtinKind == BuiltinKind.IsInfSign) {
-            const isInfF = try self.f.compare(Predicate.Eq, absB, infC)
-            const shC = try self.f.constant(ik, signShift)
-            const sBit = try self.f.binary(Binary.LShr, bits, shC)
-            var s32: u64 = 0
-            if (isF32) {
-              s32 = sBit
-            } else {
-              s32 = try self.f.cast(Cast.Trunc, sBit, Kind.integer(32))
-            }
-            const negOne = try self.f.integer(32, (0 - 1))
-            const posOne = try self.f.integer(32, 1)
-            const zero32 = try self.f.integer(32, 0)
-            const sFlag = try self.f.compare(Predicate.Ne, s32, zero32)
-            const signedOne = try self.f.select(sFlag, negOne, posOne)
-            return .Ok(try self.f.select(isInfF, signedOne, zero32))
+            const isInfinite = try self.f.compare(Predicate.Eq, number.magnitude, number.infinity)
+            const zero = try self.f.integer(32, 0)
+            const sign = try self.signOf(&number)
+            const isNegative = try self.f.compare(Predicate.Ne, sign, zero)
+            const below = try self.f.integer(32, (0 - 1))
+            const above = try self.f.integer(32, 1)
+            const unit = try self.f.select(isNegative, below, above)
+            return self.f.select(isInfinite, unit, zero)
           }
-          if (ex.builtinKind == BuiltinKind.IsFinite) {
-            const fl = try self.f.compare(Predicate.Ult, absB, infC)
-            return .Ok(try self.f.cast(Cast.ZExt, fl, Kind.integer(32)))
+          var fl = try self.f.compare(match ex.builtinKind {
+            BuiltinKind.IsNan => Predicate.Ugt,
+            BuiltinKind.IsInf => Predicate.Eq,
+            _ => Predicate.Ult,
+          }, number.magnitude, number.infinity)
+          if (ex.builtinKind == BuiltinKind.IsNormal) {
+            const isEnough = try self.f.compare(Predicate.Uge, number.magnitude, number.leastNormal)
+            fl = try self.f.binary(Binary.And, isEnough, fl)
           }
-          // `IsNormal`: `absB >= minNorm && absB < infBits`
-          const minNormC = try self.f.constant(ik, minNorm)
-          const geMin = try self.f.compare(Predicate.Uge, absB, minNormC)
-          const ltInf = try self.f.compare(Predicate.Ult, absB, infC)
-          const both = try self.f.binary(Binary.And, geMin, ltInf)
-          return .Ok(try self.f.cast(Cast.ZExt, both, Kind.integer(32)))
+          return self.f.cast(Cast.ZExt, fl, Kind.integer(32))
         }
         return .Ok(try self.f.integer(32, 0))
       },
@@ -6933,25 +6657,12 @@ impl SsaLowerer {
           const cNorm = try self.convertValue(vSlice[2], tSlice[2], session.types.intType(), &session.types)
           const cSub = try self.convertValue(vSlice[3], tSlice[3], session.types.intType(), &session.types)
           const cZero = try self.convertValue(vSlice[4], tSlice[4], session.types.intType(), &session.types)
-          const xVal = vSlice[5]
-          var xF: u64 = 0
-          if (self.f.kindOf(xVal).isFloat()) {
-            xF = xVal
-          } else {
-            xF = try self.convertValue(xVal, tSlice[5], session.types.doubleType(), &session.types)
-          }
-          const isF32 = self.f.kindOf(xF).bits == 32
-          const ik = Kind.integer((isF32) ? (32) : (64))
-          const bits = try self.f.cast(Cast.Bitcast, xF, ik)
-          const absMC = try self.f.constant(ik, (isF32) ? (0x7fffffff) : (0x7fffffffffffffffu64))
-          const absB = try self.f.binary(Binary.And, bits, absMC)
-          const infC = try self.f.constant(ik, (isF32) ? (0x7f800000) : (0x7ff0000000000000u64))
-          const minNormC = try self.f.constant(ik, (isF32) ? (0x00800000) : (0x0010000000000000u64))
-          const zeroC = try self.f.constant(ik, 0)
-          const isZ = try self.f.compare(Predicate.Eq, absB, zeroC)
-          const isN = try self.f.compare(Predicate.Ugt, absB, infC)
-          const isI = try self.f.compare(Predicate.Eq, absB, infC)
-          const isS = try self.f.compare(Predicate.Ult, absB, minNormC)
+          const number = try self.numberBits(vSlice[5], tSlice[5], &session.types)
+          const zeroC = try self.f.constant(self.f.kindOf(number.whole), 0)
+          const isZ = try self.f.compare(Predicate.Eq, number.magnitude, zeroC)
+          const isN = try self.f.compare(Predicate.Ugt, number.magnitude, number.infinity)
+          const isI = try self.f.compare(Predicate.Eq, number.magnitude, number.infinity)
+          const isS = try self.f.compare(Predicate.Ult, number.magnitude, number.leastNormal)
           const r1 = try self.f.select(isS, cSub, cNorm)
           const r2 = try self.f.select(isI, cInf, r1)
           const r3 = try self.f.select(isN, cNan, r2)

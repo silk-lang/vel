@@ -9,12 +9,15 @@
 //! - Exact 128-bit integer, `FENV_ROUND`-aware IEEE 754 floating-point, and pointer-addend
 //!   constant folding for unary, binary, and cast operations with overflow and div-by-zero
 //!   detection.
-import c.const_val as CV { ConstAddress, ConstVal, FloatBinOp, RoundMode }
+import c.const_val as CV { ConstAddress, ConstVal }
 import c.diag { DiagCode }
 import c.int128 { I128, U128 }
 import c.layout as Layout
 import c.literal { FloatLiteralInfo, FloatRadix, FloatSuffix }
 import c.pragma_state { StdcDecRoundMode, StdcRoundMode }
+import c.real {
+  RealPair, FloatBinOp, MAX_DECIMAL_DIGITS, MAX_DECIMAL_TEXT, Real, RealFormat, RoundMode, rounded
+}
 import c.type { ArrayKind, FieldSpec, ScalarKind, TagKind, TypeArena, TypeId, TypeKind }
 import c.typed_tree { BinaryOpKind, UnaryOpKind }
 import semantic.content_hash { ContentHash, Stream as HashStream }
@@ -25,13 +28,10 @@ import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
-import std.num { f32FromBits, f64FromBits, f64ToBits }
+test import std.num { f64ToBits }
 import std.num.decimal { Dec128, Dec32, Dec64, DecimalOrder, DecimalRounding }
 import std.num.wide_int { WideInt }
 test import std.testing { expectEqual, expectFalse, expectOk, expectSome, expectTrue, testAlloc }
-
-extern fn strtof(nptr: *const u8, endptr: **const u8) -> f32
-extern fn strtod(nptr: *const u8, endptr: **const u8) -> f64
 
 /// Outcome of folding one constant expression operation.
 pub owned enum ConstEvalOutcome {
@@ -175,8 +175,6 @@ pub fn cloneConstVal(a: AllocRef, v: &ConstVal) -> Result<ConstVal, AllocError> 
     const p = &Type.payload(v, .Float)
     return .Ok(ConstVal.Float {
       .value = p.value,
-      .bits = p.bits,
-      .isFloat32 = p.isFloat32,
       .ty = p.ty,
     })
   }
@@ -232,8 +230,6 @@ pub fn cloneConstVal(a: AllocRef, v: &ConstVal) -> Result<ConstVal, AllocError> 
     const p = &Type.payload(v, .Imaginary)
     return .Ok(ConstVal.Imaginary {
       .value = p.value,
-      .bits = p.bits,
-      .isFloat32 = p.isFloat32,
       .ty = p.ty,
     })
   }
@@ -241,7 +237,6 @@ pub fn cloneConstVal(a: AllocRef, v: &ConstVal) -> Result<ConstVal, AllocError> 
   return .Ok(ConstVal.Complex {
     .real = p.real,
     .imag = p.imag,
-    .isFloat32 = p.isFloat32,
     .ty = p.ty,
   })
 }
@@ -289,19 +284,13 @@ pub fn zeroConstVal(
     return .Ok(ConstVal.fromDec128(Dec128.fromI64(0, DecimalRounding.Tonearest), base))
   }
   if (arena.isImaginary(base)) {
-    const isF32 = node.kind == TypeKind.Scalar
-      && (node.scalar == ScalarKind.ImaginaryFloat || node.scalar == ScalarKind.ImaginaryFloat32)
-    return .Ok(ConstVal.fromImaginary(0.0, isF32, base))
+    return .Ok(ConstVal.fromImaginary(Real.zero(false), base))
   }
   if (arena.isComplex(base)) {
-    const isF32 = node.kind == TypeKind.Scalar
-      && (node.scalar == ScalarKind.ComplexFloat || node.scalar == ScalarKind.ComplexFloat32)
-    return .Ok(ConstVal.fromComplex(0.0, 0.0, isF32, base))
+    return .Ok(ConstVal.fromComplex(Real.zero(false), Real.zero(false), base))
   }
   if (arena.isFloating(base)) {
-    const isF32 = node.kind == TypeKind.Scalar
-      && (node.scalar == ScalarKind.Float || node.scalar == ScalarKind.Float32)
-    return .Ok(ConstVal.fromFloat(0.0, isF32, base))
+    return .Ok(ConstVal.fromFloat(Real.zero(false), base))
   }
   if (node.kind == TypeKind.Array) {
     const count: usize = node.arrayKind == ArrayKind.Constant && node.arrayLen <= 4096
@@ -384,6 +373,11 @@ pub fn zeroConstVal(
   return .Ok(ConstVal.fromSigned(I128.zero(), base))
 }
 
+fn appendRealHash(stream: &mut HashStream, value: Real) {
+  ContentHash.appendWord(stream, value.high, 8)
+  ContentHash.appendWord(stream, value.low, 8)
+}
+
 fn appendConstValHash(stream: &mut HashStream, v: &ConstVal)
 
 /// Computes a deterministic 128-bit digest of a `ConstVal` (for `constexpr` §4.3 cache identity).
@@ -411,9 +405,8 @@ fn appendConstValHash(stream: &mut HashStream, v: &ConstVal) {
   if (Type.isVariant(v, .Float)) {
     const p = &Type.payload(v, .Float)
     ContentHash.appendByte(stream, 2)
-    ContentHash.appendByte(stream, p.isFloat32 ? 1u8 : 0u8)
     ContentHash.appendWord(stream, @cast<u64>(p.ty.index), 4)
-    ContentHash.appendWord(stream, p.bits, 8)
+    appendRealHash(stream, p.value)
     return
   }
   if (Type.isVariant(v, .NullPtr)) {
@@ -473,253 +466,32 @@ fn appendConstValHash(stream: &mut HashStream, v: &ConstVal) {
   if (Type.isVariant(v, .Imaginary)) {
     const p = &Type.payload(v, .Imaginary)
     ContentHash.appendByte(stream, 8)
-    ContentHash.appendByte(stream, p.isFloat32 ? 1u8 : 0u8)
     ContentHash.appendWord(stream, @cast<u64>(p.ty.index), 4)
-    ContentHash.appendWord(stream, p.bits, 8)
+    appendRealHash(stream, p.value)
     return
   }
   const p = &Type.payload(v, .Complex)
   ContentHash.appendByte(stream, 9)
-  ContentHash.appendByte(stream, p.isFloat32 ? 1u8 : 0u8)
   ContentHash.appendWord(stream, @cast<u64>(p.ty.index), 4)
-  ContentHash.appendWord(stream, f64ToBits(p.real), 8)
-  ContentHash.appendWord(stream, f64ToBits(p.imag), 8)
+  appendRealHash(stream, p.real)
+  appendRealHash(stream, p.imag)
 }
 
 // ---------------------------------------------------------------------------
 // Floating-literal value parser (`LEX-6`, `CE-2`)
 // ---------------------------------------------------------------------------
-fn hexDigitVal(b: u8) -> u32 {
-  if (b >= 48 && b <= 57) {
-    return @cast<u32>(b - 48)
-  }
-  if (b >= 97 && b <= 102) {
-    return @cast<u32>(b - 97) + 10
-  }
-  if (b >= 65 && b <= 70) {
-    return @cast<u32>(b - 65) + 10
-  }
-  return 255
-}
-
-fn roundUpHex(rem: u64, half: u64, sticky: bool, lsbOdd: bool, mode: RoundMode) -> bool {
-  const anyRem = rem != 0u64 || sticky
-  return match mode {
-    RoundMode.Tonearest | RoundMode.Dynamic => rem > half || (rem == half && (sticky || lsbOdd)),
-    RoundMode.TowardZero | RoundMode.Downward => false,
-    RoundMode.Upward => anyRem,
-    RoundMode.TonearestFromZero => rem >= half,
-  }
-}
-
-/// Exact IEEE-754 binary64 (or binary32 widened to `f64`) construction for a hexadecimal floating
-/// constant `0x...p±exp`, including subnormals down to `0x1p-1074` (`0x1p-149f`) and overflow.
-fn parseHexFloatExact(spelling: &[u8], single: bool, mode: RoundMode) -> f64 {
-  var i: usize = 0
-  if (spelling.len >= 2 && spelling[0] == 48 && (spelling[1] == 120 || spelling[1] == 88)) {
-    i = 2
-  }
-  var sig: u64 = 0u64
-  var sticky = false
-  var afterDot = false
-  var binExp: i64 = 0
-  // Bit 60 threshold keeps room to shift by 4 bits (`sig <= 0x0fff_ffff_ffff_ffff`).
-  const limit: u64 = 0x0800000000000000u64
-  while (i < spelling.len) {
-    const b = spelling[i]
-    if (b == 39) {
-      i = i + 1usize
-      continue
-    }
-    if (b == 46) {
-      afterDot = true
-      i = i + 1usize
-      continue
-    }
-    if (b == 112 || b == 80) {
-      i = i + 1usize
-      break
-    }
-    const d = hexDigitVal(b)
-    if (d > 15) {
-      break
-    }
-    const d64 = @cast<u64>(d)
-    if (sig == 0u64) {
-      if (d64 != 0u64) {
-        sig = d64
-        if (afterDot) {
-          binExp = binExp - 4
-        }
-      } else if (afterDot) {
-        binExp = binExp - 4
-      }
-    } else if (sig < limit) {
-      sig = (sig << 4) | d64
-      if (afterDot) {
-        binExp = binExp - 4
-      }
-    } else {
-      if (d64 != 0u64) {
-        sticky = true
-      }
-      if (!afterDot) {
-        binExp = binExp + 4
-      }
-    }
-    i = i + 1usize
-  }
-  var expSign: i64 = 1
-  if (i < spelling.len && (spelling[i] == 43 || spelling[i] == 45)) {
-    if (spelling[i] == 45) {
-      expSign = -1
-    }
-    i = i + 1usize
-  }
-  var expVal: i64 = 0
-  while (i < spelling.len) {
-    const b = spelling[i]
-    if (b == 39) {
-      i = i + 1usize
-      continue
-    }
-    if (b >= 48 && b <= 57) {
-      if (expVal < 1000000) {
-        expVal = expVal * 10 + @cast<i64>(b - 48)
-      }
-      i = i + 1usize
-    } else {
-      break
-    }
-  }
-  if (sig == 0u64) {
-    return 0.0
-  }
-  // Normalize `sig` so its MSB is at bit 62 (`0x4000_0000_0000_0000`).
-  // Value is `(sig / 2^62) * 2^(exp2)` where `1.0 <= sig / 2^62 < 2.0`.
-  var msb: i64 = 0
-  var tmp = sig
-  while (tmp > 1u64) {
-    tmp = tmp >> 1
-    msb = msb + 1
-  }
-  const shiftUp: u32 = @cast<u32>(62 - msb)
-  sig = sig << shiftUp
-  var exp2: i64 = binExp + expSign * expVal + msb
-
-  if (single) {
-    // IEEE-754 binary32: bias 127, 23 fraction bits, normal exp [-126, 127], min subnormal 2^-149.
-    if (exp2 > 127) {
-      if (mode == RoundMode.TowardZero || mode == RoundMode.Downward) {
-        return @cast<f64>(f32FromBits(0x7f7fffffu32))
-      }
-      return @cast<f64>(f32FromBits(0x7f800000u32))
-    }
-    if (exp2 >= -126) {
-      const sh: u32 = 39u32
-      var mant = sig >> sh
-      const mask = (1u64 << sh) - 1u64
-      const rem = sig & mask
-      const half = 1u64 << (sh - 1u32)
-      if (roundUpHex(rem, half, sticky, (mant & 1u64) != 0u64, mode)) {
-        mant = mant + 1u64
-        if (mant == (1u64 << 24u32)) {
-          mant = mant >> 1
-          exp2 = exp2 + 1
-          if (exp2 > 127) {
-            return @cast<f64>(f32FromBits(0x7f800000u32))
-          }
-        }
-      }
-      const expBits = @cast<u64>(exp2 + 127)
-      const bits32 = @cast<u32>((expBits << 23u32) | (mant & 0x7fffffu64))
-      return @cast<f64>(f32FromBits(bits32))
-    }
-    const totalShift: i64 = 39 + (-126 - exp2)
-    var mant: u64 = 0u64
-    if (totalShift > 63) {
-      if (roundUpHex(0u64, 1u64, true, false, mode)) {
-        mant = 1u64
-      }
-    } else if (totalShift == 63) {
-      const half: u64 = 1u64 << 62u32
-      if (roundUpHex(sig, half, sticky, false, mode)) {
-        mant = 1u64
-      }
-    } else {
-      const sh = @cast<u32>(totalShift)
-      mant = sig >> sh
-      const mask = (1u64 << sh) - 1u64
-      const rem = sig & mask
-      const half = 1u64 << (sh - 1u32)
-      if (roundUpHex(rem, half, sticky, (mant & 1u64) != 0u64, mode)) {
-        mant = mant + 1u64
-      }
-    }
-    return @cast<f64>(f32FromBits(@cast<u32>(mant)))
-  }
-
-  // IEEE-754 binary64: bias 1023, 52 fraction bits, normal exp [-1022, 1023], min subnormal 2^-1074.
-  if (exp2 > 1023) {
-    if (mode == RoundMode.TowardZero || mode == RoundMode.Downward) {
-      return f64FromBits(0x7fefffffffffffffu64)
-    }
-    return f64FromBits(0x7ff0000000000000u64)
-  }
-  if (exp2 >= -1022) {
-    const sh: u32 = 10u32
-    var mant = sig >> sh
-    const rem = sig & 0x3ffu64
-    const half: u64 = 0x200u64
-    if (roundUpHex(rem, half, sticky, (mant & 1u64) != 0u64, mode)) {
-      mant = mant + 1u64
-      if (mant == (1u64 << 53u32)) {
-        mant = mant >> 1
-        exp2 = exp2 + 1
-        if (exp2 > 1023) {
-          return f64FromBits(0x7ff0000000000000u64)
-        }
-      }
-    }
-    const expBits = @cast<u64>(exp2 + 1023)
-    return f64FromBits((expBits << 52u32) | (mant & 0x000fffffffffffffu64))
-  }
-  const totalShift: i64 = 10 + (-1022 - exp2)
-  var mant: u64 = 0u64
-  if (totalShift > 63) {
-    if (roundUpHex(0u64, 1u64, true, false, mode)) {
-      mant = 1u64
-    }
-  } else if (totalShift == 63) {
-    const half: u64 = 1u64 << 62u32
-    if (roundUpHex(sig, half, sticky, false, mode)) {
-      mant = 1u64
-    }
-  } else {
-    const sh = @cast<u32>(totalShift)
-    mant = sig >> sh
-    const mask = (1u64 << sh) - 1u64
-    const rem = sig & mask
-    const half = 1u64 << (sh - 1u32)
-    if (roundUpHex(rem, half, sticky, (mant & 1u64) != 0u64, mode)) {
-      mant = mant + 1u64
-    }
-  }
-  return f64FromBits(mant)
-}
-
-// Digits past this one of a decimal constant decide its value only by not all being zero: no point
-// halfway between two binary64 values has as many.
-const MAX_DECIMAL_DIGITS: usize = 800
-
-/// Writes a decimal floating constant to `out` as an integer and an exponent of ten, without digit
-/// separators and suffix, for `strtod`. Returns its length. `out` ends in a zero byte.
-fn writeDecimal(spelling: &[u8], out: &mut [u8]) -> usize {
+/// The value of a validated C floating constant, decimal or hexadecimal and with C23 digit
+/// separators, in `format`.
+pub fn parseFloatSpelling(spelling: &[u8], info: FloatLiteralInfo, format: RealFormat, mode: RoundMode) -> Real {
+  const isHexadecimal = info.radix == FloatRadix.Hexadecimal
+  var digits: [MAX_DECIMAL_DIGITS + 1]u8 = {}
   var n = 0usize
+  var bits = U128.zero()
+  // The power of ten or two that the digits kept so far are multiplied by.
   var exponent: i64 = 0
   var isFraction = false
   var isMore = false
-  var i = 0usize
+  var i = isHexadecimal ? 2usize : 0usize
   for (; i < spelling.len; i++) {
     const b = spelling[i]
     if (b == 39) { continue }
@@ -727,27 +499,24 @@ fn writeDecimal(spelling: &[u8], out: &mut [u8]) -> usize {
       isFraction = true
       continue
     }
-    if (b < '0' || b > '9') { break }
-    if (n < MAX_DECIMAL_DIGITS) {
-      if (isFraction) { exponent = exponent - 1 }
-      if (n == 0 && b == '0') { continue }
-      out[n] = b
+    const letter = b | 32
+    const isLetter = isHexadecimal && letter >= 'a' && letter <= 'f'
+    if (!isLetter && (b < '0' || b > '9')) { break }
+    const digit = isLetter ? letter - 'a' + 10 : b - '0'
+    if (isHexadecimal ? bits.hi >> 60 != 0 : n == MAX_DECIMAL_DIGITS) {
+      if (!isFraction) { exponent = exponent + (isHexadecimal ? 4 : 1) }
+      if (digit != 0) { isMore = true }
+      continue
+    }
+    if (isFraction) { exponent = exponent - (isHexadecimal ? 4 : 1) }
+    if (isHexadecimal) {
+      bits = bits.shl(4).bitOr(U128.fromU64(@cast<u64>(digit)))
+    } else if (n != 0 || digit != 0) {
+      digits[n] = b
       n = n + 1
-    } else {
-      if (!isFraction) { exponent = exponent + 1 }
-      if (b != '0') { isMore = true }
     }
   }
-  if (isMore) {
-    out[n] = '1'
-    n = n + 1
-    exponent = exponent - 1
-  }
-  if (n == 0) {
-    out[0] = '0'
-    n = 1
-  }
-  if (i < spelling.len && (spelling[i] == 'e' || spelling[i] == 'E')) {
+  if (i < spelling.len && (spelling[i] | 32) == (isHexadecimal ? 'p' : 'e')) {
     i = i + 1
     const isMinus = i < spelling.len && spelling[i] == '-'
     if (i < spelling.len && (isMinus || spelling[i] == '+')) { i = i + 1 }
@@ -760,46 +529,103 @@ fn writeDecimal(spelling: &[u8], out: &mut [u8]) -> usize {
     }
     exponent = exponent + (isMinus ? -given : given)
   }
-  out[n] = 'e'
-  out[n + 1] = exponent < 0 ? '-' : '+'
-  n = n + 2
-  var scale: i64 = 1000000000000000
-  const size = exponent < 0 ? -exponent : exponent
-  for (; scale > 0; scale = scale / 10) {
-    out[n] = @cast<u8>(48 + size / scale % 10)
-    n = n + 1
+  if (isHexadecimal) {
+    // Everything this far out rounds alike.
+    const near = exponent > 40000 ? 40000i64 : (exponent < -40000 ? -40000i64 : exponent)
+    return rounded(false, bits, @cast<i32>(near), isMore, format, mode)
   }
-  out[n] = 0
-  return n
+  if (isMore) {
+    digits[n] = '1'
+    n = n + 1
+    exponent = exponent - 1
+  }
+  return Real.fromDecimal(digits[0..n], exponent, format, mode)
 }
 
-/// Parses a validated C floating constant spelling (decimal or hexadecimal, including C23 digit
-/// separators) into IEEE `f64`, rounding to binary32 when `info.suffix == FloatSuffix.Float`.
-pub fn parseFloatSpelling(spelling: &[u8], info: FloatLiteralInfo, mode: RoundMode) -> f64 {
-  if (info.radix == FloatRadix.Hexadecimal) {
-    return parseHexFloatExact(spelling, info.suffix == FloatSuffix.Float, mode)
+fn isEqual(a: Real, b: Real) -> bool {
+  return match Real.compare(a, b) {
+    .Some(order) => order == 0,
+    .None => false,
   }
-  var buf: [840]u8 = {}
-  const n = writeDecimal(spelling, buf[..])
-  unsafe {
-    var startPtr: *const u8 = @cast<*const u8>(&buf[0])
-    var endPtr: *const u8 = nullptr
-    if (info.suffix == FloatSuffix.Float
-      && (mode == RoundMode.Tonearest || mode == RoundMode.Dynamic)) {
-      const f32v = strtof(startPtr, @cast<**const u8>(&mut endPtr))
-      if (endPtr == startPtr + n) {
-        return @cast<f64>(f32v)
-      }
-    }
-    const f64v = strtod(startPtr, @cast<**const u8>(&mut endPtr))
-    if (endPtr == startPtr + n) {
-      if (info.suffix == FloatSuffix.Float) {
-        return CV.roundF64ToF32(f64v, mode)
-      }
-      return f64v
-    }
+}
+
+// The value of a decimal floating constant in `format`.
+fn realFromDecimal(low: u64, high: u64, widthBits: u8, format: RealFormat, mode: RoundMode) -> Real {
+  const wide = match widthBits {
+    32 => Dec32.fromBits(@cast<u32>(low)).toDec128(),
+    64 => Dec64.fromBits(low).toDec128(),
+    _ => Dec128.fromBits(high, low),
   }
-  return 0.0
+  const isNegative = (wide.high >> 63) != 0
+  if (wide.isNaN()) { return Real.nan(true) }
+  if (wide.isInfinite()) { return Real.infinity(isNegative) }
+  // Coefficients that start like this are not canonical and stand for zero.
+  if (((wide.high >> 61) & 3) == 3) { return Real.zero(isNegative) }
+  var rest = U128.fromParts(wide.high & 0x0001ffffffffffffu64, wide.low)
+  var digits: [40]u8 = {}
+  var at = 40usize
+  while (!rest.isZero()) {
+    const step = match rest.divRem(U128.fromU64(10)) {
+      .Some(value) => value,
+      .None => { return Real.zero(isNegative) },
+    }
+    at = at - 1
+    digits[at] = @cast<u8>(48 + step.rem.lo)
+    rest = step.quot
+  }
+  const exponent = @cast<i64>((wide.high >> 49) & 0x3fff) - 6176
+  // The digits have no sign, so rounding up or down their value turns around for a negative one.
+  const turned = match mode {
+    RoundMode.Upward => isNegative ? RoundMode.Downward : mode,
+    RoundMode.Downward => isNegative ? RoundMode.Upward : mode,
+    _ => mode,
+  }
+  const value = Real.fromDecimal(digits[at..40], exponent, format, turned)
+  return isNegative ? value.negate() : value
+}
+
+// `value` as a constant of the decimal floating type `dst`, `width` bits wide.
+fn decimalFromReal(value: &Real, width: u32, rounding: DecimalRounding, dst: TypeId) -> ConstVal {
+  var text: [MAX_DECIMAL_TEXT]u8 = {}
+  var n = 0usize
+  if (value.isFinite()) {
+    n = value.writeDecimal(text[..])
+  } else {
+    const name = value.isNaN() ? "nan" : (value.isNegative() ? "-inf" : "inf")
+    for (; n < name.len; n++) { text[n] = name[n] }
+  }
+  if (width == 32) {
+    return ConstVal.fromDec32(match Dec32.parse(text[0..n], rounding) { .Some(v) => v, .None => Dec32.nan() }, dst)
+  }
+  if (width == 64) {
+    return ConstVal.fromDec64(match Dec64.parse(text[0..n], rounding) { .Some(v) => v, .None => Dec64.nan() }, dst)
+  }
+  return ConstVal.fromDec128(match Dec128.parse(text[0..n], rounding) { .Some(v) => v, .None => Dec128.nan() }, dst)
+}
+
+// A decimal floating constant as an integer of 64 bits, or the nearest one when it does not fit.
+fn decimalInteger(low: u64, high: u64, widthBits: u8, isSigned: bool) -> u64 {
+  const wide = match widthBits {
+    32 => Dec32.fromBits(@cast<u32>(low)).toDec128(),
+    64 => Dec64.fromBits(low).toDec128(),
+    _ => Dec128.fromBits(high, low),
+  }
+  return isSigned ? @cast<u64>(wide.toI64()) : wide.toU64()
+}
+
+fn isLimit(value: u64, isSigned: bool) -> bool {
+  return isSigned ? value == 0x7fffffffffffffffu64 || value == 0x8000000000000000u64 : value == ~0u64
+}
+
+// The value of a `_BitInt` constant that does not fit in 128 bits.
+fn realFromWide(value: &WideInt, isSigned: bool, format: RealFormat, mode: RoundMode) -> Real {
+  const isNegative = isSigned && value.isNegative()
+  const size = isNegative ? value.neg() : *value
+  const active = size.activeBits()
+  const drop = active > 128 ? active - 128 : 0usize
+  const top = size.shrUnsigned(drop)
+  const isMore = !top.shl(drop).eq(&size)
+  return rounded(isNegative, U128.fromParts(top.limb(1), top.limb(0)), @cast<i32>(drop), isMore, format, mode)
 }
 
 // ---------------------------------------------------------------------------
@@ -895,26 +721,11 @@ pub fn evalCastConst(
       }
       if (Type.isVariant(val, .Decimal)) {
         const p = &Type.payload(val, .Decimal)
-        if (isSigned) {
-          var iv: i64 = 0
-          if (p.widthBits == 32) {
-            iv = Dec32.fromBits(@cast<u32>(p.low)).toI64()
-          } else if (p.widthBits == 64) {
-            iv = Dec64.fromBits(p.low).toI64()
-          } else {
-            iv = Dec128.fromBits(p.high, p.low).toI64()
-          }
-          return .Ok(ConstEvalOutcome.Value(try ConstVal.fromWideInt(a, WideInt.fromI64(dstBits, iv), true, dst)))
-        }
-        var uv: u64 = 0u64
-        if (p.widthBits == 32) {
-          uv = Dec32.fromBits(@cast<u32>(p.low)).toU64()
-        } else if (p.widthBits == 64) {
-          uv = Dec64.fromBits(p.low).toU64()
-        } else {
-          uv = Dec128.fromBits(p.high, p.low).toU64()
-        }
-        return .Ok(ConstEvalOutcome.Value(try ConstVal.fromWideInt(a, WideInt.fromU64(dstBits, uv), false, dst)))
+        const whole = decimalInteger(p.low, p.high, p.widthBits, isSigned)
+        // The program converts what does not fit in 64 bits.
+        if (isLimit(whole, isSigned)) { return .Ok(ConstEvalOutcome.NotConstant) }
+        const resized = isSigned ? WideInt.fromI64(dstBits, @cast<i64>(whole)) : WideInt.fromU64(dstBits, whole)
+        return .Ok(ConstEvalOutcome.Value(try ConstVal.fromWideInt(a, resized, isSigned, dst)))
       }
       if (Type.isVariant(val, .Imaginary)) {
         return .Ok(ConstEvalOutcome.Value(try ConstVal.fromWideInt(a, WideInt.zero(dstBits), isSigned, dst)))
@@ -939,26 +750,12 @@ pub fn evalCastConst(
     }
     if (Type.isVariant(val, .Decimal)) {
       const p = &Type.payload(val, .Decimal)
-      if (isSigned) {
-        var iv: i64 = 0
-        if (p.widthBits == 32) {
-          iv = Dec32.fromBits(@cast<u32>(p.low)).toI64()
-        } else if (p.widthBits == 64) {
-          iv = Dec64.fromBits(p.low).toI64()
-        } else {
-          iv = Dec128.fromBits(p.high, p.low).toI64()
-        }
-        return .Ok(ConstEvalOutcome.Value(ConstVal.fromSigned(I128.fromI64(iv).signExtendWidth(dstWidth), dst)))
+      const whole = decimalInteger(p.low, p.high, p.widthBits, isSigned)
+      if (dstWidth > 64 && isLimit(whole, isSigned)) {
+        return .Ok(ConstEvalOutcome.NotConstant)
       }
-      var uv: u64 = 0u64
-      if (p.widthBits == 32) {
-        uv = Dec32.fromBits(@cast<u32>(p.low)).toU64()
-      } else if (p.widthBits == 64) {
-        uv = Dec64.fromBits(p.low).toU64()
-      } else {
-        uv = Dec128.fromBits(p.high, p.low).toU64()
-      }
-      return .Ok(ConstEvalOutcome.Value(ConstVal.fromUnsigned(U128.fromU64(uv).maskWidth(dstWidth), dst)))
+      return .Ok(ConstEvalOutcome.Value(isSigned ? ConstVal.fromSigned(I128.fromI64(@cast<i64>(whole)).signExtendWidth(dstWidth), dst)
+        : ConstVal.fromUnsigned(U128.fromU64(whole).maskWidth(dstWidth), dst)))
     }
     if (Type.isVariant(val, .Imaginary)) {
       if (isSigned) {
@@ -968,7 +765,7 @@ pub fn evalCastConst(
     }
     if (Type.isVariant(val, .Complex)) {
       const p = &Type.payload(val, .Complex)
-      const rf = ConstVal.fromFloat(p.real, p.isFloat32, arena.doubleType())
+      const rf = ConstVal.fromFloat(p.real, arena.doubleType())
       return .Ok(match CV.convertToInt(&rf, dst, arena, target) {
         .Some(cv) => ConstEvalOutcome.Value(cv),
         .None => ConstEvalOutcome.Error(DiagCode.ConstExprOverflow),
@@ -1080,106 +877,86 @@ pub fn evalCastConst(
       return .Ok(ConstEvalOutcome.Value(ConstVal.fromDec128(Dec128.fromU64(uv, dr), dst)))
     }
     if (Type.isVariant(val, .Float)) {
-      const p = &Type.payload(val, .Float)
-      if (dstW == 32) {
-        return .Ok(ConstEvalOutcome.Value(ConstVal.fromDec32(Dec32.fromF64(p.value, dr), dst)))
-      }
-      if (dstW == 64) {
-        return .Ok(ConstEvalOutcome.Value(ConstVal.fromDec64(Dec64.fromF64(p.value, dr), dst)))
-      }
-      return .Ok(ConstEvalOutcome.Value(ConstVal.fromDec128(Dec128.fromF64(p.value, dr), dst)))
+      return .Ok(ConstEvalOutcome.Value(decimalFromReal(&Type.payload(val, .Float).value, dstW, dr, dst)))
     }
     return .Ok(ConstEvalOutcome.NotConstant)
   }
   // Imaginary floating target (`TY-9`, `AN-G`).
   if (arena.isImaginary(dst)) {
-    const sc = arena.node(dst).scalar
-    const isF32 = sc == ScalarKind.ImaginaryFloat || sc == ScalarKind.ImaginaryFloat32
+    const format = arena.realFormat(dst, target)
     if (Type.isVariant(val, .Imaginary)) {
       const p = &Type.payload(val, .Imaginary)
-      const rounded = isF32 ? CV.roundF64ToF32(p.value, roundMode) : p.value
-      return .Ok(ConstEvalOutcome.Value(ConstVal.fromImaginary(rounded, isF32, dst)))
+      const rounded = p.value.round(format, roundMode)
+      return .Ok(ConstEvalOutcome.Value(ConstVal.fromImaginary(rounded, dst)))
     }
     if (Type.isVariant(val, .Complex)) {
       const p = &Type.payload(val, .Complex)
-      const rounded = isF32 ? CV.roundF64ToF32(p.imag, roundMode) : p.imag
-      return .Ok(ConstEvalOutcome.Value(ConstVal.fromImaginary(rounded, isF32, dst)))
+      const rounded = p.imag.round(format, roundMode)
+      return .Ok(ConstEvalOutcome.Value(ConstVal.fromImaginary(rounded, dst)))
     }
     // ISO C23 Annex G.4.2: converting a real type to an imaginary type yields +0.0i.
     if (Type.isVariant(val, .Float) || Type.isVariant(val, .Int) || Type.isVariant(val, .WideInt)) {
-      return .Ok(ConstEvalOutcome.Value(ConstVal.fromImaginary(0.0, isF32, dst)))
+      return .Ok(ConstEvalOutcome.Value(ConstVal.fromImaginary(Real.zero(false), dst)))
     }
     return .Ok(ConstEvalOutcome.NotConstant)
   }
   // Complex floating target (`TY-8`, `AN-G`).
   if (arena.isComplex(dst)) {
-    const sc = arena.node(dst).scalar
-    const isF32 = sc == ScalarKind.ComplexFloat || sc == ScalarKind.ComplexFloat32
+    const format = arena.realFormat(dst, target)
     if (Type.isVariant(val, .Complex)) {
       const p = &Type.payload(val, .Complex)
-      const rr = isF32 ? CV.roundF64ToF32(p.real, roundMode) : p.real
-      const ri = isF32 ? CV.roundF64ToF32(p.imag, roundMode) : p.imag
-      return .Ok(ConstEvalOutcome.Value(ConstVal.fromComplex(rr, ri, isF32, dst)))
+      const rr = p.real.round(format, roundMode)
+      const ri = p.imag.round(format, roundMode)
+      return .Ok(ConstEvalOutcome.Value(ConstVal.fromComplex(rr, ri, dst)))
     }
     if (Type.isVariant(val, .Imaginary)) {
       const p = &Type.payload(val, .Imaginary)
-      const ri = isF32 ? CV.roundF64ToF32(p.value, roundMode) : p.value
-      return .Ok(ConstEvalOutcome.Value(ConstVal.fromComplex(0.0, ri, isF32, dst)))
+      const ri = p.value.round(format, roundMode)
+      return .Ok(ConstEvalOutcome.Value(ConstVal.fromComplex(Real.zero(false), ri, dst)))
     }
     if (Type.isVariant(val, .Float)) {
       const p = &Type.payload(val, .Float)
-      const rr = isF32 ? CV.roundF64ToF32(p.value, roundMode) : p.value
-      return .Ok(ConstEvalOutcome.Value(ConstVal.fromComplex(rr, 0.0, isF32, dst)))
+      const rr = p.value.round(format, roundMode)
+      return .Ok(ConstEvalOutcome.Value(ConstVal.fromComplex(rr, Real.zero(false), dst)))
     }
     if (Type.isVariant(val, .Int)) {
       const p = &Type.payload(val, .Int)
-      const f = CV.intToFloat(p.signedVal, p.unsignedVal, p.isSigned, isF32, roundMode)
-      return .Ok(ConstEvalOutcome.Value(ConstVal.fromComplex(f, 0.0, isF32, dst)))
+      const f = CV.intToReal(p.signedVal, p.unsignedVal, p.isSigned, format, roundMode)
+      return .Ok(ConstEvalOutcome.Value(ConstVal.fromComplex(f, Real.zero(false), dst)))
     }
     return .Ok(ConstEvalOutcome.NotConstant)
   }
   // Binary real floating target (`CV-3`, `CV-4`, `CE-2`, `AN-H`).
   if (arena.isFloating(dst)) {
-    const sc = arena.node(dst).scalar
-    const isF32 = sc == ScalarKind.Float || sc == ScalarKind.Float32
+    const format = arena.realFormat(dst, target)
     if (Type.isVariant(val, .Float)) {
       const p = &Type.payload(val, .Float)
-      const rounded = isF32 ? CV.roundF64ToF32(p.value, roundMode) : p.value
-      return .Ok(ConstEvalOutcome.Value(ConstVal.fromFloat(rounded, isF32, dst)))
+      const rounded = p.value.round(format, roundMode)
+      return .Ok(ConstEvalOutcome.Value(ConstVal.fromFloat(rounded, dst)))
     }
     if (Type.isVariant(val, .Int)) {
       const p = &Type.payload(val, .Int)
-      const f = CV.intToFloat(p.signedVal, p.unsignedVal, p.isSigned, isF32, roundMode)
-      return .Ok(ConstEvalOutcome.Value(ConstVal.fromFloat(f, isF32, dst)))
+      const f = CV.intToReal(p.signedVal, p.unsignedVal, p.isSigned, format, roundMode)
+      return .Ok(ConstEvalOutcome.Value(ConstVal.fromFloat(f, dst)))
     }
     if (Type.isVariant(val, .WideInt)) {
       const p = &Type.payload(val, .WideInt)
-      const f = p.isSigned
-        ? CV.intToFloat(I128.fromI64(val.wideValue().toI64()), U128.zero(), true, isF32, roundMode)
-      : CV.intToFloat(I128.zero(), U128.fromU64(val.wideValue().toU64()), false, isF32, roundMode)
-      return .Ok(ConstEvalOutcome.Value(ConstVal.fromFloat(f, isF32, dst)))
+      const f = realFromWide(val.wideValue(), p.isSigned, format, roundMode)
+      return .Ok(ConstEvalOutcome.Value(ConstVal.fromFloat(f, dst)))
     }
     if (Type.isVariant(val, .Decimal)) {
       const p = &Type.payload(val, .Decimal)
-      var f: f64 = 0.0
-      if (p.widthBits == 32) {
-        f = Dec32.fromBits(@cast<u32>(p.low)).toF64()
-      } else if (p.widthBits == 64) {
-        f = Dec64.fromBits(p.low).toF64()
-      } else {
-        f = Dec128.fromBits(p.high, p.low).toF64()
-      }
-      const rounded = isF32 ? CV.roundF64ToF32(f, roundMode) : f
-      return .Ok(ConstEvalOutcome.Value(ConstVal.fromFloat(rounded, isF32, dst)))
+      const f = realFromDecimal(p.low, p.high, p.widthBits, format, roundMode)
+      return .Ok(ConstEvalOutcome.Value(ConstVal.fromFloat(f, dst)))
     }
     // ISO C23 Annex G.4.2: converting an imaginary type to a real type yields +0.0.
     if (Type.isVariant(val, .Imaginary)) {
-      return .Ok(ConstEvalOutcome.Value(ConstVal.fromFloat(0.0, isF32, dst)))
+      return .Ok(ConstEvalOutcome.Value(ConstVal.fromFloat(Real.zero(false), dst)))
     }
     if (Type.isVariant(val, .Complex)) {
       const p = &Type.payload(val, .Complex)
-      const rounded = isF32 ? CV.roundF64ToF32(p.real, roundMode) : p.real
-      return .Ok(ConstEvalOutcome.Value(ConstVal.fromFloat(rounded, isF32, dst)))
+      const rounded = p.real.round(format, roundMode)
+      return .Ok(ConstEvalOutcome.Value(ConstVal.fromFloat(rounded, dst)))
     }
     return .Ok(ConstEvalOutcome.NotConstant)
   }
@@ -1229,7 +1006,7 @@ pub fn evalUnaryConst(
     }
     if (Type.isVariant(&promoted, .Float)) {
       const p = &Type.payload(&promoted, .Float)
-      return .Ok(ConstEvalOutcome.Value(ConstVal.fromFloat(-p.value, p.isFloat32, dst)))
+      return .Ok(ConstEvalOutcome.Value(ConstVal.fromFloat(p.value.negate(), dst)))
     }
     if (Type.isVariant(&promoted, .WideInt)) {
       const p = &Type.payload(&promoted, .WideInt)
@@ -1247,11 +1024,11 @@ pub fn evalUnaryConst(
     }
     if (Type.isVariant(&promoted, .Imaginary)) {
       const p = &Type.payload(&promoted, .Imaginary)
-      return .Ok(ConstEvalOutcome.Value(ConstVal.fromImaginary(-p.value, p.isFloat32, dst)))
+      return .Ok(ConstEvalOutcome.Value(ConstVal.fromImaginary(p.value.negate(), dst)))
     }
     if (Type.isVariant(&promoted, .Complex)) {
       const p = &Type.payload(&promoted, .Complex)
-      return .Ok(ConstEvalOutcome.Value(ConstVal.fromComplex(-p.real, -p.imag, p.isFloat32, dst)))
+      return .Ok(ConstEvalOutcome.Value(ConstVal.fromComplex(p.real.negate(), p.imag.negate(), dst)))
     }
     return .Ok(ConstEvalOutcome.NotConstant)
   }
@@ -1550,15 +1327,14 @@ pub fn evalBinaryConst(
   // Pure imaginary & complex arithmetic (`TY-9`, `AN-G`).
   if (arena.isImaginary(lhsTy) || arena.isImaginary(rhsTy) || arena.isComplex(lhsTy) || arena.isComplex(rhsTy)) {
     const realBase = arena.realTypeOf(commonTy)
-    const isF32 = arena.node(realBase).kind == TypeKind.Scalar
-      && (arena.node(realBase).scalar == ScalarKind.Float || arena.node(realBase).scalar == ScalarKind.Float32)
+    const format = arena.realFormat(realBase, target)
     const lIsImag = arena.isImaginary(lhsTy)
     const rIsImag = arena.isImaginary(rhsTy)
     const lIsComp = arena.isComplex(lhsTy)
     const rIsComp = arena.isComplex(rhsTy)
     // Pure imaginary + pure imaginary / real * imaginary / imaginary * imaginary (Annex G.5).
     if (!lIsComp && !rIsComp) {
-      var lv: f64 = 0.0
+      var lv = Real.zero(false)
       if (lIsImag) {
         if (!Type.isVariant(lhs, .Imaginary)) {
           return .Ok(ConstEvalOutcome.NotConstant)
@@ -1577,7 +1353,7 @@ pub fn evalBinaryConst(
         }
         lv = (&Type.payload(&lcv, .Float)).value
       }
-      var rv: f64 = 0.0
+      var rv = Real.zero(false)
       if (rIsImag) {
         if (!Type.isVariant(rhs, .Imaginary)) {
           return .Ok(ConstEvalOutcome.NotConstant)
@@ -1597,11 +1373,11 @@ pub fn evalBinaryConst(
         rv = (&Type.payload(&rcv, .Float)).value
       }
       if (isCmp) {
-        const lr = lIsImag ? 0.0 : lv
-        const li = lIsImag ? lv : 0.0
-        const rr = rIsImag ? 0.0 : rv
-        const ri = rIsImag ? rv : 0.0
-        const eq = lr == rr && li == ri
+        const lr = lIsImag ? Real.zero(false) : lv
+        const li = lIsImag ? lv : Real.zero(false)
+        const rr = rIsImag ? Real.zero(false) : rv
+        const ri = rIsImag ? rv : Real.zero(false)
+        const eq = isEqual(lr, rr) && isEqual(li, ri)
         if (op == BinaryOpKind.Eq || op == BinaryOpKind.Ne) {
           const flag = (op == BinaryOpKind.Eq) ? eq : !eq
           return .Ok(ConstEvalOutcome.Value(ConstVal.fromSigned(flag ? I128.one() : I128.zero(), dst)))
@@ -1610,16 +1386,16 @@ pub fn evalBinaryConst(
       }
       if (lIsImag && rIsImag) {
         if (op == BinaryOpKind.Add) {
-          return .Ok(ConstEvalOutcome.Value(ConstVal.fromImaginary(CV.evalFloatBinary(FloatBinOp.Add, lv, rv, isF32, roundMode), isF32, dst)))
+          return .Ok(ConstEvalOutcome.Value(ConstVal.fromImaginary(Real.compute(FloatBinOp.Add, lv, rv, format, roundMode), dst)))
         }
         if (op == BinaryOpKind.Sub) {
-          return .Ok(ConstEvalOutcome.Value(ConstVal.fromImaginary(CV.evalFloatBinary(FloatBinOp.Sub, lv, rv, isF32, roundMode), isF32, dst)))
+          return .Ok(ConstEvalOutcome.Value(ConstVal.fromImaginary(Real.compute(FloatBinOp.Sub, lv, rv, format, roundMode), dst)))
         }
         if (op == BinaryOpKind.Mul) {
-          return .Ok(ConstEvalOutcome.Value(ConstVal.fromFloat(-CV.evalFloatBinary(FloatBinOp.Mul, lv, rv, isF32, roundMode), isF32, dst)))
+          return .Ok(ConstEvalOutcome.Value(ConstVal.fromFloat(Real.compute(FloatBinOp.Mul, lv, rv, format, roundMode).negate(), dst)))
         }
         if (op == BinaryOpKind.Div) {
-          return .Ok(ConstEvalOutcome.Value(ConstVal.fromFloat(CV.evalFloatBinary(FloatBinOp.Div, lv, rv, isF32, roundMode), isF32, dst)))
+          return .Ok(ConstEvalOutcome.Value(ConstVal.fromFloat(Real.compute(FloatBinOp.Div, lv, rv, format, roundMode), dst)))
         }
         return .Ok(ConstEvalOutcome.NotConstant)
       }
@@ -1627,19 +1403,19 @@ pub fn evalBinaryConst(
       if (op == BinaryOpKind.Add) {
         const re = lIsImag ? rv : lv
         const im = lIsImag ? lv : rv
-        return .Ok(ConstEvalOutcome.Value(ConstVal.fromComplex(re, im, isF32, dst)))
+        return .Ok(ConstEvalOutcome.Value(ConstVal.fromComplex(re, im, dst)))
       }
       if (op == BinaryOpKind.Sub) {
-        const re = lIsImag ? -rv : lv
-        const im = lIsImag ? lv : -rv
-        return .Ok(ConstEvalOutcome.Value(ConstVal.fromComplex(re, im, isF32, dst)))
+        const re = lIsImag ? rv.negate() : lv
+        const im = lIsImag ? lv : rv.negate()
+        return .Ok(ConstEvalOutcome.Value(ConstVal.fromComplex(re, im, dst)))
       }
       if (op == BinaryOpKind.Mul) {
-        return .Ok(ConstEvalOutcome.Value(ConstVal.fromImaginary(CV.evalFloatBinary(FloatBinOp.Mul, lv, rv, isF32, roundMode), isF32, dst)))
+        return .Ok(ConstEvalOutcome.Value(ConstVal.fromImaginary(Real.compute(FloatBinOp.Mul, lv, rv, format, roundMode), dst)))
       }
       if (op == BinaryOpKind.Div) {
-        const q = CV.evalFloatBinary(FloatBinOp.Div, lv, rv, isF32, roundMode)
-        return .Ok(ConstEvalOutcome.Value(ConstVal.fromImaginary(lIsImag ? q : -q, isF32, dst)))
+        const q = Real.compute(FloatBinOp.Div, lv, rv, format, roundMode)
+        return .Ok(ConstEvalOutcome.Value(ConstVal.fromImaginary(lIsImag ? q : q.negate(), dst)))
       }
       return .Ok(ConstEvalOutcome.NotConstant)
     }
@@ -1669,22 +1445,32 @@ pub fn evalBinaryConst(
     const br = rp.real
     const bi = rp.imag
     if (op == BinaryOpKind.Eq || op == BinaryOpKind.Ne) {
-      const eq = ar == br && ai == bi
+      const eq = isEqual(ar, br) && isEqual(ai, bi)
       const flag = (op == BinaryOpKind.Eq) ? eq : !eq
       return .Ok(ConstEvalOutcome.Value(ConstVal.fromSigned(flag ? I128.one() : I128.zero(), dst)))
     }
-    if (op == BinaryOpKind.Add) {
-      return .Ok(ConstEvalOutcome.Value(ConstVal.fromComplex(ar + br, ai + bi, isF32, dst)))
+    // A real operand has no imaginary part, not one of zero (C23 G.5.1).
+    if (op == BinaryOpKind.Add || op == BinaryOpKind.Sub) {
+      const isSub = op == BinaryOpKind.Sub
+      const part = isSub ? FloatBinOp.Sub : FloatBinOp.Add
+      const im = arena.isReal(rhsTy) ? ai : arena.isReal(lhsTy) ? (isSub ? bi.negate() : bi) : Real.compute(part, ai, bi, format, roundMode)
+      return .Ok(ConstEvalOutcome.Value(ConstVal.fromComplex(Real.compute(part, ar, br, format, roundMode), im, dst)))
     }
-    if (op == BinaryOpKind.Sub) {
-      return .Ok(ConstEvalOutcome.Value(ConstVal.fromComplex(ar - br, ai - bi, isF32, dst)))
-    }
-    if (op == BinaryOpKind.Mul) {
-      return .Ok(ConstEvalOutcome.Value(ConstVal.fromComplex(ar * br - ai * bi, ar * bi + ai * br, isF32, dst)))
-    }
-    if (op == BinaryOpKind.Div) {
-      const d = br * br + bi * bi
-      return .Ok(ConstEvalOutcome.Value(ConstVal.fromComplex((ar * br + ai * bi) / d, (ai * br - ar * bi) / d, isF32, dst)))
+    if (op == BinaryOpKind.Mul || op == BinaryOpKind.Div) {
+      const left = RealPair { .real = ar, .imag = ai }
+      const right = RealPair { .real = br, .imag = bi }
+      var result = left
+      if (op == BinaryOpKind.Mul) {
+        result = arena.isReal(rhsTy) ? left.scaled(br, format, roundMode)
+        : arena.isReal(lhsTy) ? right.scaled(ar, format, roundMode)
+        : RealPair.multiply(left, right, format, roundMode)
+      } else if (arena.isReal(rhsTy)) {
+        result.real = Real.compute(FloatBinOp.Div, ar, br, format, roundMode)
+        result.imag = Real.compute(FloatBinOp.Div, ai, br, format, roundMode)
+      } else {
+        result = RealPair.divide(left, right, format, roundMode)
+      }
+      return .Ok(ConstEvalOutcome.Value(ConstVal.fromComplex(result.real, result.imag, dst)))
     }
     return .Ok(ConstEvalOutcome.NotConstant)
   }
@@ -1710,17 +1496,19 @@ pub fn evalBinaryConst(
     }
     const fa = (&Type.payload(&lc, .Float)).value
     const fb = (&Type.payload(&rc, .Float)).value
-    const sc = arena.node(commonTy).scalar
-    const isF32 = sc == ScalarKind.Float || sc == ScalarKind.Float32
     if (isCmp) {
-      const flag = match op {
-        BinaryOpKind.Lt => fa < fb,
-        BinaryOpKind.Le => fa <= fb,
-        BinaryOpKind.Gt => fa > fb,
-        BinaryOpKind.Ge => fa >= fb,
-        BinaryOpKind.Eq => fa == fb,
-        BinaryOpKind.Ne => fa != fb,
-        _ => false,
+      // Every comparison with a NaN is false but `!=`.
+      const flag = match Real.compare(fa, fb) {
+        .Some(order) => match op {
+          BinaryOpKind.Lt => order < 0,
+          BinaryOpKind.Le => order <= 0,
+          BinaryOpKind.Gt => order > 0,
+          BinaryOpKind.Ge => order >= 0,
+          BinaryOpKind.Eq => order == 0,
+          BinaryOpKind.Ne => order != 0,
+          _ => false,
+        },
+        .None => op == BinaryOpKind.Ne,
       }
       return .Ok(ConstEvalOutcome.Value(ConstVal.fromSigned(flag ? I128.one() : I128.zero(), dst)))
     }
@@ -1733,8 +1521,8 @@ pub fn evalBinaryConst(
         return .Ok(ConstEvalOutcome.NotConstant)
       },
     }
-    const res = CV.evalFloatBinary(binOp, fa, fb, isF32, roundMode)
-    return .Ok(ConstEvalOutcome.Value(ConstVal.fromFloat(res, isF32, commonTy)))
+    const res = Real.compute(binOp, fa, fb, arena.realFormat(commonTy, target), roundMode)
+    return .Ok(ConstEvalOutcome.Value(ConstVal.fromFloat(res, commonTy)))
   }
 
   // Wide `_BitInt(N > 128)` arithmetic, shifts, bitwise, comparisons (`TY-4`).
@@ -1986,39 +1774,21 @@ test "c.const_eval floats, decimals, wide BitInt, pointers, and errors" {
   var arena = expectOk(TypeArena.make(a))
 
   // Decimal and hexadecimal floating-point parsing (including C23 digit separators & subnormals).
-  const decDouble = FloatLiteralInfo {
-    .radix = FloatRadix.Decimal,
-    .suffix = FloatSuffix.None,
-    .hasFraction = true,
-    .hasExponent = false,
-  }
-  const decFloat = FloatLiteralInfo {
-    .radix = FloatRadix.Decimal,
-    .suffix = FloatSuffix.Float,
-    .hasFraction = true,
-    .hasExponent = false,
-  }
-  const hexDouble = FloatLiteralInfo {
-    .radix = FloatRadix.Hexadecimal,
-    .suffix = FloatSuffix.None,
-    .hasFraction = true,
-    .hasExponent = true,
-  }
-  const hexFloat = FloatLiteralInfo {
-    .radix = FloatRadix.Hexadecimal,
-    .suffix = FloatSuffix.Float,
-    .hasFraction = false,
-    .hasExponent = true,
-  }
-  expectEqual(f64ToBits(parseFloatSpelling("3.5", decDouble, RoundMode.Tonearest)), f64ToBits(3.5))
-  expectEqual(f64ToBits(parseFloatSpelling("1'000.5f", decFloat, RoundMode.Tonearest)), f64ToBits(1000.5))
   // Only the last digit says that this is not halfway between two values.
   var digits: [920]u8 = {}
   for (var i = 0usize; i < 920; i++) { digits[i] = i < 17 ? "9007199254740993."[i] : i < 919 ? '0' : '1' }
-  expectEqual(f64ToBits(parseFloatSpelling(digits[..], decDouble, RoundMode.Tonearest)), f64ToBits(9007199254740994.0))
-  expectEqual(f64ToBits(parseFloatSpelling("0x1.8p+1", hexDouble, RoundMode.Tonearest)), f64ToBits(3.0))
-  expectEqual(f64ToBits(parseFloatSpelling("0x1p-1074", hexDouble, RoundMode.Tonearest)), 1u64)
-  expectEqual(f64ToBits(parseFloatSpelling("0x1p-149f", hexFloat, RoundMode.Tonearest)), f64ToBits(@cast<f64>(f32FromBits(1u32))))
+  var info = FloatLiteralInfo {
+    .radix = FloatRadix.Decimal,
+    .suffix = FloatSuffix.None,
+    .hasFraction = true,
+    .hasExponent = false,
+  }
+  expectEqual(parseFloatSpelling("1'000.5", info, RealFormat.Binary32, RoundMode.Tonearest).toF64(), 1000.5)
+  expectEqual(parseFloatSpelling(digits[..], info, RealFormat.Binary64, RoundMode.Tonearest).toF64(), 9007199254740994.0)
+  info.radix = FloatRadix.Hexadecimal
+  expectEqual(f64ToBits(parseFloatSpelling("0x1.8p-1074", info, RealFormat.Binary64, RoundMode.TowardZero).toF64()), 1u64)
+  const up = parseFloatSpelling("0x1.00000000000000008p0L", info, RealFormat.Extended80, RoundMode.Upward)
+  expectTrue(up.encode(RealFormat.Extended80).equals(U128.fromParts(0x3fff, 0x8000000000000001u64)))
 
   // Decimal floating-point parsing + binary arithmetic.
   const d64Ty = arena.scalar(ScalarKind.Decimal64)
@@ -2031,7 +1801,7 @@ test "c.const_eval floats, decimals, wide BitInt, pointers, and errors" {
       match fOut {
         ConstEvalOutcome.Value(fv) => {
           expectTrue(Type.isVariant(&fv, .Float))
-          expectEqual(f64ToBits((&Type.payload(&fv, .Float)).value), f64ToBits(3.75))
+          expectEqual((&Type.payload(&fv, .Float)).value.toF64(), 3.75)
         },
         _ => { expectTrue(false) },
       }

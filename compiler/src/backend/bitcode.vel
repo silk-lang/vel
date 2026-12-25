@@ -2394,12 +2394,7 @@ impl Module {
     if (low == 0 && high == 0) {
       return Module.zero(self, ty)
     }
-    const signBit = (low & 9223372036854775808u64)
-    if ((high == 0 && signBit == 0) || (high == ~0u64 && signBit != 0)) {
-      var words: [4]u64 = { ty, constantInteger(), 1, signedOperand(low) }
-      const wordsSlice: &[u64] = { .ptr = &words[0], .len = 4 }
-      return Module.constantOf(self, wordsSlice)
-    }
+    // LLVM extends a record of fewer words with zeros, whatever the sign.
     if (high == 0) {
       var words: [4]u64 = { ty, constantWideInteger(), 1, signedOperand(low) }
       const wordsSlice: &[u64] = { .ptr = &words[0], .len = 4 }
@@ -6434,13 +6429,16 @@ fn isFloatHelper(name: &[u8]) -> bool {
     if (end > at && name[end - 1] >= '0' && name[end - 1] <= '9') { end -= 1 }
     if (end != at + 2 && end != at + 4) { continue }
     var modes = true
+    // The runtime has nothing for `float`, `double` and integers alone.
+    var isSpecial = false
     for (; at < end; at += 2) {
       const size = name[at]
       const what = name[at + 1]
       const real = (what == 'f' || what == 'c') && (size == 'h' || size == 's' || size == 'd' || size == 'x' || size == 't')
       if (!real && !(what == 'i' && (size == 's' || size == 'd' || size == 't'))) { modes = false }
+      if (real && (what == 'c' || (size != 's' && size != 'd'))) { isSpecial = true }
     }
-    if (modes) { return true }
+    if (modes && isSpecial) { return true }
   }
   return false
 }
