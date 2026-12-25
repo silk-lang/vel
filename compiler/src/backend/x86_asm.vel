@@ -1,21 +1,18 @@
-//! Mini-assembler for validated AT&T x86-64 inline assembly templates.
+//! Assembler for the AT&T x86-64 templates of inline assembly.
 //!
 //! # When to use
-//! Use [`parseConstraints`] to inspect the register and memory constraints of an
-//! `SsaFunction.InlineAsm` node, and [`assemble`] to emit machine code bytes (and any
-//! symbolic call relocations) into a code buffer once each `$0..$N` operand has been assigned a
-//! physical GPR.
+//! Use [`assemble`] to turn a template into machine code when the direct backend emits
+//! `Operation.InlineAsm`. [`planOperands`] picks the registers of an assembly with an operand list
+//! and [`parseConstraints`] reads the constraints of one without.
 //!
 //! # Details
-//! Supports the AT&T x86-64 instruction forms admitted by `NativeAssembly` across the standard
-//! library and compiler test suites: empty compiler barriers, `syscall`, `cpuid`, `rdtsc`,
-//! `xgetbv`, `ud2`, `nop`, `pause`, `mfence`/`lfence`/`sfence`, `ret`/`retq`, `movq`/`movl`,
-//! `addq`/`addl`/`subq`/`subl`/`andq`/`andl`/`orq`/`orl`/`xorq`/`xorl`,
-//! `shlq`/`shll`/`shrq`/`shrl`/`sarq`/`sarl`, `leaq`, `negq`/`notq`, `prefetch*`, `call <sym>`,
-//! and `jmp <sym>`. Statements may be separated by `\n` or `;`. Operand placeholders `$0..$9`
-//! resolve to either a register or memory indirect `[reg]` when the constraint is `m`; `$$imm`
-//! parses decimal or `0x` hexadecimal signed immediates.
-import backend.x86_encode { Alu, Mem as X86Mem, Shift }
+//! [`expand`] first writes the operands into the template, as `%eax`, `(%rdi)` or `$5`. What comes
+//! out is ordinary AT&T text, and it is assembled a statement at a time. Tables of names and
+//! opcodes cover the integer, string, x87, SSE, AVX, FMA and BMI instructions that inline
+//! assembly in C uses, along with prefixes, labels, alignment and data directives. An instruction
+//! outside them is `AsmError.Unsupported`, never a guess.
+import backend.ssa_function { AsmPlace, InlineAsm, NO_TIE }
+import backend.x86_encode { Mem as X86Mem }
 import backend.x86_encode as enc
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
@@ -29,6 +26,7 @@ test import std.testing {
   expectOk,
   expectSliceEq,
   expectSome,
+  expectStrEqual,
   expectTrue,
   testAlloc,
 }
@@ -56,22 +54,38 @@ pub struct Constraint {
   pub isOutput: bool,
 }
 
-/// One assigned operand for [`assemble`]: a physical GPR, or memory `[reg]`.
+/// Where one operand of [`assemble`] is.
 pub struct OperandBinding {
+  pub place: AsmPlace,
+  /// The register that holds the operand, or its address for `AsmPlace.Memory`.
   pub reg: u8,
-  pub isMemory: bool,
+  /// How many bytes the operand has.
+  pub width: u8,
+  /// The value of an `AsmPlace.Immediate`.
+  pub value: i64,
 }
 
-/// One symbolic `call`/`jmp` relocation emitted by an inline assembly template.
+impl OperandBinding {
+  /// The 64-bit register `reg`.
+  pub fn general(reg: u8) -> OperandBinding { return OperandBinding { .place = AsmPlace.Register, .reg = reg, .width = 8, .value = 0 } }
+
+  /// The memory that `reg` points to.
+  pub fn memory(reg: u8) -> OperandBinding { return OperandBinding { .place = AsmPlace.Memory, .reg = reg, .width = 8, .value = 0 } }
+}
+
+/// One symbolic relocation emitted by an inline assembly template.
 pub owned struct AsmCallReloc {
   /// Byte offset of the 4-byte `rel32` field inside `code`.
   pub offset: usize,
   /// Target symbol name.
   pub symbol: ByteBuf,
+  pub addend: i64,
+  /// Whether the field is the target of a call or jump, not an address of data.
+  pub isCall: bool,
 }
 
 /// Error returned when an inline assembly template uses an instruction or operand form this
-/// assembler does not support yet.
+/// assembler does not support.
 pub owned struct UnsupportedAsm {
   pub detail: ByteBuf,
 }
@@ -82,700 +96,1514 @@ pub enum AsmError {
   Alloc(AllocError),
 }
 
-// One parsed AT&T operand.
-enum ParsedOperand {
-  Reg { reg: u8 },
-  Imm { value: i64 },
-  MemOp { mem: X86Mem },
-  Symbol { start: usize, length: usize },
-}
+/// No register, or no operand.
+pub const NO_REGISTER: u8 = 255
 
-fn isSpace(ch: u8) -> bool {
-  return ch == 32 || ch == 9 || ch == 13
-}
+// Each table lists `name=value` words.
+const REGISTERS: str = "al=10 cl=11 dl=12 bl=13 spl=14 bpl=15 sil=16 dil=17 ax=20 cx=21 dx=22 bx=23 sp=24 bp=25 si=26 di=27 "
+"eax=40 ecx=41 edx=42 ebx=43 esp=44 ebp=45 esi=46 edi=47 rax=80 rcx=81 rdx=82 rbx=83 rsp=84 rbp=85 rsi=86 rdi=87"
+const SEGMENTS: str = "es=0 cs=1 ss=2 ds=3 fs=4 gs=5"
+const CONDITIONS: str = "o=0 no=1 b=2 c=2 nae=2 ae=3 nb=3 nc=3 e=4 z=4 ne=5 nz=5 be=6 na=6 a=7 nbe=7 s=8 ns=9 p=a pe=a np=b po=b l=c nge=c "
+"ge=d nl=d le=e ng=e g=f nle=f"
+const PREFIXES: str = "lock=f0 rep=f3 repe=f3 repz=f3 repne=f2 repnz=f2 data16=66"
+const PLAIN: str = "cpuid=0fa2 rdtsc=0f31 rdtscp=0f01f9 rdpmc=0f33 rdmsr=0f32 wrmsr=0f30 syscall=0f05 sysenter=0f34 ud2=0f0b nop=90 "
+"pause=f390 hlt=f4 cli=fa sti=fb clc=f8 stc=f9 cmc=f5 cld=fc std=fd lahf=9f sahf=9e leave=c9 leaveq=c9 ret=c3 retq=c3 "
+"mfence=0faef0 lfence=0faee8 sfence=0faef8 xgetbv=0f01d0 xsetbv=0f01d1 emms=0f77 clts=0f06 wbinvd=0f09 invd=0f08 "
+"swapgs=0f01f8 vzeroupper=c5f877 vzeroall=c5fc77 endbr64=f30f1efa int3=cc cbtw=6698 cwtl=98 cltq=4898 cwtd=6699 cltd=99 "
+"cqto=4899 cbw=6698 cwde=98 cdqe=4898 cwd=6699 cdq=99 cqo=4899 pushf=9c pushfq=9c popf=9d popfq=9d iretq=48cf xlatb=d7 "
+"monitor=0f01c8 mwait=0f01c9 stac=0f01cb clac=0f01ca xend=0f01d5 xtest=0f01d6 rdpkru=0f01ee wrpkru=0f01ef "
+"movsb=a4 movsw=66a5 movsl=a5 movsq=48a5 stosb=aa stosw=66ab stosl=ab stosq=48ab lodsb=ac lodsw=66ad lodsl=ad lodsq=48ad "
+"scasb=ae scasw=66af scasl=af scasq=48af cmpsb=a6 cmpsw=66a7 cmpsl=a7 cmpsq=48a7 "
+"fninit=dbe3 finit=9bdbe3 fnclex=dbe2 fclex=9bdbe2 fwait=9b wait=9b fabs=d9e1 fchs=d9e0 fsqrt=d9fa frndint=d9fc fsin=d9fe "
+"fcos=d9ff fsincos=d9fb fptan=d9f2 fpatan=d9f3 f2xm1=d9f0 fyl2x=d9f1 fyl2xp1=d9f9 fscale=d9fd fprem=d9f8 fprem1=d9f5 "
+"fxtract=d9f4 fld1=d9e8 fldl2t=d9e9 fldl2e=d9ea fldpi=d9eb fldlg2=d9ec fldln2=d9ed fldz=d9ee ftst=d9e4 fxam=d9e5 "
+"fincstp=d9f7 fdecstp=d9f6 fnop=d9d0 fcompp=ded9 fucompp=dae9 fxch=d9c9 faddp=dec1 fmulp=dec9 fsubp=dee1 fsubrp=dee9 "
+"fdivp=def1 fdivrp=def9 fucom=dde1 fucomp=dde9"
+// The last digit is the `/n` of the operand, which has to be memory.
+const MEMORY_ONLY: str = "fnstcw=d97 fstcw=9bd97 fldcw=d95 fnstsw=dd7 fstsw=9bdd7 fnstenv=d96 fstenv=9bd96 fldenv=d94 flds=d90 fldl=dd0 "
+"fldt=db5 fsts=d92 fstl=dd2 fstps=d93 fstpl=dd3 fstpt=db7 filds=df0 fildl=db0 fildll=df5 fildq=df5 fists=df2 fistl=db2 "
+"fistps=df3 fistpl=db3 fistpll=df7 fistpq=df7 fisttps=df1 fisttpl=db1 fisttpll=dd1 fadds=d80 faddl=dc0 fmuls=d81 fmull=dc1 "
+"fcoms=d82 fcoml=dc2 fcomps=d83 fcompl=dc3 fsubs=d84 fsubl=dc4 fsubrs=d85 fsubrl=dc5 fdivs=d86 fdivl=dc6 fdivrs=d87 fdivrl=dc7 "
+"fxsave=0fae0 fxrstor=0fae1 fxsave64=480fae0 fxrstor64=480fae1 ldmxcsr=0fae2 stmxcsr=0fae3 xsave=0fae4 xrstor=0fae5 "
+"xsaveopt=0fae6 xsave64=480fae4 xrstor64=480fae5 xsaveopt64=480fae6 xsavec=0fc74 xsavec64=480fc74 clflush=0fae7 clflushopt=660fae7 clwb=660fae6 "
+"invlpg=0f017 sgdt=0f010 sidt=0f011 lgdt=0f012 lidt=0f013 prefetchnta=0f180 prefetcht0=0f181 prefetcht1=0f182 prefetcht2=0f183 "
+"prefetch=0f0d0 prefetchw=0f0d1 cmpxchg8b=0fc71 cmpxchg16b=480fc71"
+// `%st(i)`, or a pair of registers whose last is `%st`.
+const STACK: str = "fld=d9c0 fst=ddd0 fstp=ddd8 fxch=d9c8 ffree=ddc0 fadd=d8c0 fmul=d8c8 fsub=d8e0 fsubr=d8e8 fdiv=d8f0 fdivr=d8f8 "
+"fcom=d8d0 fcomp=d8d8 fucom=dde0 fucomp=dde8 fucomi=dbe8 fucomip=dfe8 fcomi=dbf0 fcomip=dff0 fcmovb=dac0 fcmove=dac8 fcmovbe=dad0 "
+"fcmovu=dad8 fcmovnb=dbc0 fcmovne=dbc8 fcmovnbe=dbd0 fcmovnu=dbd8"
+// `%st, %st(i)`.
+const STACK_TO: str = "fadd=dcc0 fmul=dcc8 fsub=dce0 fsubr=dce8 fdiv=dcf0 fdivr=dcf8 faddp=dec0 fmulp=dec8 fsubp=dee0 fsubrp=dee8 fdivp=def0 "
+"fdivrp=def8"
+const ARITHMETIC: str = "add=0 or=1 adc=2 sbb=3 and=4 sub=5 xor=6 cmp=7"
+const SHIFTS: str = "rol=0 ror=1 rcl=2 rcr=3 shl=4 sal=4 shr=5 sar=7"
+const UNARY: str = "not=f62 neg=f63 mul=f64 imul=f65 div=f66 idiv=f67 inc=fe0 dec=fe1"
+const BIT_TESTS: str = "bt=4 bts=5 btr=6 btc=7"
+// A register from a register or memory: prefix, map and opcode as in `VECTOR`.
+const SCANS: str = "bsf=01bc bsr=01bd popcnt=31b8 tzcnt=31bc lzcnt=31bd imul=01af adcx=62f6 adox=32f6"
+// Opcodes of the byte form, with the wider ones next to it.
+const EXCHANGES: str = "xchg=86 cmpxchg=0fb0 xadd=0fc0"
+const EXTENSIONS: str = "movzb=b61 movzw=b72 movsb=be1 movsw=bf2"
+const REGISTER_ONLY: str = "rdrand=01c76 rdseed=01c77 rdfsbase=31ae0 rdgsbase=31ae1 wrfsbase=31ae2 wrgsbase=31ae3"
+// `n`: the first source sits between the other operands. `c`: the control register comes first.
+// `d`: the destination is the middle one, and the digit after it extends the opcode.
+const BMI: str = "andn=02f2n mulx=22f6n pdep=22f5n pext=32f5n bextr=02f7c bzhi=02f5c shlx=62f7c sarx=32f7c shrx=22f7c rorx=23f0i "
+"blsr=02f3d1 blsmsk=02f3d2 blsi=02f3d3"
+// Prefix (`0`, `6` for 66, `3` for f3, `2` for f2), map (`1` for 0f, `2` for 0f38, `3` for 0f3a) and
+// opcode of an operation from a register or memory to a register. `n`: the AVX form has another
+// source. `i`: an immediate comes first. `w`: the AVX form sets W. `v`: only AVX has it.
+const VECTOR: str = "movss=3110 movsd=2110 movaps=0128 movapd=6128 movups=0110 movupd=6110 movdqa=616f movdqu=316f movq=317e movlps=0112n "
+"movhps=0116n movlpd=6112n movhpd=6116n movhlps=0112n movlhps=0116n movntdqa=622a lddqu=21f0 movddup=2112 movshdup=3116 "
+"movsldup=3112 addss=3158n addsd=2158n addps=0158n addpd=6158n mulss=3159n mulsd=2159n mulps=0159n mulpd=6159n subss=315cn "
+"subsd=215cn subps=015cn subpd=615cn minss=315dn minsd=215dn minps=015dn minpd=615dn divss=315en divsd=215en divps=015en "
+"divpd=615en maxss=315fn maxsd=215fn maxps=015fn maxpd=615fn sqrtss=3151n sqrtsd=2151n sqrtps=0151 sqrtpd=6151 "
+"andps=0154n andpd=6154n andnps=0155n andnpd=6155n orps=0156n orpd=6156n xorps=0157n xorpd=6157n unpcklps=0114n unpcklpd=6114n "
+"unpckhps=0115n unpckhpd=6115n shufps=01c6ni shufpd=61c6ni cmpps=01c2ni cmppd=61c2ni cmpss=31c2ni cmpsd=21c2ni ucomiss=012e "
+"ucomisd=612e comiss=012f comisd=612f rcpps=0153 rcpss=3153n rsqrtps=0152 rsqrtss=3152n haddps=217cn haddpd=617cn "
+"addsubps=21d0n addsubpd=61d0n cvtss2sd=315an cvtsd2ss=215an cvtps2pd=015a cvtpd2ps=615a cvtdq2ps=015b cvtps2dq=615b "
+"cvttps2dq=315b cvtdq2pd=31e6 cvttpd2dq=61e6 cvtpd2dq=21e6 "
+"punpcklbw=6160n punpcklwd=6161n punpckldq=6162n packsswb=6163n pcmpgtb=6164n pcmpgtw=6165n pcmpgtd=6166n packuswb=6167n "
+"punpckhbw=6168n punpckhwd=6169n punpckhdq=616an packssdw=616bn punpcklqdq=616cn punpckhqdq=616dn pcmpeqb=6174n pcmpeqw=6175n "
+"pcmpeqd=6176n paddb=61fcn paddw=61fdn paddd=61fen paddq=61d4n psubb=61f8n psubw=61f9n psubd=61fan psubq=61fbn paddsb=61ecn "
+"paddsw=61edn paddusb=61dcn paddusw=61ddn psubsb=61e8n psubsw=61e9n psubusb=61d8n psubusw=61d9n pmullw=61d5n pmulhw=61e5n "
+"pmulhuw=61e4n pmuludq=61f4n pmaddwd=61f5n psadbw=61f6n pavgb=61e0n pavgw=61e3n pminub=61dan pmaxub=61den pminsw=61ean "
+"pmaxsw=61een pand=61dbn pandn=61dfn por=61ebn pxor=61efn psllw=61f1n pslld=61f2n psllq=61f3n psrlw=61d1n psrld=61d2n "
+"psrlq=61d3n psraw=61e1n psrad=61e2n pshufd=6170i pshuflw=2170i pshufhw=3170i pshufb=6200n phaddw=6201n phaddd=6202n "
+"pmaddubsw=6204n pmulhrsw=620bn pabsb=621c pabsw=621d pabsd=621e ptest=6217 pmovsxbw=6220 pmovsxbd=6221 pmovsxbq=6222 "
+"pmovsxwd=6223 pmovsxwq=6224 pmovsxdq=6225 pmuldq=6228n pcmpeqq=6229n packusdw=622bn pmovzxbw=6230 pmovzxbd=6231 pmovzxbq=6232 "
+"pmovzxwd=6233 pmovzxwq=6234 pmovzxdq=6235 pcmpgtq=6237n pminsb=6238n pminsd=6239n pminuw=623an pminud=623bn pmaxsb=623cn "
+"pmaxsd=623dn pmaxuw=623en pmaxud=623fn pmulld=6240n aesimc=62db aesenc=62dcn aesenclast=62ddn aesdec=62den aesdeclast=62dfn "
+"sha1nexte=02c8 sha1msg1=02c9 sha1msg2=02ca sha256rnds2=02cb sha256msg1=02cc sha256msg2=02cd sha1rnds4=03cci "
+"palignr=630fni pclmulqdq=6344ni roundps=6308i roundpd=6309i roundss=630ani roundsd=630bni aeskeygenassist=63dfi pblendw=630eni "
+"insertps=6321ni perm2i128=6346niv perm2f128=6306niv inserti128=6338niv insertf128=6318niv pbroadcastb=6278v pbroadcastw=6279v "
+"pbroadcastd=6258v pbroadcastq=6259v broadcastss=6218v broadcastsd=6219v broadcasti128=625av permq=6300iwv permd=6236nv "
+"psllvd=6247nv psllvq=6247nwv psrlvd=6245nv psrlvq=6245nwv pblendd=6302niv"
+// The forms with memory as the destination.
+const VECTOR_STORES: str = "movss=3111 movsd=2111 movaps=0129 movapd=6129 movups=0111 movupd=6111 movdqa=617f movdqu=317f movq=61d6 movlps=0113 "
+"movhps=0117 movlpd=6113 movhpd=6117 movntdq=61e7 movntps=012b movntpd=612b extracti128=6339iv extractf128=6319iv"
+const VECTOR_SHIFTS: str = "psllw=716 psrlw=712 psraw=714 pslld=726 psrld=722 psrad=724 psllq=736 psrlq=732 pslldq=737 psrldq=733"
+// Between a vector register and a general one or memory.
+const TO_VECTOR: str = "movd=616e movq=616e cvtsi2ss=312an cvtsi2sd=212an pinsrb=6320ni pinsrw=61c4ni pinsrd=6322ni pinsrq=6322ni"
+const FROM_VECTOR: str = "cvttss2si=312c cvttsd2si=212c cvtss2si=312d cvtsd2si=212d movmskps=0150 movmskpd=6150 pmovmskb=61d7 pextrw=61c5i"
+const STORE_VECTOR: str = "movd=617e movq=617e pextrb=6314i pextrd=6316i pextrq=6316i"
+
+fn isSpace(ch: u8) -> bool { return ch == ' ' || ch == '\t' || ch == '\r' }
 
 fn trim(text: &[u8]) -> &[u8] {
   var start: usize = 0
   var end = text.len
-  while (start < end && isSpace(text[start])) {
-    start = start + 1
-  }
-  while (end > start && isSpace(text[end - 1])) {
-    end = end - 1
-  }
+  while (start < end && isSpace(text[start])) { start++ }
+  while (end > start && isSpace(text[end - 1])) { end-- }
   return text[start..end]
 }
 
 fn same(left: &[u8], right: &[u8]) -> bool {
-  if (left.len != right.len) {
-    return false
-  }
-  var at: usize = 0
-  while (at < left.len) {
-    if (left[at] != right[at]) {
-      return false
-    }
-    at = at + 1
+  if (left.len != right.len) { return false }
+  for (var at: usize = 0; at < left.len; at++) {
+    if (left[at] != right[at]) { return false }
   }
   return true
 }
 
-fn mapAllocBool(res: Result<bool, AllocError>) -> Result<bool, AsmError> {
-  return match res {
-    .Ok(v) => .Ok(v),
-    .Err(e) => .Err(AsmError.Alloc(e)),
+// The value of `name` in a table.
+fn find<'a>(table: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+  var at: usize = 0
+  while (at < table.len) {
+    var equals = at
+    while (table[equals] != '=') { equals++ }
+    var end = equals
+    while (end < table.len && table[end] != ' ') { end++ }
+    if (same(table[at..equals], name)) { return .Some(table[equals + 1..end]) }
+    at = end + 1
   }
+  return .None
 }
 
-fn mapAllocUsize(res: Result<usize, AllocError>) -> Result<usize, AsmError> {
-  return match res {
-    .Ok(v) => .Ok(v),
-    .Err(e) => .Err(AsmError.Alloc(e)),
-  }
+fn digitOf(ch: u8) -> u64 {
+  if (ch >= '0' && ch <= '9') { return @cast<u64>(ch - '0') }
+  if (ch >= 'a' && ch <= 'f') { return @cast<u64>(ch - 'a') + 10 }
+  if (ch >= 'A' && ch <= 'F') { return @cast<u64>(ch - 'A') + 10 }
+  return 255
 }
 
-fn failAsm(a: AllocRef, prefix: &[u8], text: &[u8]) -> AsmError {
-  match ByteBuf.fromSlice(a, prefix) {
-    .Ok(detail) => {
-      match detail.pushBytes(text) {
-        .Ok(_) => {
-          var bad: UnsupportedAsm = { .detail = detail }
-          return AsmError.Unsupported(bad)
-        },
-        .Err(e) => {
-          return AsmError.Alloc(e)
-        },
-      }
-    },
-    .Err(e) => {
-      return AsmError.Alloc(e)
-    },
+fn hexOf(text: &[u8]) -> u64 {
+  var value: u64 = 0
+  for (var i: usize = 0; i < text.len; i++) { value = value * 16 + digitOf(text[i]) }
+  return value
+}
+
+fn pushHex(out: &mut ByteBuf, text: &[u8]) -> Result<bool, AllocError> {
+  for (var i: usize = 0; i + 1 < text.len; i += 2) { try out.push(@cast<u8>(hexOf(text[i..i + 2]))) }
+  return .Ok(true)
+}
+
+enum Class : u8 {
+  General,
+  /// `%ah`, `%ch`, `%dh` or `%bh`, encoded as 4 to 7.
+  High,
+  Vector,
+  Segment,
+  Stack,
+}
+
+struct Register {
+  class: Class,
+  number: u8,
+  size: u8,
+}
+
+fn generalRegister(name: &[u8]) -> Option<Register> {
+  if let .Some(code) = find(REGISTERS, name) {
+    const value = @cast<u8>(hexOf(code))
+    return .Some(Register { .class = Class.General, .number = value & 15, .size = value >> 4 })
   }
+  if (name.len < 2 || name[0] != 'r' || name[1] < '0' || name[1] > '9') { return .None }
+  var number = 0u8
+  var at: usize = 1
+  while (at < name.len && at < 3 && name[at] >= '0' && name[at] <= '9') {
+    number = number * 10 + (name[at] - '0')
+    at++
+  }
+  const suffix = name[at..name.len]
+  const size: u8 = suffix.len == 0 ? 8 : (same(suffix, "d") ? 4 : (same(suffix, "w") ? 2 : (same(suffix, "b") || same(suffix, "l") ? 1 : 0)))
+  if (number < 8 || number > 15 || size == 0) { return .None }
+  return .Some(Register { .class = Class.General, .number = number, .size = size })
+}
+
+fn registerOf(name: &[u8]) -> Option<Register> {
+  if let .Some(general) = generalRegister(name) { return .Some(general) }
+  if (name.len == 2 && name[1] == 'h' && name[0] >= 'a' && name[0] <= 'd') {
+    const number: u8 = name[0] == 'a' ? 4 : (name[0] == 'c' ? 5 : (name[0] == 'd' ? 6 : 7))
+    return .Some(Register { .class = Class.High, .number = number, .size = 1 })
+  }
+  if let .Some(segment) = find(SEGMENTS, name) {
+    return .Some(Register { .class = Class.Segment, .number = @cast<u8>(hexOf(segment)), .size = 2 })
+  }
+  if (same(name, "st")) { return .Some(Register { .class = Class.Stack, .number = 0, .size = 10 }) }
+  if (name.len == 5 && same(name[..3], "st(") && name[3] >= '0' && name[3] <= '7' && name[4] == ')') {
+    return .Some(Register { .class = Class.Stack, .number = name[3] - '0', .size = 10 })
+  }
+  if ((name.len == 4 || name.len == 5) && (name[0] == 'x' || name[0] == 'y') && name[1] == 'm' && name[2] == 'm') {
+    var number = 0u8
+    for (var i: usize = 3; i < name.len; i++) {
+      if (name[i] < '0' || name[i] > '9') { return .None }
+      number = number * 10 + (name[i] - '0')
+    }
+    if (number > 15) { return .None }
+    return .Some(Register { .class = Class.Vector, .number = number, .size = name[0] == 'y' ? 32 : 16 })
+  }
+  return .None
 }
 
 /// Parses an x86-64 register name (`rax`, `eax`, `r8`, `r9d`, ...) without a leading `%` into
 /// its GPR index `0..15`, or `.None` if unrecognized.
 pub fn parseRegisterName(name: &[u8]) -> Option<u8> {
-  if (same(name, "rax") || same(name, "eax") || same(name, "ax") || same(name, "al")) { return .Some(0) }
-  if (same(name, "rcx") || same(name, "ecx") || same(name, "cx") || same(name, "cl")) { return .Some(1) }
-  if (same(name, "rdx") || same(name, "edx") || same(name, "dx") || same(name, "dl")) { return .Some(2) }
-  if (same(name, "rbx") || same(name, "ebx") || same(name, "bx") || same(name, "bl")) { return .Some(3) }
-  if (same(name, "rsp") || same(name, "esp") || same(name, "sp") || same(name, "spl")) { return .Some(4) }
-  if (same(name, "rbp") || same(name, "ebp") || same(name, "bp") || same(name, "bpl")) { return .Some(5) }
-  if (same(name, "rsi") || same(name, "esi") || same(name, "si") || same(name, "sil")) { return .Some(6) }
-  if (same(name, "rdi") || same(name, "edi") || same(name, "di") || same(name, "dil")) { return .Some(7) }
-  if (same(name, "r8") || same(name, "r8d") || same(name, "r8w") || same(name, "r8b")) { return .Some(8) }
-  if (same(name, "r9") || same(name, "r9d") || same(name, "r9w") || same(name, "r9b")) { return .Some(9) }
-  if (same(name, "r10") || same(name, "r10d") || same(name, "r10w") || same(name, "r10b")) { return .Some(10) }
-  if (same(name, "r11") || same(name, "r11d") || same(name, "r11w") || same(name, "r11b")) { return .Some(11) }
-  if (same(name, "r12") || same(name, "r12d") || same(name, "r12w") || same(name, "r12b")) { return .Some(12) }
-  if (same(name, "r13") || same(name, "r13d") || same(name, "r13w") || same(name, "r13b")) { return .Some(13) }
-  if (same(name, "r14") || same(name, "r14d") || same(name, "r14w") || same(name, "r14b")) { return .Some(14) }
-  if (same(name, "r15") || same(name, "r15d") || same(name, "r15w") || same(name, "r15b")) { return .Some(15) }
+  if let .Some(reg) = generalRegister(name) { return .Some(reg.number) }
+  return .None
+}
+
+/// The number of the condition that `@cc` or `set` names with `name`, or `.None`.
+pub fn conditionNumber(name: &[u8]) -> Option<u8> {
+  if let .Some(code) = find(CONDITIONS, name) { return .Some(@cast<u8>(hexOf(code))) }
+  return .None
+}
+
+/// The number of a vector register name (`xmm3`), or `.None`.
+pub fn parseVectorName(name: &[u8]) -> Option<u8> {
+  if let .Some(reg) = registerOf(name) {
+    if (reg.class == Class.Vector) { return .Some(reg.number) }
+  }
   return .None
 }
 
 /// Parses comma-separated operand constraints (`=r`, `=&r`, `={rax}`, `0`, `r`, `m`, `{rdi}`, ...).
 pub fn parseConstraints(a: AllocRef, constraints: &[u8], hasOutput: bool) -> Result<Vec<Constraint>, AllocError> {
   var result = Vec<Constraint>.new(a)
-  if (constraints.len == 0) {
-    return .Ok(result)
-  }
+  if (constraints.len == 0) { return .Ok(result) }
   var start: usize = 0
-  var index: usize = 0
   while (start <= constraints.len) {
     var end = start
-    while (end < constraints.len && constraints[end] != 44) {
-      end = end + 1
+    while (end < constraints.len && constraints[end] != ',') { end++ }
+    var body = constraints[start..end]
+    const isOutput = hasOutput && start == 0
+    if (isOutput && body.len > 0 && body[0] == '=') { body = body[1..body.len] }
+    const isEarly = isOutput && body.len > 0 && body[0] == '&'
+    if (isEarly) { body = body[1..body.len] }
+    var one = Constraint {
+      .kind = ConstraintKind.AnyReg, .reg = NO_REGISTER, .earlyClobber = isEarly, .isOutput = isOutput
     }
-    const part = constraints[start..end]
-    const isOut = hasOutput && index == 0
-    var early = false
-    var bodyStart: usize = 0
-    if (isOut) {
-      if (bodyStart < part.len && part[bodyStart] == 61) {
-        bodyStart = bodyStart + 1
-      }
-      if (bodyStart < part.len && part[bodyStart] == 38) {
-        early = true
-        bodyStart = bodyStart + 1
-      }
-    }
-    const body = part[bodyStart..part.len]
-    if (same(body, "r")) {
-      try result.push(Constraint {
-        .kind = ConstraintKind.AnyReg,
-        .reg = 255,
-        .earlyClobber = early,
-        .isOutput = isOut,
-      })
-    } else if (same(body, "m")) {
-      try result.push(Constraint {
-        .kind = ConstraintKind.Memory,
-        .reg = 255,
-        .earlyClobber = early,
-        .isOutput = isOut,
-      })
+    if (same(body, "m")) {
+      one.kind = ConstraintKind.Memory
     } else if (same(body, "0")) {
-      try result.push(Constraint {
-        .kind = ConstraintKind.TiedOutput,
-        .reg = 255,
-        .earlyClobber = false,
-        .isOutput = false,
-      })
-    } else if (body.len >= 2 && body[0] == 123 && body[body.len - 1] == 125) {
-      const regName = body[1..(body.len - 1)]
-      const reg: u8 = match parseRegisterName(regName) {
-        .Some(v) => v,
-        .None => 255,
-      }
-      try result.push(Constraint {
-        .kind = ConstraintKind.FixedReg,
-        .reg = reg,
-        .earlyClobber = early,
-        .isOutput = isOut,
-      })
-    } else {
-      try result.push(Constraint {
-        .kind = ConstraintKind.AnyReg,
-        .reg = 255,
-        .earlyClobber = early,
-        .isOutput = isOut,
-      })
+      one.kind = ConstraintKind.TiedOutput
+    } else if (body.len >= 2 && body[0] == '{' && body[body.len - 1] == '}') {
+      one.kind = ConstraintKind.FixedReg
+      if let .Some(reg) = parseRegisterName(body[1..body.len - 1]) { one.reg = reg }
     }
-    if (end == constraints.len) {
-      break
-    }
+    try result.push(one)
     start = end + 1
-    index = index + 1
   }
   return .Ok(result)
 }
 
-/// Parses comma-separated clobbers (`rcx,r11,flags`) into a 16-bit GPR bitmask (bit `r` = GPR `r`).
-pub fn parseClobberMask(clobbers: &[u8]) -> u64 {
-  if (clobbers.len == 0) {
-    return 0
-  }
+fn clobberMask(clobbers: &[u8], class: Class) -> u64 {
   var mask: u64 = 0
   var start: usize = 0
-  while (start <= clobbers.len) {
+  while (start < clobbers.len) {
     var end = start
-    while (end < clobbers.len && clobbers[end] != 44) {
-      end = end + 1
-    }
-    const part = clobbers[start..end]
-    if let .Some(reg) = parseRegisterName(part) {
-      mask = mask | (1u64 << @cast<u32>(reg))
-    }
-    if (end == clobbers.len) {
-      break
+    while (end < clobbers.len && clobbers[end] != ',') { end++ }
+    if let .Some(reg) = registerOf(clobbers[start..end]) {
+      if (reg.class == class) { mask = mask | (1u64 << @cast<u64>(reg.number)) }
     }
     start = end + 1
   }
   return mask
 }
 
-fn parseSignedInt(a: AllocRef, text: &[u8]) -> Result<i64, AsmError> {
-  if (text.len == 0) {
-    return .Err(failAsm(a, "empty immediate", text))
-  }
-  var neg = false
-  var pos: usize = 0
-  if (text[pos] == 45) {
-    neg = true
-    pos = pos + 1
-  } else if (text[pos] == 43) {
-    pos = pos + 1
-  }
-  var base: u64 = 10
-  if (pos + 2 <= text.len && text[pos] == 48 && (text[pos + 1] == 120 || text[pos + 1] == 88)) {
-    base = 16
-    pos = pos + 2
-  }
-  if (pos >= text.len) {
-    return .Err(failAsm(a, "malformed immediate: ", text))
-  }
-  var acc: u64 = 0
-  while (pos < text.len) {
-    const ch = text[pos]
-    var digit: u64 = 255
-    if (ch >= 48 && ch <= 57) {
-      digit = @cast<u64>(ch - 48)
-    } else if (base == 16 && ch >= 97 && ch <= 102) {
-      digit = @cast<u64>(ch - 97) + 10
-    } else if (base == 16 && ch >= 65 && ch <= 70) {
-      digit = @cast<u64>(ch - 65) + 10
-    }
-    if (digit >= base) {
-      return .Err(failAsm(a, "invalid digit in immediate: ", text))
-    }
-    acc = acc * base + digit
-    pos = pos + 1
-  }
-  if (neg) {
-    return .Ok(@cast<i64>(0u64 - acc))
-  }
-  return .Ok(@cast<i64>(acc))
+/// Parses comma-separated clobbers (`rcx,r11,flags`) into a 16-bit GPR bitmask (bit `r` = GPR `r`).
+pub fn parseClobberMask(clobbers: &[u8]) -> u64 { return clobberMask(clobbers, Class.General) }
+
+/// The registers that hold the operands of an assembly with an operand list.
+pub owned struct OperandPlan {
+  /// The general or vector register of each operand, or `NO_REGISTER` for one that needs none.
+  pub registers: Vec<u8>,
+  /// The general registers that hold an operand or are clobbered.
+  pub used: u64,
+  /// A caller-saved general register that holds no output.
+  pub scratch: u8,
+  /// Whether there were enough registers.
+  pub fits: bool,
 }
 
-fn parsePlaceholder(a: AllocRef, text: &[u8], bindings: &[OperandBinding]) -> Result<usize, AsmError> {
-  if (text.len < 2 || text[0] != 36) {
-    return .Err(failAsm(a, "bad placeholder: ", text))
+/// Whether `template` names operand `index`.
+pub fn namesOperand(template: &[u8], index: usize) -> bool {
+  for (var i: usize = 0; i + 1 < template.len; i++) {
+    if (template[i] != '$') { continue }
+    var at = i + 1
+    if (template[at] == '$') {
+      i++
+      continue
+    }
+    if (template[at] == '{') { at++ }
+    if (at >= template.len || digitOf(template[at]) > 9) { continue }
+    var value: usize = 0
+    while (at < template.len && digitOf(template[at]) <= 9) {
+      value = value * 10 + @cast<usize>(digitOf(template[at]))
+      at++
+    }
+    if (value == index) { return true }
   }
-  const digit = text[1]
-  if (text.len != 2 || digit < 48 || digit > 57) {
-    return .Err(failAsm(a, "bad placeholder index: ", text))
-  }
-  const idx = @cast<usize>(digit - 48)
-  if (idx >= bindings.len) {
-    return .Err(failAsm(a, "placeholder out of range: ", text))
-  }
-  return .Ok(idx)
+  return false
 }
 
-fn parseRegToken(a: AllocRef, text: &[u8], bindings: &[OperandBinding]) -> Result<u8, AsmError> {
-  if (text.len >= 2 && text[0] == 36) {
-    const idx = try parsePlaceholder(a, text, bindings)
-    return .Ok(bindings[idx].reg)
+/// Picks a register for each operand of `code`. No two operands share one unless they are tied or
+/// ask for the same register, so an output may be written before the last input is read.
+pub fn planOperands(a: AllocRef, code: &InlineAsm) -> Result<OperandPlan, AllocError> {
+  // The caller-saved registers come first. The frame pointer and the stack pointer are never free.
+  const order: [14]u8 = { 7, 6, 0, 2, 1, 8, 9, 10, 11, 3, 12, 13, 14, 15 }
+  const legacy: [4]u8 = { 0, 2, 1, 3 }
+  const operands = code.operands.asSlice()
+  var plan = OperandPlan { .registers = Vec<u8>.new(a), .used = 0, .scratch = NO_REGISTER, .fits = true }
+  try plan.registers.pushRepeated(NO_REGISTER, operands.len)
+  const chosen = plan.registers.asMutSlice()
+  var used = parseClobberMask(code.clobbers.asBytes()) | (1u64 << 4) | (1u64 << 5)
+  var usedVector = clobberMask(code.clobbers.asBytes(), Class.Vector)
+  var outputs: u64 = 0
+  for (var i: usize = 0; i < operands.len; i++) {
+    if (operands[i].reg == NO_REGISTER || operands[i].place == AsmPlace.Flag) { continue }
+    chosen[i] = operands[i].reg
+    const bit = 1u64 << @cast<u64>(operands[i].reg)
+    if (operands[i].place == AsmPlace.Vector) { usedVector = usedVector | bit } else { used = used | bit }
   }
-  if (text.len >= 2 && text[0] == 37) {
-    var start: usize = 1
-    if (start < text.len && text[start] == 37) {
-      start = start + 1
-    }
-    if let .Some(reg) = parseRegisterName(text[start..text.len]) {
-      return .Ok(reg)
-    }
-  }
-  return .Err(failAsm(a, "expected register in memory operand: ", text))
-}
-
-fn parseOperand(a: AllocRef, text: &[u8], bindings: &[OperandBinding]) -> Result<ParsedOperand, AsmError> {
-  if (text.len == 0) {
-    return .Err(failAsm(a, "empty inline asm operand", text))
-  }
-  // `$$imm`: AT&T immediate literal escaped with `$$` in inline asm templates.
-  if (text.len >= 2 && text[0] == 36 && text[1] == 36) {
-    const immText = text[2..text.len]
-    const v = try parseSignedInt(a, immText)
-    return .Ok(ParsedOperand.Imm { .value = v })
-  }
-  // `$N`: operand placeholder referencing `bindings[N]`.
-  if (text[0] == 36) {
-    const idx = try parsePlaceholder(a, text, bindings)
-    const bound = bindings[idx]
-    if (bound.isMemory) {
-      return .Ok(ParsedOperand.MemOp { .mem = X86Mem.baseDisp(bound.reg, 0) })
-    }
-    return .Ok(ParsedOperand.Reg { .reg = bound.reg })
-  }
-  // `%reg` / `%%reg` physical register, or `%fs:` / `%gs:` segment-override memory operand.
-  var segment: u8 = 0
-  var memText = text
-  if (text[0] == 37) {
-    var start: usize = 1
-    if (start < text.len && text[start] == 37) {
-      start = start + 1
-    }
-    const NO_POS: usize = ~0usize
-    var colon = NO_POS
-    var scan = start
-    while (scan < text.len) {
-      if (text[scan] == 58) {
-        colon = scan
-        break
+  // Operands with the fewest choices go first.
+  for (var round: usize = 0; round < 2; round++) {
+    for (var i: usize = 0; i < operands.len; i++) {
+      const one = operands[i]
+      if (chosen[i] != NO_REGISTER || one.tied != NO_TIE) { continue }
+      const isLegacy = one.place == AsmPlace.LegacyRegister
+      if (one.place == AsmPlace.Vector && round == 0) {
+        for (var k = 0u8; k < 16 && chosen[i] == NO_REGISTER; k++) {
+          if ((usedVector & (1u64 << @cast<u64>(k))) != 0) { continue }
+          chosen[i] = k
+          usedVector = usedVector | (1u64 << @cast<u64>(k))
+        }
+      } else if (isLegacy == (round == 0) && (isLegacy || one.place == AsmPlace.Register
+        || (one.place == AsmPlace.Memory && namesOperand(code.template.asBytes(), i)))) {
+        const from = isLegacy ? legacy[..] : order[..]
+        for (var k: usize = 0; k < from.len && chosen[i] == NO_REGISTER; k++) {
+          const bit = 1u64 << @cast<u64>(from[k])
+          if ((used & bit) != 0) { continue }
+          chosen[i] = from[k]
+          used = used | bit
+        }
+      } else {
+        continue
       }
-      scan = scan + 1
-    }
-    if (colon == NO_POS) {
-      const name = text[start..text.len]
-      return match parseRegisterName(name) {
-        .Some(reg) => .Ok(ParsedOperand.Reg { .reg = reg }),
-        .None => .Err(failAsm(a, "unknown register in inline asm: ", text)),
-      }
-    }
-    const segName = text[start..colon]
-    if (same(segName, "fs")) {
-      segment = 0x64
-    } else if (same(segName, "gs")) {
-      segment = 0x65
-    } else {
-      return .Err(failAsm(a, "unknown segment register in inline asm: ", text))
-    }
-    memText = trim(text[(colon + 1)..text.len])
-    if (memText.len == 0) {
-      return .Err(failAsm(a, "missing offset after segment override in inline asm: ", text))
+      if (chosen[i] == NO_REGISTER) { plan.fits = false }
     }
   }
-  // Memory form `[seg:][disp](base[,index[,scale]])`, or `seg:disp` when `segment != 0`.
-  const NO_POS: usize = ~0usize
-  var lparen = NO_POS
+  for (var i: usize = 0; i < operands.len; i++) {
+    if (operands[i].tied != NO_TIE) { chosen[i] = chosen[operands[i].tied] }
+    if (operands[i].isOutput && operands[i].place != AsmPlace.Vector && chosen[i] != NO_REGISTER) {
+      outputs = outputs | (1u64 << @cast<u64>(chosen[i]))
+    }
+  }
+  for (var k: usize = 0; k < 9 && plan.scratch == NO_REGISTER; k++) {
+    if ((outputs & (1u64 << @cast<u64>(order[k]))) == 0) { plan.scratch = order[k] }
+  }
+  plan.fits = plan.fits && plan.scratch != NO_REGISTER
+  plan.used = used
+  return .Ok(plan)
+}
+
+fn pushRegister(out: &mut ByteBuf, number: u8, width: u8) -> Result<bool, AllocError> {
+  const legacy: str = "axcxdxbxspbpsidi"
+  try out.push('%')
+  if (number >= 8) {
+    try out.push('r')
+    try out.pushI64(@cast<i64>(number))
+    if (width < 8) { try out.push(width == 4 ? 'd' : (width == 2 ? 'w' : 'b')) }
+    return .Ok(true)
+  }
+  const at = @cast<usize>(number) * 2
+  if (width == 1) {
+    if (number < 4) { try out.push(legacy[at]) } else { try out.pushBytes(legacy[at..at + 2]) }
+    return out.push('l')
+  }
+  if (width != 2) { try out.push(width == 4 ? 'e' : 'r') }
+  return out.pushBytes(legacy[at..at + 2])
+}
+
+// Writes one operand as its modifier asks, or answers false.
+fn pushOperand(out: &mut ByteBuf, one: &OperandBinding, modifier: u8) -> Result<bool, AllocError> {
+  if (modifier == 'z') {
+    if (one.width != 1 && one.width != 2 && one.width != 4 && one.width != 8) { return .Ok(false) }
+    return out.push(one.width == 1 ? 'b' : (one.width == 2 ? 'w' : (one.width == 4 ? 'l' : 'q')))
+  }
+  const sized: u8 = modifier == 'b' ? 1 : (modifier == 'w' ? 2 : (modifier == 'k' ? 4 : (modifier == 'q' ? 8 : 0)))
+  match one.place {
+    AsmPlace.Memory => {
+      if (sized == 0 && modifier != 0 && modifier != 'H' && modifier != 'a' && modifier != 'P') { return .Ok(false) }
+      if (modifier == 'H') { try out.push('8') }
+      // In `8+%0` the sum is the displacement.
+      if (out.len() > 0 && out.asBytes()[out.len() - 1] == '+') { try out.push('0') }
+      try out.push('(')
+      try pushRegister(out, one.reg, 8)
+      return out.push(')')
+    },
+    AsmPlace.Immediate => {
+      if (modifier == 'n') { return out.pushI64(0 - one.value) }
+      if (modifier == 0 || sized != 0) { try out.push('$') } else if (modifier != 'c' && modifier != 'P' && modifier != 'p' && modifier != 'a') { return .Ok(false) }
+      return out.pushI64(one.value)
+    },
+    AsmPlace.Vector => {
+      if (modifier != 0 && modifier != 'x' && modifier != 't') { return .Ok(false) }
+      try out.pushStr(modifier == 't' || (modifier == 0 && one.width == 32) ? "%ymm" : "%xmm")
+      return out.pushI64(@cast<i64>(one.reg))
+    },
+    AsmPlace.StackTop => { return out.pushStr("%st") },
+    AsmPlace.StackSecond => { return out.pushStr("%st(1)") },
+    _ => {},
+  }
+  if (modifier == 'h') {
+    if (one.reg >= 4) { return .Ok(false) }
+    try out.push('%')
+    try out.push("acdb"[@cast<usize>(one.reg)])
+    return out.push('h')
+  }
+  if (modifier == 'a') {
+    try out.push('(')
+    try pushRegister(out, one.reg, 8)
+    return out.push(')')
+  }
+  if (modifier == 'A') { try out.push('*') }
+  if (sized == 0 && modifier != 0 && modifier != 'A') { return .Ok(false) }
+  const width = sized != 0 ? sized : one.width
+  if (width != 1 && width != 2 && width != 4 && width != 8) { return .Ok(false) }
+  return pushRegister(out, one.reg, width)
+}
+
+/// Appends `template` to `out` with its operands written out and `$$` as `$`. Answers false for an
+/// operand that does not exist or a modifier that does not fit it.
+pub fn expand(out: &mut ByteBuf, template: &[u8], bindings: &[OperandBinding]) -> Result<bool, AllocError> {
   var at: usize = 0
-  while (at < memText.len) {
-    if (memText[at] == 40) {
-      lparen = at
-      break
+  while (at < template.len) {
+    const ch = template[at]
+    at++
+    if (ch != '$') {
+      try out.push(ch)
+      continue
     }
-    at = at + 1
-  }
-  if (lparen != NO_POS && memText[memText.len - 1] == 41) {
-    var disp: i32 = 0
-    if (lparen > 0) {
-      disp = @cast<i32>(try parseSignedInt(a, memText[0..lparen]))
+    if (at < template.len && template[at] == '$') {
+      try out.push('$')
+      at++
+      continue
     }
-    const inside = trim(memText[(lparen + 1)..(memText.len - 1)])
-    var c1 = NO_POS
-    at = 0
-    while (at < inside.len) {
-      if (inside[at] == 44) {
-        c1 = at
-        break
+    const isBraced = at < template.len && template[at] == '{'
+    if (isBraced) { at++ }
+    if (at < template.len && template[at] == ':') {
+      // `${:uid}` is a number that no other copy of the template has. Labels do not leave a copy here.
+      while (at < template.len && template[at] != '}') { at++ }
+      at++
+      try out.push('0')
+      continue
+    }
+    var index: usize = 0
+    const first = at
+    while (at < template.len && digitOf(template[at]) <= 9 && index < 100) {
+      index = index * 10 + @cast<usize>(digitOf(template[at]))
+      at++
+    }
+    if (at == first || index >= bindings.len) { return .Ok(false) }
+    var modifier = 0u8
+    if (isBraced) {
+      if (at + 1 < template.len && template[at] == ':') {
+        modifier = template[at + 1]
+        at += 2
       }
-      at = at + 1
+      if (at >= template.len || template[at] != '}') { return .Ok(false) }
+      at++
     }
-    if (c1 == NO_POS) {
-      const baseReg = try parseRegToken(a, inside, bindings)
-      return .Ok(ParsedOperand.MemOp { .mem = X86Mem.baseDisp(baseReg, disp).withSegment(segment) })
-    }
-    const baseText = trim(inside[0..c1])
-    const afterBase = trim(inside[(c1 + 1)..inside.len])
-    var c2 = NO_POS
-    at = 0
-    while (at < afterBase.len) {
-      if (afterBase[at] == 44) {
-        c2 = at
-        break
-      }
-      at = at + 1
-    }
-    var scale: u8 = 1
-    var idxText = afterBase
-    if (c2 != NO_POS) {
-      idxText = trim(afterBase[0..c2])
-      const scaleText = trim(afterBase[(c2 + 1)..afterBase.len])
-      scale = @cast<u8>(@cast<u64>(try parseSignedInt(a, scaleText)) & 255u64)
-    }
-    const baseReg = try parseRegToken(a, baseText, bindings)
-    const idxReg = try parseRegToken(a, idxText, bindings)
-    return .Ok(ParsedOperand.MemOp {
-      .mem = X86Mem.baseIndex(baseReg, idxReg, scale, disp).withSegment(segment),
-    })
-  }
-  if (segment != 0) {
-    const disp = @cast<i32>(try parseSignedInt(a, memText))
-    return .Ok(ParsedOperand.MemOp { .mem = X86Mem.segDisp(segment, disp) })
-  }
-  // Plain symbol name (for `call sym` / `jmp sym`).
-  return .Ok(ParsedOperand.Symbol { .start = 0, .length = text.len })
-}
-
-fn emitMov(
-  a: AllocRef,
-  out: &mut ByteBuf,
-  wide: bool,
-  src: ParsedOperand,
-  dst: ParsedOperand,
-  line: &[u8],
-) -> Result<bool, AsmError> {
-  return match dst {
-    ParsedOperand.Reg { reg: d } => match src {
-      ParsedOperand.Reg { reg: s } => {
-        if (wide) {
-          return mapAllocBool(enc.movRr64(out, d, s))
-        }
-        return mapAllocBool(enc.movRr32(out, d, s))
-      },
-      ParsedOperand.Imm { value } => {
-        if (wide) {
-          return mapAllocBool(enc.movImm64(out, d, @cast<u64>(value)))
-        }
-        return mapAllocBool(enc.movImm32(out, d, @cast<u64>(value)))
-      },
-      ParsedOperand.MemOp { mem } => {
-        if (wide) {
-          _ = try mapAllocUsize(enc.movRm64(out, d, mem))
-        } else {
-          _ = try mapAllocUsize(enc.movRm32(out, d, mem))
-        }
-        return .Ok(true)
-      },
-      _ => .Err(failAsm(a, "unsupported mov source: ", line)),
-    },
-    ParsedOperand.MemOp { mem } => match src {
-      ParsedOperand.Reg { reg: s } => {
-        if (wide) {
-          _ = try mapAllocUsize(enc.movMr64(out, mem, s))
-        } else {
-          _ = try mapAllocUsize(enc.movMr32(out, mem, s))
-        }
-        return .Ok(true)
-      },
-      _ => .Err(failAsm(a, "unsupported mov store source: ", line)),
-    },
-    _ => .Err(failAsm(a, "unsupported mov destination: ", line)),
-  }
-}
-
-fn emitAlu(
-  a: AllocRef,
-  out: &mut ByteBuf,
-  wide: bool,
-  op: Alu,
-  src: ParsedOperand,
-  dst: ParsedOperand,
-  line: &[u8],
-) -> Result<bool, AsmError> {
-  return match dst {
-    ParsedOperand.Reg { reg: d } => match src {
-      ParsedOperand.Reg { reg: s } => {
-        if (wide) {
-          return mapAllocBool(enc.aluRr64(out, op, d, s))
-        }
-        return mapAllocBool(enc.aluRr32(out, op, d, s))
-      },
-      ParsedOperand.Imm { value } => {
-        if (wide) {
-          return mapAllocBool(enc.aluRi64(out, op, d, @cast<i32>(value)))
-        }
-        return mapAllocBool(enc.aluRi32(out, op, d, @cast<i32>(value)))
-      },
-      ParsedOperand.MemOp { mem } => {
-        if (wide) {
-          _ = try mapAllocUsize(enc.aluRm64(out, op, d, mem))
-          return .Ok(true)
-        }
-        return .Err(failAsm(a, "unsupported 32-bit memory ALU operand: ", line))
-      },
-      _ => .Err(failAsm(a, "unsupported ALU source: ", line)),
-    },
-    _ => .Err(failAsm(a, "unsupported ALU destination: ", line)),
-  }
-}
-
-fn emitShift(
-  a: AllocRef,
-  out: &mut ByteBuf,
-  wide: bool,
-  op: Shift,
-  src: ParsedOperand,
-  dst: ParsedOperand,
-  line: &[u8],
-) -> Result<bool, AsmError> {
-  return match dst {
-    ParsedOperand.Reg { reg: d } => match src {
-      ParsedOperand.Imm { value } => {
-        const count = @cast<u8>(@cast<u64>(value) & 63u64)
-        if (wide) {
-          return mapAllocBool(enc.shiftImm64(out, op, d, count))
-        }
-        return mapAllocBool(enc.shiftImm32(out, op, d, count))
-      },
-      ParsedOperand.Reg { reg: s } => {
-        if (s != enc.rcx()) {
-          return .Err(failAsm(a, "shift register count must be %cl: ", line))
-        }
-        if (wide) {
-          return mapAllocBool(enc.shiftCl64(out, op, d))
-        }
-        return mapAllocBool(enc.shiftCl32(out, op, d))
-      },
-      _ => .Err(failAsm(a, "unsupported shift count: ", line)),
-    },
-    _ => .Err(failAsm(a, "unsupported shift destination: ", line)),
-  }
-}
-
-fn assembleLine(
-  a: AllocRef,
-  out: &mut ByteBuf,
-  relocs: &mut Vec<AsmCallReloc>,
-  line: &[u8],
-  bindings: &[OperandBinding],
-) -> Result<bool, AsmError> {
-  // Split mnemonic and operand text.
-  var sp: usize = 0
-  while (sp < line.len && !isSpace(line[sp])) {
-    sp = sp + 1
-  }
-  const mnemonic = line[0..sp]
-  const rest = trim(line[sp..line.len])
-
-  // Zero-operand instructions.
-  if (rest.len == 0) {
-    if (same(mnemonic, "syscall")) { return mapAllocBool(enc.syscall(out)) }
-    if (same(mnemonic, "cpuid")) { return mapAllocBool(enc.cpuid(out)) }
-    if (same(mnemonic, "rdtsc")) { return mapAllocBool(enc.rdtsc(out)) }
-    if (same(mnemonic, "xgetbv")) { return mapAllocBool(enc.xgetbv(out)) }
-    if (same(mnemonic, "ud2")) { return mapAllocBool(enc.ud2(out)) }
-    if (same(mnemonic, "nop")) { return mapAllocBool(enc.nop(out)) }
-    if (same(mnemonic, "pause")) { return mapAllocBool(enc.pause(out)) }
-    if (same(mnemonic, "mfence")) { return mapAllocBool(enc.mfence(out)) }
-    if (same(mnemonic, "lfence")) { return mapAllocBool(enc.lfence(out)) }
-    if (same(mnemonic, "sfence")) { return mapAllocBool(enc.sfence(out)) }
-    if (same(mnemonic, "ret") || same(mnemonic, "retq")) { return mapAllocBool(enc.ret(out)) }
-    return .Err(failAsm(a, "unsupported zero-operand inline asm instruction: ", line))
-  }
-
-  // Split operands at top-level commas (outside parentheses).
-  const NO_POS: usize = ~0usize
-  var commaPos = NO_POS
-  var depth: usize = 0
-  var at: usize = 0
-  while (at < rest.len) {
-    const ch = rest[at]
-    if (ch == 40) {
-      depth = depth + 1
-    } else if (ch == 41 && depth > 0) {
-      depth = depth - 1
-    } else if (ch == 44 && depth == 0) {
-      commaPos = at
-      break
-    }
-    at = at + 1
-  }
-
-  // One-operand instructions (`call sym`, `jmp sym`, `negq`, `notq`, `prefetch*`).
-  if (commaPos == NO_POS) {
-    const op0 = try parseOperand(a, rest, bindings)
-    if (same(mnemonic, "call") || same(mnemonic, "callq")) {
-      return match op0 {
-        ParsedOperand.Symbol { start, length } => {
-          const relOffset = try mapAllocUsize(enc.callRel32(out))
-          var sym = match ByteBuf.fromSlice(a, rest[start..(start + length)]) {
-            .Ok(b) => b,
-            .Err(e) => { return .Err(AsmError.Alloc(e)) },
-          }
-          var rec: AsmCallReloc = { .offset = relOffset, .symbol = sym }
-          return mapAllocBool(relocs.push(rec))
-        },
-        ParsedOperand.Reg { reg } => mapAllocBool(enc.callReg(out, reg)),
-        _ => .Err(failAsm(a, "unsupported call operand: ", line)),
-      }
-    }
-    if (same(mnemonic, "jmp") || same(mnemonic, "jmpq")) {
-      return match op0 {
-        ParsedOperand.Symbol { start, length } => {
-          const relOffset = try mapAllocUsize(enc.jmpRel32(out))
-          var sym = match ByteBuf.fromSlice(a, rest[start..(start + length)]) {
-            .Ok(b) => b,
-            .Err(e) => { return .Err(AsmError.Alloc(e)) },
-          }
-          var rec: AsmCallReloc = { .offset = relOffset, .symbol = sym }
-          return mapAllocBool(relocs.push(rec))
-        },
-        ParsedOperand.Reg { reg } => mapAllocBool(enc.jmpReg(out, reg)),
-        _ => .Err(failAsm(a, "unsupported jmp operand: ", line)),
-      }
-    }
-    if (same(mnemonic, "negq")) {
-      if let ParsedOperand.Reg { reg } = op0 {
-        return mapAllocBool(enc.neg64(out, reg))
-      }
-    }
-    if (same(mnemonic, "notq")) {
-      if let ParsedOperand.Reg { reg } = op0 {
-        return mapAllocBool(enc.not64(out, reg))
-      }
-    }
-    if (same(mnemonic, "prefetchnta")) {
-      if let ParsedOperand.MemOp { mem } = op0 {
-        _ = try mapAllocUsize(enc.prefetch(out, 0, mem))
-        return .Ok(true)
-      }
-    }
-    if (same(mnemonic, "prefetcht0")) {
-      if let ParsedOperand.MemOp { mem } = op0 {
-        _ = try mapAllocUsize(enc.prefetch(out, 1, mem))
-        return .Ok(true)
-      }
-    }
-    if (same(mnemonic, "prefetcht1")) {
-      if let ParsedOperand.MemOp { mem } = op0 {
-        _ = try mapAllocUsize(enc.prefetch(out, 2, mem))
-        return .Ok(true)
-      }
-    }
-    if (same(mnemonic, "prefetcht2")) {
-      if let ParsedOperand.MemOp { mem } = op0 {
-        _ = try mapAllocUsize(enc.prefetch(out, 3, mem))
-        return .Ok(true)
-      }
-    }
-    if (same(mnemonic, "prefetchw")) {
-      if let ParsedOperand.MemOp { mem } = op0 {
-        _ = try mapAllocUsize(enc.prefetchw(out, mem))
-        return .Ok(true)
-      }
-    }
-    return .Err(failAsm(a, "unsupported unary inline asm instruction: ", line))
-  }
-
-  // Two-operand AT&T instructions: `mnemonic src, dst`.
-  const srcText = trim(rest[0..commaPos])
-  const dstText = trim(rest[(commaPos + 1)..rest.len])
-  const src = try parseOperand(a, srcText, bindings)
-  const dst = try parseOperand(a, dstText, bindings)
-
-  if (same(mnemonic, "movq")) { return emitMov(a, out, true, src, dst, line) }
-  if (same(mnemonic, "movl")) { return emitMov(a, out, false, src, dst, line) }
-  if (same(mnemonic, "leaq")) {
-    return match src {
-      ParsedOperand.MemOp { mem } => match dst {
-        ParsedOperand.Reg { reg } => {
-          _ = try mapAllocUsize(enc.lea64(out, reg, mem))
-          return .Ok(true)
-        },
-        _ => .Err(failAsm(a, "leaq requires register destination: ", line)),
-      },
-      _ => .Err(failAsm(a, "leaq requires memory source: ", line)),
-    }
-  }
-  if (same(mnemonic, "addq")) { return emitAlu(a, out, true, Alu.Add, src, dst, line) }
-  if (same(mnemonic, "addl")) { return emitAlu(a, out, false, Alu.Add, src, dst, line) }
-  if (same(mnemonic, "subq")) { return emitAlu(a, out, true, Alu.Sub, src, dst, line) }
-  if (same(mnemonic, "subl")) { return emitAlu(a, out, false, Alu.Sub, src, dst, line) }
-  if (same(mnemonic, "andq")) { return emitAlu(a, out, true, Alu.And, src, dst, line) }
-  if (same(mnemonic, "andl")) { return emitAlu(a, out, false, Alu.And, src, dst, line) }
-  if (same(mnemonic, "orq")) { return emitAlu(a, out, true, Alu.Or, src, dst, line) }
-  if (same(mnemonic, "orl")) { return emitAlu(a, out, false, Alu.Or, src, dst, line) }
-  if (same(mnemonic, "xorq")) { return emitAlu(a, out, true, Alu.Xor, src, dst, line) }
-  if (same(mnemonic, "xorl")) { return emitAlu(a, out, false, Alu.Xor, src, dst, line) }
-  if (same(mnemonic, "shlq")) { return emitShift(a, out, true, Shift.Shl, src, dst, line) }
-  if (same(mnemonic, "shll")) { return emitShift(a, out, false, Shift.Shl, src, dst, line) }
-  if (same(mnemonic, "shrq")) { return emitShift(a, out, true, Shift.Shr, src, dst, line) }
-  if (same(mnemonic, "shrl")) { return emitShift(a, out, false, Shift.Shr, src, dst, line) }
-  if (same(mnemonic, "sarq")) { return emitShift(a, out, true, Shift.Sar, src, dst, line) }
-  if (same(mnemonic, "sarl")) { return emitShift(a, out, false, Shift.Sar, src, dst, line) }
-  return .Err(failAsm(a, "unsupported inline asm instruction: ", line))
-}
-
-/// Assembles an AT&T x86-64 inline assembly `template` using `bindings` for `$0..$N`, appending
-/// encoded machine bytes to `out` and any symbolic `call`/`jmp` relocations to `relocs`.
-pub fn assemble(
-  a: AllocRef,
-  out: &mut ByteBuf,
-  relocs: &mut Vec<AsmCallReloc>,
-  template: &[u8],
-  bindings: &[OperandBinding],
-) -> Result<bool, AsmError> {
-  var pos: usize = 0
-  while (pos < template.len) {
-    // Split on `\n` (10) or `;` (59).
-    var end = pos
-    while (end < template.len && template[end] != 10 && template[end] != 59) {
-      end = end + 1
-    }
-    const line = trim(template[pos..end])
-    if (line.len > 0) {
-      try assembleLine(a, out, relocs, line, bindings)
-    }
-    if (end == template.len) {
-      break
-    }
-    pos = end + 1
+    if (!(try pushOperand(out, &bindings[index], modifier))) { return .Ok(false) }
   }
   return .Ok(true)
+}
+
+enum Shape : u8 { Nothing, Register, Immediate, Memory, Symbol }
+
+struct Operand<'a> {
+  shape: Shape,
+  reg: Register,
+  value: i64,
+  mem: X86Mem,
+  /// The name of a `Symbol`, or the one that `mem` is relative to.
+  name: &'a [u8],
+  /// Written after a `*`.
+  isIndirect: bool,
+}
+
+impl<'a> Operand<'a> {
+  fn isGeneral(self: &Self) -> bool {
+    return self.shape == Shape.Register && (self.reg.class == Class.General || self.reg.class == Class.High)
+  }
+  fn isVector(self: &Self) -> bool { return self.shape == Shape.Register && self.reg.class == Class.Vector }
+  fn isStack(self: &Self) -> bool { return self.shape == Shape.Register && self.reg.class == Class.Stack }
+  /// A register or memory, as the last three bits of ModRM name it.
+  fn isPlace(self: &Self) -> bool { return self.shape == Shape.Memory || self.isGeneral() }
+  fn isRegister(self: &Self, number: u8, size: u8) -> bool {
+    return self.shape == Shape.Register && self.reg.class == Class.General && self.reg.number == number && self.reg.size == size
+  }
+}
+
+fn emptyOperand<'a>(text: &'a [u8]) -> Operand<'a> {
+  return Operand {
+    .shape = Shape.Nothing, .reg = Register { .class = Class.General, .number = 0, .size = 0 }, .value = 0, .mem = X86Mem.baseDisp(0, 0), .name = text[..0],
+    .isIndirect = false
+  }
+}
+
+struct Number { value: i64, end: usize }
+
+// Reads `8`, `-0x10`, `4*2+1` or `(1<<3)` from `at`, giving `*`, `/` and shifts one precedence above
+// `+` and `-`. A `+` with nothing after it is ignored: `8+(%rdi)`.
+fn parseNumber(text: &[u8], start: usize) -> Option<Number> {
+  var total: i64 = 0
+  var at = start
+  var isFirst = true
+  while (true) {
+    var sign: i64 = 1
+    var hasSign = false
+    while (at < text.len && (text[at] == '+' || text[at] == '-' || isSpace(text[at]))) {
+      if (text[at] == '-') { sign = 0 - sign }
+      hasSign = hasSign || !isSpace(text[at])
+      at++
+    }
+    if (at >= text.len || text[at] == ')') { return isFirst ? .None : .Some(Number { .value = total, .end = at }) }
+    if (!isFirst && !hasSign) { return .None }
+    var term: i64 = 1
+    var operation = '*'
+    while (true) {
+      while (at < text.len && isSpace(text[at])) { at++ }
+      var factor: i64 = 0
+      const isInverted = at < text.len && text[at] == '~'
+      if (isInverted) { at++ }
+      if (at < text.len && text[at] == '(') {
+        const inner = parseNumber(text, at + 1)
+        if let .Some(found) = inner {
+          if (found.end >= text.len) { return .None }
+          factor = found.value
+          at = found.end + 1
+        } else {
+          return .None
+        }
+      } else {
+        const isHex = at + 1 < text.len && text[at] == '0' && (text[at + 1] == 'x' || text[at + 1] == 'X')
+        const base: u64 = isHex ? 16 : (at < text.len && text[at] == '0' ? 8 : 10)
+        if (isHex) { at += 2 }
+        var value: u64 = 0
+        const first = at
+        while (at < text.len && digitOf(text[at]) < base) {
+          value = value * base + digitOf(text[at])
+          at++
+        }
+        if (at == first || (at < text.len && digitOf(text[at]) <= 9)) { return .None }
+        factor = @cast<i64>(value)
+      }
+      if (isInverted) { factor = ~factor }
+      if (operation == '*') { term = term * factor } else if (operation == '<') { term = term << (factor & 63) } else if (operation == '>') { term = term >> (factor & 63) } else {
+        if (factor == 0 || factor == -1) { return .None }
+        term = term / factor
+      }
+      while (at < text.len && isSpace(text[at])) { at++ }
+      if (at < text.len && (text[at] == '*' || text[at] == '/')) {
+        operation = text[at]
+        at++
+      } else if (at + 1 < text.len && (text[at] == '<' || text[at] == '>') && text[at + 1] == text[at]) {
+        operation = text[at]
+        at += 2
+      } else {
+        break
+      }
+    }
+    total = total + sign * term
+    isFirst = false
+  }
+  return .None
+}
+
+fn wholeNumber(text: &[u8]) -> Option<i64> {
+  if let .Some(found) = parseNumber(text, 0) {
+    if (found.end == text.len) { return .Some(found.value) }
+  }
+  return .None
+}
+
+fn fitsByte(value: i64) -> bool { return value >= -128 && value <= 127 }
+
+fn fitsWord(value: i64) -> bool { return value >= -2147483648 && value <= 2147483647 }
+
+fn isSymbol(text: &[u8]) -> bool {
+  for (var i: usize = 0; i < text.len; i++) {
+    const ch = text[i]
+    if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == '$')) { return false }
+  }
+  return text.len > 0
+}
+
+// `segment:displacement(base, index, scale)`, or a symbol.
+fn parseMemory<'a>(whole: &'a [u8], result: &mut Operand<'a>) -> bool {
+  var text = whole
+  var segment = 0u8
+  if (text.len > 4 && text[0] == '%' && text[3] == ':') {
+    if let .Some(code) = find("es=26 cs=2e ss=36 ds=3e fs=64 gs=65", text[1..3]) { segment = @cast<u8>(hexOf(code)) } else { return false }
+    text = trim(text[4..text.len])
+  }
+  result.shape = Shape.Memory
+  var open = text.len
+  if (text.len > 0 && text[text.len - 1] == ')') {
+    for (var i = text.len - 1; i > 0; i--) {
+      if (text[i - 1] == '(') {
+        open = i - 1
+        break
+      }
+    }
+    // A sum in parentheses is not an address.
+    if (open + 1 < text.len && text[open + 1] != '%' && text[open + 1] != ',') { open = text.len }
+  }
+  const before = trim(text[..open])
+  var displacement: i64 = 0
+  if (before.len > 0) {
+    if let .Some(value) = wholeNumber(before) {
+      displacement = value
+    } else if (isSymbol(before)) {
+      result.name = before
+    } else {
+      return false
+    }
+  }
+  if (!fitsWord(displacement)) { return false }
+  if (open == text.len) {
+    if (result.name.len > 0) {
+      result.shape = Shape.Symbol
+      return segment == 0
+    }
+    result.mem = X86Mem.segDisp(segment, @cast<i32>(displacement))
+    return before.len > 0
+  }
+  var parts: [3]&[u8] = { text[..0], text[..0], text[..0] }
+  var count: usize = 0
+  var from = open + 1
+  for (var i = from; i < text.len; i++) {
+    if (text[i] != ',' && i + 1 != text.len) { continue }
+    if (count == 3) { return false }
+    parts[count] = trim(text[from..i])
+    count++
+    from = i + 1
+  }
+  if (same(parts[0], "%rip")) {
+    result.mem = X86Mem.ripRel(@cast<i32>(displacement))
+    return count == 1 && segment == 0
+  }
+  if (result.name.len > 0) { return false }
+  var index = NO_REGISTER
+  var scale = 1u8
+  if (count >= 2 && parts[1].len > 0) {
+    if (parts[1][0] != '%') { return false }
+    if let .Some(reg) = generalRegister(parts[1][1..parts[1].len]) {
+      if (reg.size != 8 || reg.number == 4) { return false }
+      index = reg.number
+    } else {
+      return false
+    }
+  }
+  if (count == 3) {
+    if (!(same(parts[2], "1") || same(parts[2], "2") || same(parts[2], "4") || same(parts[2], "8"))) { return false }
+    scale = parts[2][0] - '0'
+  }
+  if (parts[0].len == 0) {
+    if (index == NO_REGISTER) { return false }
+    var mem = X86Mem.segDisp(segment, @cast<i32>(displacement))
+    mem.index = index
+    mem.scale = scale
+    result.mem = mem
+    return true
+  }
+  if (parts[0][0] != '%') { return false }
+  if let .Some(reg) = generalRegister(parts[0][1..parts[0].len]) {
+    if (reg.size != 8) { return false }
+    result.mem = X86Mem.baseIndex(reg.number, index, scale, @cast<i32>(displacement)).withSegment(segment)
+    return true
+  }
+  return false
+}
+
+fn parseOperand<'a>(whole: &'a [u8], result: &mut Operand<'a>) -> bool {
+  var text = trim(whole)
+  if (text.len > 1 && text[0] == '*') {
+    result.isIndirect = true
+    text = trim(text[1..text.len])
+  }
+  if (text.len < 1) { return false }
+  if (text[0] == '$') {
+    result.shape = Shape.Immediate
+    if let .Some(value) = wholeNumber(text[1..text.len]) {
+      result.value = value
+      return true
+    }
+    return false
+  }
+  // The port of `in` and `out` can be written as memory.
+  const name = same(text, "(%dx)") ? "dx" : (text[0] == '%' ? text[1..text.len] : text[..0])
+  if (name.len > 0 && !(name.len > 3 && name[2] == ':')) {
+    if let .Some(reg) = registerOf(name) {
+      result.shape = Shape.Register
+      result.reg = reg
+      return true
+    }
+    return false
+  }
+  return parseMemory(text, result)
+}
+
+// ---- Encoding ----
+struct Opcode {
+  /// `66`, `f2`, `f3`, or zero.
+  prefix: u8,
+  /// 1 for `0f`, 2 for `0f38`, 3 for `0f3a`, or zero.
+  map: u8,
+  code: u8,
+  isWide: bool,
+}
+
+fn plainCode(code: u8, size: u8) -> Opcode {
+  return Opcode { .prefix = size == 2 ? 0x66u8 : 0u8, .map = 0, .code = code, .isWide = size == 8 }
+}
+
+// Reads an entry like `61bc`.
+fn tableCode(value: &[u8], isWide: bool) -> Opcode {
+  const prefix: u8 = value[0] == '6' ? 0x66 : (value[0] == '3' ? 0xf3 : (value[0] == '2' ? 0xf2 : 0))
+  return Opcode {
+    .prefix = prefix, .map = value[1] - '0', .code = @cast<u8>(hexOf(value[2..4])), .isWide = isWide
+  }
+}
+
+fn hasFlag(value: &[u8], flag: u8) -> bool {
+  for (var i: usize = 4; i < value.len; i++) {
+    if (value[i] == flag) { return true }
+  }
+  return false
+}
+
+struct LabelUse<'a> {
+  name: &'a [u8],
+  at: usize,
+  isShort: bool,
+}
+
+struct Label<'a> {
+  name: &'a [u8],
+  offset: usize,
+}
+
+struct Assembler<'a> {
+  a: AllocRef,
+  out: &'a mut ByteBuf,
+  relocs: &'a mut Vec<AsmCallReloc>,
+  labels: Vec<Label<'a>>,
+  uses: Vec<LabelUse<'a>>,
+}
+
+fn isLowByte(one: &Operand) -> bool {
+  return one.shape == Shape.Register && one.reg.class == Class.General && one.reg.size == 1 && one.reg.number >= 4
+}
+
+fn emitPlace(s: &mut Assembler, number: u8, rm: &Operand, immediate: usize) -> Result<bool, AllocError> {
+  if (rm.shape != Shape.Memory) { return s.out.push(0xc0 | ((number & 7) << 3) | (rm.reg.number & 7)) }
+  const at = try enc.modRmMem(s.out, number, rm.mem)
+  if (rm.name.len > 0) {
+    // The displacement counts from the end of the instruction.
+    const addend = @cast<i64>(rm.mem.disp) - 4 - @cast<i64>(immediate)
+    try s.relocs.push(AsmCallReloc {
+      .offset = at, .symbol = try ByteBuf.fromSlice(s.a, rm.name), .addend = addend, .isCall = false
+    })
+  }
+  return .Ok(true)
+}
+
+// Appends an instruction with the ModRM operand `rm`. `immediate` is how many bytes follow it.
+fn emit(s: &mut Assembler, op: Opcode, reg: &Operand, rm: &Operand, immediate: usize) -> Result<bool, AllocError> {
+  const number = reg.reg.number
+  const isMemory = rm.shape == Shape.Memory
+  if (isMemory && rm.mem.segment != 0) { try s.out.push(rm.mem.segment) }
+  if (op.prefix != 0) { try s.out.push(op.prefix) }
+  var rex: u8 = (op.isWide ? 8u8 : 0u8) | (number >= 8 ? 4u8 : 0u8)
+  if (isMemory) {
+    if (!rm.mem.rip && rm.mem.index != 255 && rm.mem.index >= 8) { rex = rex | 2 }
+    if (!rm.mem.rip && !rm.mem.abs && rm.mem.base >= 8) { rex = rex | 1 }
+  } else if (rm.reg.number >= 8) {
+    rex = rex | 1
+  }
+  if (rex != 0 || isLowByte(reg) || isLowByte(rm)) {
+    if ((reg.shape == Shape.Register && reg.reg.class == Class.High) || (!isMemory && rm.reg.class == Class.High)) { return .Ok(false) }
+    try s.out.push(0x40 | rex)
+  }
+  if (op.map != 0) { try s.out.push(0x0f) }
+  if (op.map == 2) { try s.out.push(0x38) }
+  if (op.map == 3) { try s.out.push(0x3a) }
+  try s.out.push(op.code)
+  return emitPlace(s, number, rm, immediate)
+}
+
+// As `emit`, for an AVX instruction with the extra source `middle`.
+fn emitVex(s: &mut Assembler, op: Opcode, isLong: bool, reg: &Operand, middle: u8, rm: &Operand, immediate: usize) -> Result<bool, AllocError> {
+  const isMemory = rm.shape == Shape.Memory
+  if (isMemory && rm.mem.segment != 0) { try s.out.push(rm.mem.segment) }
+  const isBaseHigh = isMemory ? !rm.mem.rip && !rm.mem.abs && rm.mem.base >= 8 : rm.reg.number >= 8
+  const isIndexHigh = isMemory && !rm.mem.rip && rm.mem.index != 255 && rm.mem.index >= 8
+  const top: u8 = reg.reg.number >= 8 ? 0 : 0x80
+  const kind: u8 = op.prefix == 0x66 ? 1 : (op.prefix == 0xf3 ? 2 : (op.prefix == 0xf2 ? 3 : 0))
+  const rest = ((~middle & 15) << 3) | (isLong ? 4u8 : 0u8) | kind
+  if (op.map == 1 && !op.isWide && !isBaseHigh && !isIndexHigh) {
+    try s.out.push(0xc5)
+    try s.out.push(top | rest)
+  } else {
+    try s.out.push(0xc4)
+    try s.out.push(top | (isIndexHigh ? 0u8 : 0x40u8) | (isBaseHigh ? 0u8 : 0x20u8) | op.map)
+    try s.out.push((op.isWide ? 0x80u8 : 0u8) | rest)
+  }
+  try s.out.push(op.code)
+  return emitPlace(s, reg.reg.number, rm, immediate)
+}
+
+fn digitOperand(number: u8) -> Operand<'static> {
+  var one = emptyOperand("")
+  one.reg.number = number
+  return one
+}
+
+fn pushImmediate(s: &mut Assembler, value: i64, bytes: usize) -> Result<bool, AllocError> {
+  var rest = @cast<u64>(value)
+  for (var i: usize = 0; i < bytes; i++) {
+    try s.out.push(@cast<u8>(rest & 255))
+    rest = rest >> 8
+  }
+  return .Ok(true)
+}
+
+// Whether `value` can be the immediate of an operation on `size` bytes: written signed or unsigned
+// for the narrow ones, and sign-extended from 32 bits for the widest.
+fn fitsSize(value: i64, size: u8) -> bool {
+  if (size == 8) { return fitsWord(value) }
+  const bits = @cast<i64>(size) * 8
+  return value >= 0 - (1i64 << (bits - 1)) && value < (1i64 << bits)
+}
+
+struct Sized<'a> {
+  value: &'a [u8],
+  /// The size that a suffix gave, or zero.
+  size: u8,
+}
+
+fn suffixSize(ch: u8) -> u8 { return ch == 'b' ? 1u8 : (ch == 'w' ? 2u8 : (ch == 'l' ? 4u8 : (ch == 'q' ? 8u8 : 0u8))) }
+
+// Looks up a mnemonic that may end with the size of its operands.
+fn findSized<'a>(table: &'a [u8], name: &[u8]) -> Option<Sized<'a>> {
+  if let .Some(value) = find(table, name) { return .Some(Sized { .value = value, .size = 0 }) }
+  if (name.len < 2 || suffixSize(name[name.len - 1]) == 0) { return .None }
+  if let .Some(value) = find(table, name[..name.len - 1]) { return .Some(Sized { .value = value, .size = suffixSize(name[name.len - 1]) }) }
+  return .None
+}
+
+// The size of an operation on `ops`, from its suffix or its last general register, or zero when they
+// disagree or neither says.
+fn sizeOf(suffix: u8, ops: &[Operand]) -> u8 {
+  var size = suffix
+  for (var i: usize = 0; i < ops.len; i++) {
+    if (!ops[i].isGeneral()) { continue }
+    if (size != 0 && size != ops[i].reg.size) { return 0 }
+    size = ops[i].reg.size
+  }
+  return size
+}
+
+fn isWideOf(size: u8) -> u8 { return size == 1 ? 0u8 : 1u8 }
+
+// An instruction with its register in the low bits of the opcode.
+fn withRegister(s: &mut Assembler, op: Opcode, one: &Operand) -> Result<bool, AllocError> {
+  if (op.prefix != 0) { try s.out.push(op.prefix) }
+  const rex: u8 = (op.isWide ? 8u8 : 0u8) | (one.reg.number >= 8 ? 1u8 : 0u8)
+  if (rex != 0 || isLowByte(one)) { try s.out.push(0x40 | rex) }
+  if (op.map != 0) { try s.out.push(0x0f) }
+  return s.out.push(op.code)
+}
+
+fn pushOrPop(s: &mut Assembler, isPop: bool, size: u8, one: &Operand) -> Result<bool, AllocError> {
+  // A 64-bit operand is the default and needs no prefix.
+  const width: u8 = size == 2 ? 2 : 4
+  if (one.isGeneral()) {
+    if (one.reg.size != size) { return .Ok(false) }
+    return withRegister(s, plainCode((isPop ? 0x58u8 : 0x50u8) | (one.reg.number & 7), width), one)
+  }
+  if (one.shape == Shape.Memory) {
+    return emit(s, plainCode(isPop ? 0x8fu8 : 0xffu8, width), &digitOperand(isPop ? 0u8 : 6u8), one, 0)
+  }
+  if (isPop || one.shape != Shape.Immediate || !fitsWord(one.value) || size != 8) { return .Ok(false) }
+  try s.out.push(fitsByte(one.value) ? 0x6au8 : 0x68u8)
+  return pushImmediate(s, one.value, fitsByte(one.value) ? 1 : 4)
+}
+
+fn move (s: &mut Assembler, suffix: u8, isAbsolute: bool, from: &Operand, to: &Operand) -> Result<bool, AllocError> {
+  if (from.shape == Shape.Register && from.reg.class == Class.Segment) {
+    if (!to.isPlace() || (to.isGeneral() && to.reg.size == 1)) { return .Ok(false) }
+    return emit(s, plainCode(0x8c, to.isGeneral() ? to.reg.size : 4u8), from, to, 0)
+  }
+  if (to.shape == Shape.Register && to.reg.class == Class.Segment) {
+    if (!from.isPlace() || (from.isGeneral() && from.reg.size == 1)) { return .Ok(false) }
+    return emit(s, plainCode(0x8e, 4), to, from, 0)
+  }
+  var size = suffix
+  if (from.isGeneral()) {
+    if (size != 0 && size != from.reg.size) { return .Ok(false) }
+    size = from.reg.size
+  }
+  if (to.isGeneral()) {
+    if (size != 0 && size != to.reg.size) { return .Ok(false) }
+    size = to.reg.size
+  }
+  if (size == 0) { return .Ok(false) }
+  if (from.shape == Shape.Immediate) {
+    if (to.isGeneral() && (size != 8 || isAbsolute || !fitsWord(from.value))) {
+      if (size != 8 && !fitsSize(from.value, size)) { return .Ok(false) }
+      if (to.reg.class == Class.High) {
+        try s.out.push(0xb0 | to.reg.number)
+      } else {
+        try withRegister(s, plainCode((size == 1 ? 0xb0u8 : 0xb8u8) | (to.reg.number & 7), size), to)
+      }
+      return pushImmediate(s, from.value, @cast<usize>(size))
+    }
+    const bytes: usize = size == 8 ? 4 : @cast<usize>(size)
+    if (!to.isPlace() || !fitsSize(from.value, size) || !(try emit(s, plainCode(0xc6 + isWideOf(size), size), &digitOperand(0), to, bytes))) { return .Ok(false) }
+    return pushImmediate(s, from.value, bytes)
+  }
+  if (from.isGeneral() && to.isPlace()) { return emit(s, plainCode(0x88 + isWideOf(size), size), from, to, 0) }
+  if (to.isGeneral() && from.isPlace()) { return emit(s, plainCode(0x8a + isWideOf(size), size), to, from, 0) }
+  return .Ok(false)
+}
+
+// The integer instructions, `.None` for a mnemonic that is not one.
+fn integer(s: &mut Assembler, name: &[u8], ops: &[Operand]) -> Result<Option<bool>, AllocError> {
+  const last = &ops[ops.len - 1]
+  if let .Some(found) = findSized(ARITHMETIC, name) {
+    if (ops.len != 2) { return .Ok(.Some(false)) }
+    const code = @cast<u8>(hexOf(found.value))
+    const size = sizeOf(found.size, ops)
+    if (size == 0) { return .Ok(.Some(false)) }
+    if (ops[0].shape == Shape.Immediate) {
+      if (!last.isPlace() || !fitsSize(ops[0].value, size)) { return .Ok(.Some(false)) }
+      const isShort = size == 1 || fitsByte(ops[0].value)
+      const bytes: usize = isShort ? 1 : (size == 2 ? 2 : 4)
+      if (!(try emit(s, plainCode(size == 1 ? 0x80 : (isShort ? 0x83 : 0x81), size), &digitOperand(code), last, bytes))) { return .Ok(.Some(false)) }
+      return .Ok(.Some(try pushImmediate(s, ops[0].value, bytes)))
+    }
+    if (ops[0].isGeneral() && last.isPlace()) {
+      return .Ok(.Some(try emit(s, plainCode(code * 8 + isWideOf(size), size), &ops[0], last, 0)))
+    }
+    if (last.isGeneral() && ops[0].isPlace()) {
+      return .Ok(.Some(try emit(s, plainCode(code * 8 + 2 + isWideOf(size), size), last, &ops[0], 0)))
+    }
+    return .Ok(.Some(false))
+  }
+  if let .Some(found) = findSized("mov=0 movabs=1", name) {
+    if (ops.len != 2) { return .Ok(.Some(false)) }
+    return .Ok(.Some(try move (s, found.size, found.value[0] == '1', &ops[0], last)))
+  }
+  if let .Some(found) = findSized("test=0", name) {
+    const size = sizeOf(found.size, ops)
+    if (ops.len != 2 || size == 0) { return .Ok(.Some(false)) }
+    if (ops[0].shape == Shape.Immediate) {
+      const bytes: usize = size == 8 ? 4 : @cast<usize>(size)
+      if (!last.isPlace() || !fitsSize(ops[0].value, size) || !(try emit(s, plainCode(0xf6 + isWideOf(size), size), &digitOperand(0), last, bytes))) { return .Ok(.Some(false)) }
+      return .Ok(.Some(try pushImmediate(s, ops[0].value, bytes)))
+    }
+    const isSwapped = !ops[0].isGeneral()
+    const reg = isSwapped ? last : &ops[0]
+    const rm = isSwapped ? &ops[0] : last
+    if (!reg.isGeneral() || !rm.isPlace()) { return .Ok(.Some(false)) }
+    return .Ok(.Some(try emit(s, plainCode(0x84 + isWideOf(size), size), reg, rm, 0)))
+  }
+  if let .Some(found) = findSized(EXCHANGES, name) {
+    const size = sizeOf(found.size, ops)
+    if (ops.len != 2 || size == 0) { return .Ok(.Some(false)) }
+    const isSwapped = found.value.len == 2 && !ops[0].isGeneral()
+    const reg = isSwapped ? last : &ops[0]
+    const rm = isSwapped ? &ops[0] : last
+    if (!reg.isGeneral() || !rm.isPlace()) { return .Ok(.Some(false)) }
+    var op = plainCode(@cast<u8>(hexOf(found.value) & 255) + isWideOf(size), size)
+    op.map = found.value.len == 4 ? 1u8 : 0u8
+    return .Ok(.Some(try emit(s, op, reg, rm, 0)))
+  }
+  if let .Some(found) = findSized(SHIFTS, name) {
+    // A lone operand is shifted by one.
+    const size = sizeOf(found.size, ops[ops.len - 1..ops.len])
+    if (ops.len > 2 || !last.isPlace() || size == 0) { return .Ok(.Some(false)) }
+    const digit = digitOperand(@cast<u8>(hexOf(found.value)))
+    if (ops.len == 1 || (ops[0].shape == Shape.Immediate && ops[0].value == 1)) {
+      return .Ok(.Some(try emit(s, plainCode(0xd0 + isWideOf(size), size), &digit, last, 0)))
+    }
+    if (ops[0].isRegister(1, 1)) {
+      return .Ok(.Some(try emit(s, plainCode(0xd2 + isWideOf(size), size), &digit, last, 0)))
+    }
+    if (ops[0].shape != Shape.Immediate || !fitsSize(ops[0].value, 1) || !(try emit(s, plainCode(0xc0 + isWideOf(size), size), &digit, last, 1))) { return .Ok(.Some(false)) }
+    return .Ok(.Some(try pushImmediate(s, ops[0].value, 1)))
+  }
+  if let .Some(found) = findSized("shld=a4 shrd=ac", name) {
+    const size = ops.len == 3 ? sizeOf(found.size, ops[1..3]) : 0u8
+    if (size < 2 || !ops[1].isGeneral() || !last.isPlace()) { return .Ok(.Some(false)) }
+    var op = plainCode(@cast<u8>(hexOf(found.value)), size)
+    op.map = 1
+    if (ops[0].isRegister(1, 1)) {
+      op.code++
+      return .Ok(.Some(try emit(s, op, &ops[1], last, 0)))
+    }
+    if (ops[0].shape != Shape.Immediate || !(try emit(s, op, &ops[1], last, 1))) { return .Ok(.Some(false)) }
+    return .Ok(.Some(try pushImmediate(s, ops[0].value, 1)))
+  }
+  if let .Some(found) = findSized(UNARY, name) {
+    if (ops.len == 1) {
+      const size = sizeOf(found.size, ops)
+      if (size == 0 || !last.isPlace()) { return .Ok(.Some(false)) }
+      const code = @cast<u8>(hexOf(found.value[..2]))
+      return .Ok(.Some(try emit(s, plainCode(code + isWideOf(size), size), &digitOperand(@cast<u8>(digitOf(found.value[2]))), last, 0)))
+    }
+  }
+  if let .Some(found) = findSized(SCANS, name) {
+    const size = sizeOf(found.size, ops)
+    if (!last.isGeneral() || size < 2) { return .Ok(.Some(false)) }
+    if (ops[0].shape == Shape.Immediate && same(found.value, "01af")) {
+      if (ops.len > 3 || !ops[ops.len - 2].isPlace() && ops.len == 3 || !fitsSize(ops[0].value, size)) { return .Ok(.Some(false)) }
+      const isShort = fitsByte(ops[0].value)
+      const bytes: usize = isShort ? 1 : (size == 2 ? 2 : 4)
+      const source = ops.len == 3 ? &ops[1] : last
+      if (!(try emit(s, plainCode(isShort ? 0x6b : 0x69, size), last, source, bytes))) { return .Ok(.Some(false)) }
+      return .Ok(.Some(try pushImmediate(s, ops[0].value, bytes)))
+    }
+    if (ops.len != 2 || !ops[0].isPlace()) { return .Ok(.Some(false)) }
+    const op = tableCode(found.value, size == 8)
+    if (size == 2) { try s.out.push(0x66) }
+    return .Ok(.Some(try emit(s, op, last, &ops[0], 0)))
+  }
+  if let .Some(found) = findSized(BIT_TESTS, name) {
+    const size = sizeOf(found.size, ops)
+    if (ops.len != 2 || size < 2 || !last.isPlace()) { return .Ok(.Some(false)) }
+    const digit = @cast<u8>(hexOf(found.value))
+    var op = plainCode(0xba, size)
+    op.map = 1
+    if (ops[0].shape == Shape.Immediate) {
+      if (!(try emit(s, op, &digitOperand(digit), last, 1))) { return .Ok(.Some(false)) }
+      return .Ok(.Some(try pushImmediate(s, ops[0].value, 1)))
+    }
+    op.code = 0x83 + digit * 8
+    return .Ok(.Some(ops[0].isGeneral() && try emit(s, op, &ops[0], last, 0)))
+  }
+  if let .Some(found) = findSized(EXTENSIONS, name) {
+    const from = found.value[2] - '0'
+    const size = sizeOf(found.size, ops[1..ops.len])
+    if (ops.len != 2 || !last.isGeneral() || size <= from || !ops[0].isPlace() || (ops[0].isGeneral() && ops[0].reg.size != from)) { return .Ok(.Some(false)) }
+    var op = plainCode(@cast<u8>(hexOf(found.value[..2])), size)
+    op.map = 1
+    return .Ok(.Some(try emit(s, op, last, &ops[0], 0)))
+  }
+  if (same(name, "movslq") || same(name, "movsxd") || same(name, "movsl")) {
+    if (ops.len != 2 || !last.isGeneral() || last.reg.size != 8 || !ops[0].isPlace() || (ops[0].isGeneral() && ops[0].reg.size != 4)) { return .Ok(.Some(false)) }
+    return .Ok(.Some(try emit(s, plainCode(0x63, 8), last, &ops[0], 0)))
+  }
+  if (same(name, "movzx") || same(name, "movsx")) {
+    if (ops.len != 2 || !ops[0].isGeneral() || !last.isGeneral() || ops[0].reg.size > 2 || last.reg.size <= ops[0].reg.size) { return .Ok(.Some(false)) }
+    var op = plainCode((name[3] == 'z' ? 0xb6u8 : 0xbeu8) + isWideOf(ops[0].reg.size), last.reg.size)
+    op.map = 1
+    return .Ok(.Some(try emit(s, op, last, &ops[0], 0)))
+  }
+  if let .Some(found) = findSized("lea=0", name) {
+    const size = sizeOf(found.size, ops)
+    if (ops.len != 2 || !last.isGeneral() || size < 2 || ops[0].shape != Shape.Memory) { return .Ok(.Some(false)) }
+    return .Ok(.Some(try emit(s, plainCode(0x8d, size), last, &ops[0], 0)))
+  }
+  if let .Some(found) = findSized("nop=0", name) {
+    const size = sizeOf(found.size, ops)
+    if (ops.len != 1 || !last.isPlace() || size < 2) { return .Ok(.Some(false)) }
+    var op = plainCode(0x1f, size)
+    op.map = 1
+    return .Ok(.Some(try emit(s, op, &digitOperand(0), last, 0)))
+  }
+  if let .Some(found) = findSized("push=0 pop=1", name) {
+    if (ops.len != 1 || found.size == 4 || found.size == 1) { return .Ok(.Some(false)) }
+    if (last.shape == Shape.Register && last.reg.class == Class.Segment && last.reg.number >= 4 && found.size != 2) {
+      // `%fs` and `%gs`, the only ones that 64-bit code can push.
+      try s.out.push(0x0f)
+      return .Ok(.Some(try s.out.push(0xa0 + (last.reg.number - 4) * 8 + (found.value[0] - '0'))))
+    }
+    return .Ok(.Some(try pushOrPop(s, found.value[0] == '1', found.size == 0 ? 8u8 : found.size, last)))
+  }
+  if let .Some(found) = findSized("bswap=0", name) {
+    if (ops.len != 1 || !last.isGeneral() || last.reg.size < 4) { return .Ok(.Some(false)) }
+    var op = plainCode(0xc8 | (last.reg.number & 7), last.reg.size)
+    op.map = 1
+    return .Ok(.Some(try withRegister(s, op, last)))
+  }
+  if let .Some(found) = findSized(REGISTER_ONLY, name) {
+    const size = sizeOf(found.size, ops)
+    if (ops.len != 1 || !last.isGeneral() || size < 2) { return .Ok(.Some(false)) }
+    if (size == 2) { try s.out.push(0x66) }
+    return .Ok(.Some(try emit(s, tableCode(found.value, size == 8), &digitOperand(found.value[4] - '0'), last, 0)))
+  }
+  if (name.len > 3 && same(name[..3], "set")) {
+    const code = find(CONDITIONS, name[3..name.len])
+    if let .Some(condition) = code {
+      if (ops.len != 1 || !last.isPlace() || (last.isGeneral() && last.reg.size != 1)) { return .Ok(.Some(false)) }
+      const op = Opcode {
+        .prefix = 0, .map = 1, .code = 0x90 + @cast<u8>(hexOf(condition)), .isWide = false
+      }
+      return .Ok(.Some(try emit(s, op, &digitOperand(0), last, 0)))
+    }
+  }
+  if (name.len > 4 && same(name[..4], "cmov")) {
+    if let .Some(condition) = findSized(CONDITIONS, name[4..name.len]) {
+      const size = sizeOf(condition.size, ops)
+      if (ops.len != 2 || !last.isGeneral() || !ops[0].isPlace() || size < 2) { return .Ok(.Some(false)) }
+      var op = plainCode(0x40 + @cast<u8>(hexOf(condition.value)), size)
+      op.map = 1
+      return .Ok(.Some(try emit(s, op, last, &ops[0], 0)))
+    }
+  }
+  return .Ok(.None)
+}
+
+// `call`, `jmp`, the conditional jumps and the loops, `.None` for anything else.
+fn jump<'a>(s: &mut Assembler<'a>, name: &[u8], ops: &[Operand<'a>]) -> Result<Option<bool>, AllocError> {
+  const isCall = same(name, "call") || same(name, "callq")
+  const isJump = same(name, "jmp") || same(name, "jmpq")
+  const one = &ops[0]
+  if (isCall || isJump) {
+    if (one.isIndirect) {
+      if (!one.isPlace() || (one.isGeneral() && one.reg.size != 8)) { return .Ok(.Some(false)) }
+      return .Ok(.Some(try emit(s, plainCode(0xff, 4), &digitOperand(isCall ? 2u8 : 4u8), one, 0)))
+    }
+    if (one.shape != Shape.Symbol) { return .Ok(.Some(false)) }
+    try s.out.push(isCall ? 0xe8u8 : 0xe9u8)
+  } else if let .Some(code) = find("loop=e2 loope=e1 loopz=e1 loopne=e0 loopnz=e0 jrcxz=e3", name) {
+    if (one.shape != Shape.Symbol) { return .Ok(.Some(false)) }
+    try pushHex(s.out, code)
+    try s.uses.push(LabelUse { .name = one.name, .at = s.out.len(), .isShort = true })
+    return .Ok(.Some(try pushImmediate(s, 0, 1)))
+  } else if (name.len > 1 && name[0] == 'j') {
+    if let .Some(condition) = find(CONDITIONS, name[1..name.len]) {
+      if (one.shape != Shape.Symbol) { return .Ok(.Some(false)) }
+      try s.out.push(0x0f)
+      try s.out.push(0x80 + @cast<u8>(hexOf(condition)))
+    } else {
+      return .Ok(.None)
+    }
+  } else {
+    return .Ok(.None)
+  }
+  try s.uses.push(LabelUse { .name = one.name, .at = s.out.len(), .isShort = false })
+  return .Ok(.Some(try pushImmediate(s, 0, 4)))
+}
+
+// The x87 instructions and the ones that only take memory.
+fn special(s: &mut Assembler, name: &[u8], ops: &[Operand]) -> Result<Option<bool>, AllocError> {
+  const one = &ops[0]
+  if (ops.len == 1 && one.shape == Shape.Memory) {
+    if let .Some(value) = find(MEMORY_ONLY, name) {
+      var at: usize = 0
+      var op = Opcode { .prefix = 0, .map = 0, .code = 0, .isWide = false }
+      if (same(value[..2], "9b") || same(value[..2], "66")) {
+        op.prefix = @cast<u8>(hexOf(value[..2]))
+        at = 2
+      } else if (same(value[..2], "48")) {
+        op.isWide = true
+        at = 2
+      }
+      if (same(value[at..at + 2], "0f")) {
+        op.map = 1
+        at += 2
+      }
+      op.code = @cast<u8>(hexOf(value[at..at + 2]))
+      return .Ok(.Some(try emit(s, op, &digitOperand(@cast<u8>(digitOf(value[at + 2]))), one, 0)))
+    }
+  }
+  if ((same(name, "fnstsw") || same(name, "fstsw")) && ops.len == 1) {
+    if (!one.isRegister(0, 2)) { return .Ok(.Some(false)) }
+    return .Ok(.Some(try pushHex(s.out, name[1] == 'n' ? "dfe0" : "9bdfe0")))
+  }
+  if (one.isStack()) {
+    const isTo = ops.len == 2 && one.reg.number == 0 && ops[1].isStack() && ops[1].reg.number != 0
+    const popped = find(STACK, name)
+    const isPopping = ops.len == 2 && !(Type.isVariant(&popped, .Some))
+    const found = isTo || isPopping ? find(STACK_TO, name) : popped
+    if let .Some(value) = found {
+      if (ops.len > 2 || (ops.len == 2 && (!ops[1].isStack() || (!isTo && !isPopping && ops[1].reg.number != 0) || (isPopping && one.reg.number != 0)))) { return .Ok(.Some(false)) }
+      const code = @cast<u8>(hexOf(value)) + (isTo || isPopping ? ops[1].reg.number : one.reg.number)
+      try pushHex(s.out, value[..2])
+      return .Ok(.Some(try s.out.push(code)))
+    }
+    if (ops.len == 1) {
+      if let .Some(value) = find(STACK_TO, name) {
+        try pushHex(s.out, value[..2])
+        return .Ok(.Some(try s.out.push(@cast<u8>(hexOf(value)) + one.reg.number)))
+      }
+    }
+    return .Ok(.Some(false))
+  }
+  if (same(name, "int") && ops.len == 1 && one.shape == Shape.Immediate && fitsSize(one.value, 1)) {
+    try s.out.push(0xcd)
+    return .Ok(.Some(try pushImmediate(s, one.value, 1)))
+  }
+  if let .Some(found) = findSized("in=e4 out=e6", name) {
+    if (ops.len != 2) { return .Ok(.Some(false)) }
+    const isIn = found.value[1] == '4'
+    const port = isIn ? one : &ops[1]
+    const data = isIn ? &ops[1] : one
+    if (!data.isGeneral() || !data.isRegister(0, data.reg.size) || data.reg.size > 4 || (found.size != 0 && found.size != data.reg.size)) { return .Ok(.Some(false)) }
+    if (data.reg.size == 2) { try s.out.push(0x66) }
+    const code = @cast<u8>(hexOf(found.value)) + isWideOf(data.reg.size)
+    if (port.isRegister(2, 2)) { return .Ok(.Some(try s.out.push(code + 8))) }
+    if (port.shape != Shape.Immediate || !fitsSize(port.value, 1)) { return .Ok(.Some(false)) }
+    try s.out.push(code)
+    return .Ok(.Some(try pushImmediate(s, port.value, 1)))
+  }
+  return .Ok(.None)
+}
+
+struct Fused { code: u8, isWide: bool }
+
+// `fmadd132sd` and its relatives.
+fn fusedCode(name: &[u8]) -> Option<Fused> {
+  if (name.len < 10) { return .None }
+  const kind = name[name.len - 5..name.len]
+  const order: u8 = same(kind[..3], "132") ? 0 : (same(kind[..3], "213") ? 0x10 : (same(kind[..3], "231") ? 0x20 : 1))
+  const isScalar = kind[3] == 's'
+  if (order == 1 || (kind[3] != 's' && kind[3] != 'p') || (kind[4] != 's' && kind[4] != 'd')) { return .None }
+  if let .Some(code) = find("fmadd=98 fmsub=9a fnmadd=9c fnmsub=9e fmaddsub=96 fmsubadd=97", name[..name.len - 5]) {
+    const base = @cast<u8>(hexOf(code))
+    if (isScalar && base < 0x98) { return .None }
+    return .Some(Fused { .code = base + order + (isScalar ? 1u8 : 0u8), .isWide = kind[4] == 'd' })
+  }
+  return .None
+}
+
+// The instructions on vector registers, the conversions between those and general ones, and BMI.
+fn vector(s: &mut Assembler, whole: &[u8], ops: &[Operand]) -> Result<bool, AllocError> {
+  const last = &ops[ops.len - 1]
+  const hasImmediate = ops[0].shape == Shape.Immediate
+  const sources = hasImmediate ? ops[1..ops.len] : ops
+  const bytes: usize = hasImmediate ? 1 : 0
+  if (sources.len == 0 || (hasImmediate && !fitsSize(ops[0].value, 1))) { return .Ok(false) }
+  if let .Some(found) = findSized(BMI, whole) {
+    const size = sizeOf(found.size, sources)
+    const isControlFirst = hasFlag(found.value, 'c')
+    if (!last.isGeneral() || size < 4 || hasImmediate != hasFlag(found.value, 'i')) { return .Ok(false) }
+    const op = tableCode(found.value, size == 8)
+    if (hasFlag(found.value, 'd')) {
+      if (sources.len != 2 || !sources[0].isPlace()) { return .Ok(false) }
+      return emitVex(s, op, false, &digitOperand(found.value[5] - '0'), last.reg.number, &sources[0], 0)
+    }
+    if (sources.len != (hasImmediate ? 2usize : 3usize)) { return .Ok(false) }
+    const rm = isControlFirst ? &sources[1] : &sources[0]
+    const middle = isControlFirst ? &sources[0] : &sources[1]
+    if (!rm.isPlace() || (!hasImmediate && !middle.isGeneral()) || !(try emitVex(s, op, false, last, hasImmediate ? 0u8 : middle.reg.number, rm, bytes))) { return .Ok(false) }
+    return pushImmediate(s, ops[0].value, bytes)
+  }
+  const isAvx = whole[0] == 'v'
+  const name = isAvx ? whole[1..whole.len] : whole
+  const isLong = last.isVector() && last.reg.size == 32 || sources[0].isVector() && sources[0].reg.size == 32
+  if (isLong && !isAvx) { return .Ok(false) }
+  // Shifts by a constant put the operation where the register would be.
+  if (hasImmediate) {
+    if let .Some(value) = find(VECTOR_SHIFTS, name) {
+      if (sources.len != (isAvx ? 2usize : 1usize) || !sources[0].isVector() || !last.isVector()) { return .Ok(false) }
+      const op = Opcode {
+        .prefix = 0x66, .map = 1, .code = @cast<u8>(hexOf(value[..2])), .isWide = false
+      }
+      const digit = digitOperand(value[2] - '0')
+      if (isAvx) { try emitVex(s, op, isLong, &digit, last.reg.number, &sources[0], 1) } else { try emit(s, op, &digit, last, 1) }
+      return pushImmediate(s, ops[0].value, 1)
+    }
+  }
+  var value: &[u8] = ""
+  var reg = last
+  var rm = &sources[0]
+  var isWide = false
+  var isFused = false
+  if (last.isVector() && !sources[0].isGeneral()) {
+    if let .Some(found) = find(VECTOR, name) { value = found } else if let .Some(found) = fusedCode(name) {
+      const op = Opcode { .prefix = 0x66, .map = 2, .code = found.code, .isWide = found.isWide }
+      if (!isAvx || sources.len != 3 || hasImmediate || !sources[1].isVector()) { return .Ok(false) }
+      return emitVex(s, op, isLong, last, sources[1].reg.number, rm, 0)
+    }
+    if (rm.shape == Shape.Memory && value.len == 0) {
+      if let .Some(found) = findSized(TO_VECTOR, name) {
+        value = found.value
+        isWide = found.size == 8 || same(name, "pinsrq")
+      }
+    }
+  } else if (last.shape == Shape.Memory || (last.isGeneral() && sources[0].isVector())) {
+    if (last.isGeneral()) {
+      if let .Some(found) = findSized(FROM_VECTOR, name) {
+        if (found.size != 0 && found.size != last.reg.size) { return .Ok(false) }
+        value = found.value
+      }
+    } else if let .Some(found) = find(VECTOR_STORES, name) {
+      value = found
+    }
+    if (value.len != 0 && last.isGeneral()) {
+      isWide = last.reg.size == 8 && value[2] == '2'
+    } else if (value.len != 0) {
+      reg = rm
+      rm = last
+    } else if let .Some(found) = find(STORE_VECTOR, name) {
+      value = found
+      reg = &sources[0]
+      rm = last
+      isWide = last.isGeneral() ? last.reg.size == 8 : same(name, "pextrq")
+    }
+  } else if (last.isVector() && sources[0].isGeneral()) {
+    if let .Some(found) = findSized(TO_VECTOR, name) {
+      value = found.value
+      if (found.size != 0 && found.size != sources[0].reg.size) { return .Ok(false) }
+      isWide = sources[0].reg.size == 8
+    }
+  } else if (last.isGeneral()) {
+    if let .Some(found) = findSized(FROM_VECTOR, name) {
+      value = found.value
+      isWide = last.reg.size == 8
+    }
+  }
+  if (value.len == 0 || hasFlag(value, 'i') != hasImmediate || (hasFlag(value, 'v') && !isAvx)) { return .Ok(false) }
+  if (!(reg.isVector() || reg.isGeneral()) || !(rm.isVector() || rm.isPlace())) { return .Ok(false) }
+  var op = tableCode(value, isWide)
+  if (isAvx) {
+    op.isWide = isWide || hasFlag(value, 'w')
+    const isTriple = sources.len == 3
+    // Moving part of a vector between registers takes the rest from another one.
+    const isScalarMove = (same(name, "movss") || same(name, "movsd")) && isTriple && rm.isVector() && last.isVector()
+    if (isTriple != (hasFlag(value, 'n') || isScalarMove) || (isTriple && !sources[1].isVector()) || sources.len > 3) { return .Ok(false) }
+    try emitVex(s, op, isLong, reg, isTriple ? sources[1].reg.number : 0u8, rm, bytes)
+  } else {
+    if (sources.len != 2 || !(try emit(s, op, reg, rm, bytes))) { return .Ok(false) }
+  }
+  return pushImmediate(s, ops[0].value, bytes)
+}
+
+fn crc(s: &mut Assembler, name: &[u8], ops: &[Operand]) -> Result<bool, AllocError> {
+  if (ops.len != 2 || !ops[0].isPlace() || !ops[1].isGeneral() || ops[1].reg.size < 4) { return .Ok(false) }
+  const size = sizeOf(suffixSize(name[name.len - 1]), ops[..1])
+  if (size == 0) { return .Ok(false) }
+  if (size == 2) { try s.out.push(0x66) }
+  const op = Opcode {
+    .prefix = 0xf2, .map = 2, .code = 0xf0 + isWideOf(size), .isWide = size == 8 || ops[1].reg.size == 8
+  }
+  return emit(s, op, &ops[1], &ops[0], 0)
+}
+
+// `.p2align`, `.byte` and the like.
+fn directive(s: &mut Assembler, name: &[u8], rest: &[u8]) -> Result<bool, AllocError> {
+  const isPower = same(name, ".p2align")
+  if (isPower || same(name, ".align") || same(name, ".balign")) {
+    var end: usize = 0
+    while (end < rest.len && rest[end] != ',') { end++ }
+    if let .Some(value) = wholeNumber(trim(rest[..end])) {
+      if (value < 0 || value > 4096 || (isPower && value > 12)) { return .Ok(false) }
+      // A function starts at a multiple of 16.
+      const wanted: usize = isPower ? 1usize << @cast<usize>(value) : @cast<usize>(value)
+      const boundary: usize = wanted > 16 ? 16 : wanted
+      const length = s.out.len()
+      if (boundary > 1) { try enc.nopPad(s.out, (boundary - length % boundary) % boundary) }
+      return .Ok(true)
+    }
+    return .Ok(false)
+  }
+  if let .Some(size) = find(".byte=1 .value=2 .word=2 .short=2 .2byte=2 .hword=2 .long=4 .int=4 .4byte=4 .quad=8 .8byte=8", name) {
+    var from: usize = 0
+    for (var i: usize = 0; i <= rest.len; i++) {
+      if (i < rest.len && rest[i] != ',') { continue }
+      if let .Some(value) = wholeNumber(trim(rest[from..i])) { try pushImmediate(s, value, @cast<usize>(size[0] - '0')) } else { return .Ok(false) }
+      from = i + 1
+    }
+    return .Ok(true)
+  }
+  return .Ok(name.len > 5 && same(name[..5], ".cfi_"))
+}
+
+// One statement, false when it is not one this assembler knows.
+fn statement<'a>(s: &mut Assembler<'a>, whole: &'a [u8]) -> Result<bool, AllocError> {
+  var text = trim(whole)
+  while (text.len > 0) {
+    var end: usize = 0
+    while (end < text.len && !isSpace(text[end]) && text[end] != ':') { end++ }
+    var next = end
+    while (next < text.len && isSpace(text[next])) { next++ }
+    if (next >= text.len || text[next] != ':' || !isSymbol(text[..end])) { break }
+    try s.labels.push(Label { .name = text[..end], .offset = s.out.len() })
+    text = trim(text[next + 1..text.len])
+  }
+  if (text.len == 0) { return .Ok(true) }
+  var end: usize = 0
+  while (end < text.len && !isSpace(text[end])) { end++ }
+  const name = text[..end]
+  const rest = trim(text[end..text.len])
+  if (name[0] == '.') { return directive(s, name, rest) }
+  if let .Some(code) = find(PREFIXES, name) {
+    try pushHex(s.out, code)
+    return statement(s, rest)
+  }
+  if (rest.len == 0) {
+    if let .Some(code) = find(PLAIN, name) { return pushHex(s.out, code) }
+    return .Ok(false)
+  }
+  var ops: [4]Operand = { emptyOperand(text), emptyOperand(text), emptyOperand(text), emptyOperand(text) }
+  var count: usize = 0
+  var depth: usize = 0
+  var from: usize = 0
+  for (var i: usize = 0; i <= rest.len; i++) {
+    if (i < rest.len) {
+      if (rest[i] == '(') { depth++ }
+      if (rest[i] == ')' && depth > 0) { depth-- }
+      if (rest[i] != ',' || depth > 0) { continue }
+    }
+    if (count == 4 || !parseOperand(rest[from..i], &mut ops[count])) { return .Ok(false) }
+    count++
+    from = i + 1
+  }
+  const given = ops[..count]
+  if let .Some(done) = try jump(s, name, given) { return .Ok(done) }
+  // What is left takes a symbol only as an address relative to the instruction.
+  for (var i: usize = 0; i < given.len; i++) {
+    if (given[i].shape == Shape.Symbol || given[i].isIndirect) { return .Ok(false) }
+  }
+  var isVector = false
+  for (var i: usize = 0; i < given.len; i++) { isVector = isVector || given[i].isVector() }
+  if (!isVector) {
+    if let .Some(done) = try special(s, name, given) { return .Ok(done) }
+    if let .Some(done) = try integer(s, name, given) { return .Ok(done) }
+    if (name.len > 5 && same(name[..5], "crc32") || same(name, "crc32")) { return crc(s, name, given) }
+  }
+  return vector(s, name, given)
+}
+
+// Points every use of a label at it. A name without a label is a symbol of the program.
+fn resolveLabels(s: &mut Assembler) -> Result<Option<usize>, AllocError> {
+  for (var u: usize = 0; u < s.uses.len(); u++) {
+    const use = s.uses.asSlice()[u]
+    var target = ~0usize
+    const suffix = use.name[use.name.len - 1]
+    const isLocal = use.name.len > 1 && digitOf(use.name[0]) <= 9 && (suffix == 'b' || suffix == 'f')
+    const name = isLocal ? use.name[..use.name.len - 1] : use.name
+    for (var i: usize = 0; i < s.labels.len(); i++) {
+      const label = s.labels.asSlice()[i]
+      if (!same(label.name, name)) { continue }
+      // The nearest `1:` on the side that `1b` or `1f` asks for.
+      if (isLocal && suffix == 'b' && label.offset <= use.at) { target = label.offset }
+      if (target == ~0usize && (!isLocal || (suffix == 'f' && label.offset > use.at))) { target = label.offset }
+    }
+    if (use.isShort) {
+      const distance = @cast<i64>(target) - @cast<i64>(use.at) - 1
+      if (target == ~0usize || !fitsByte(distance)) { return .Ok(.Some(u)) }
+      s.out.asMutBytes()[use.at] = @cast<u8>(distance)
+    } else if (target != ~0usize) {
+      enc.patchRel32(s.out, use.at, target)
+    } else if (isLocal) {
+      return .Ok(.Some(u))
+    } else {
+      try s.relocs.push(AsmCallReloc {
+        .offset = use.at, .symbol = try ByteBuf.fromSlice(s.a, use.name), .addend = -4, .isCall = true
+      })
+    }
+  }
+  return .Ok(.None)
+}
+
+fn failure(a: AllocRef, text: &[u8]) -> Result<AsmError, AllocError> {
+  var detail = try ByteBuf.fromSlice(a, "inline assembly that needs --backend=llvm: ")
+  try detail.pushBytes(trim(text))
+  return .Ok(AsmError.Unsupported(UnsupportedAsm { .detail = detail }))
+}
+
+fn assembleText(a: AllocRef, out: &mut ByteBuf, relocs: &mut Vec<AsmCallReloc>, text: &[u8]) -> Result<Option<AsmError>, AllocError> {
+  var s = Assembler {
+    .a = a, .out = &mut *out, .relocs = &mut *relocs, .labels = Vec<Label>.new(a), .uses = Vec<LabelUse>.new(a)
+  }
+  var start: usize = 0
+  while (start < text.len) {
+    var end = start
+    while (end < text.len && text[end] != '\n' && text[end] != ';' && text[end] != '#') { end++ }
+    const line = text[start..end]
+    if (!(try statement(&mut s, line))) { return .Ok(.Some(try failure(a, line))) }
+    if (end < text.len && text[end] == '#') {
+      while (end < text.len && text[end] != '\n') { end++ }
+    }
+    start = end + 1
+  }
+  if let .Some(use) = try resolveLabels(&mut s) { return .Ok(.Some(try failure(a, s.uses.asSlice()[use].name))) }
+  return .Ok(.None)
+}
+
+fn assembleTemplate(a: AllocRef, code: &mut ByteBuf, relocs: &mut Vec<AsmCallReloc>, template: &[u8], bindings: &[OperandBinding]) -> Result<Option<AsmError>, AllocError> {
+  var text = ByteBuf.new(a)
+  if (!(try expand(&mut text, template, bindings))) { return .Ok(.Some(try failure(a, template))) }
+  return assembleText(a, code, relocs, text.asBytes())
+}
+
+/// Assembles an AT&T inline assembly `template` into `code`, with each `$N` replaced by its
+/// `bindings`. `AsmError.Unsupported` names the statement that is not supported.
+pub fn assemble(a: AllocRef, code: &mut ByteBuf, relocs: &mut Vec<AsmCallReloc>, template: &[u8], bindings: &[OperandBinding]) -> Result<bool, AsmError> {
+  match assembleTemplate(a, code, relocs, template, bindings) {
+    .Ok(problem) => {
+      if let .Some(error) = problem { return .Err(error) }
+      return .Ok(true)
+    },
+    .Err(e) => { return .Err(AsmError.Alloc(e)) },
+  }
 }
 
 test "backend.x86_asm register, constraint, and clobber parsing" {
@@ -808,8 +1636,8 @@ test "backend.x86_asm assemble instructions, placeholders, segments, and relocs"
   var out = ByteBuf.new(a)
   var relocs = Vec<AsmCallReloc>.new(a)
   var bindings: [2]OperandBinding = {
-    OperandBinding { .reg = enc.rax(), .isMemory = false },
-    OperandBinding { .reg = enc.rdi(), .isMemory = true },
+    OperandBinding.general(enc.rax()),
+    OperandBinding.memory(enc.rdi()),
   }
   const tmpl: str = "movq %fs:0, $0; addq $$0x10, $0; movq $0, $1\nleaq 8(%rdi,%rcx,4), %r8; syscall; call my_helper"
   _ = expectOk(assemble(a, &mut out, &mut relocs, tmpl, bindings[..]))
@@ -835,12 +1663,73 @@ test "backend.x86_asm assemble instructions, placeholders, segments, and relocs"
   expectTrue(relocs.asSlice()[0].symbol.eqStr("my_helper"))
 }
 
+test "backend.x86_asm encodes instructions of each form as GNU as does" {
+  const a = testAlloc()
+  // Jumps to labels are always long ones.
+  const rows: [35][2]str = {
+    { "lock ; cmpxchg %esi, (%rdi)", "f00fb137" },
+    { "xaddq %rax, 8(%r13)", "490fc14508" },
+    { "movb %sil, (,%rcx,8)", "408834cd00000000" },
+    { "movabsq $0x1122334455667788, %r9", "49b98877665544332211" },
+    { "movw $300, %fs:16(%r12,%rax,2)", "646641c74444102c01" },
+    { "imull $1000, (%rdi), %r8d", "446907e8030000" },
+    { "shldq %cl, %rdx, %r10", "490fa5d2" },
+    { "sarl %ebx", "d1fb" },
+    { "testb $1, %ah", "f6c401" },
+    { "movzbl (%rsi), %eax", "0fb606" },
+    { "movslq %ecx, %r11", "4c63d9" },
+    { "pushq $-1; popq %r15", "6aff415f" },
+    { "btsq $3, (%rdi)", "480fba2f03" },
+    { "bsr %rax, %rcx", "480fbdc8" },
+    { "setnbe %r8b", "410f97c0" },
+    { "xchg %r9, (%rax)", "4c8708" },
+    { "rep; stosq", "f348ab" },
+    { "inb %dx, %al", "ec" },
+    { "cpuid; rdtscp", "0fa20f01f9" },
+    { "fldcw -2(%rbp)", "d96dfe" },
+    { "fistpll (%rsp)", "df3c24" },
+    { "fxch %st(3)", "d9cb" },
+    { "fstp %st(1)", "ddd9" },
+    { "cvttsd2siq (%rdi), %rax", "f2480f2c07" },
+    { "movq %xmm9, %rdx", "664c0f7eca" },
+    { "pshufd $0x1b, %xmm1, %xmm10", "66440f70d11b" },
+    { "psrldq $4, %xmm3", "660f73db04" },
+    { "vaddpd (%rdi), %ymm9, %ymm1", "c5b5580f" },
+    { "vfmadd213sd %xmm1, %xmm2, %xmm11", "c462e9a9d9" },
+    { "andn %rax, %rcx, %rdx", "c4e2f0f2d0" },
+    { "crc32q %rsi, %rax", "f2480f38f1c6" },
+    { "aesenc %xmm1, %xmm2", "660f38dcd1" },
+    { "1: decl %eax; jnz 1b; jmp 2f; nop; 2: hlt", "ffc80f85f8ffffffe90100000090f4" },
+    { ".byte 0x0f, 1; .long 7", "0f0107000000" },
+    { "nopw 8(%rax,%rax,1)", "660f1f440008" },
+  }
+  for (var i: usize = 0; i < 35usize; i++) {
+    var out = ByteBuf.new(a)
+    var relocs = Vec<AsmCallReloc>.new(a)
+    var bindings: [1]OperandBinding = { OperandBinding.general(enc.rax()) }
+    var template = ByteBuf.new(a)
+    // `$` is special in a template.
+    for (var k: usize = 0; k < rows[i][0].len; k++) {
+      if (rows[i][0][k] == '$') { expectOk(template.push('$')) }
+      expectOk(template.push(rows[i][0][k]))
+    }
+    _ = expectOk(assemble(a, &mut out, &mut relocs, template.asBytes(), bindings[..0]))
+    var hex = ByteBuf.new(a)
+    for (var k: usize = 0; k < out.len(); k++) {
+      const byte = out.asBytes()[k]
+      expectOk(hex.push("0123456789abcdef"[@cast<usize>(byte >> 4)]))
+      expectOk(hex.push("0123456789abcdef"[@cast<usize>(byte & 15)]))
+    }
+    expectStrEqual(hex.asStr(), rows[i][1])
+  }
+}
+
 test "backend.x86_asm unsupported instruction error has zero leaks" {
   const a = testAlloc()
   var out = ByteBuf.new(a)
   var relocs = Vec<AsmCallReloc>.new(a)
   var bindings: [1]OperandBinding = {
-    OperandBinding { .reg = enc.rax(), .isMemory = false },
+    OperandBinding.general(enc.rax()),
   }
   const err = expectErr(assemble(a, &mut out, &mut relocs, "bogusop %rax", bindings[..]))
   match &err {

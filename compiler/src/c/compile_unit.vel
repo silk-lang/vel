@@ -113,6 +113,7 @@ import c.diag {
 import c.dwarf_emit as DwarfEmit
 import c.embed { EmbedPool, EmbedRun }
 import c.ident { IdentTable }
+import c.inline_asm { AsmCode }
 import c.loc as Loc
 import c.lower_data as LD
 import c.lower_data { CDataObject }
@@ -3511,6 +3512,7 @@ fn makeStubTypedBody(
     .typed = TypedUnit.make(a),
     .stmts = Vec<TypedStmt>.new(a),
     .stmtChildren = Vec<u32>.new(a),
+    .assemblies = Vec<AsmCode>.new(a),
     .localDecls = Vec<LocalDecl>.new(a),
     .vlaDimExprs = Vec<u32>.new(a),
     .paramVlaExprs = Vec<u32>.new(a),

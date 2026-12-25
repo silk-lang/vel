@@ -6669,6 +6669,161 @@ test "c.driver statement expressions, variable arrays, asm operands and record c
   }
 }
 
+test "c.driver inline assembly runs with its operands and clobbers in place" {
+  static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
+    var a = testAlloc()
+    var td = expectOk(tempDir())
+    var target = SemTarget.forId(TargetId.X8664UnknownLinuxGnu)
+    var path = expectOk(path_mod.join(a, td.path(), "main.c"))
+    var ways: [3][2]str = { { "--backend=direct", "-O0" }, { "--backend=direct", "-O2" }, { "--backend=llvm", "-O2" } }
+    _ = expectOk(fs.writeFile(
+      a,
+      path.asStr(),
+      "typedef unsigned long ul;\n"
+      "static long raw(long n, long a, long b, long c, long d, long e, long f) {\n"
+      "  long ret;\n"
+      "  register long r10 __asm__(\"r10\") = d;\n"
+      "  register long r8 __asm__(\"r8\") = e;\n"
+      "  register long r9 __asm__(\"r9\") = f;\n"
+      "  __asm__ volatile(\"syscall\" : \"=a\"(ret) : \"a\"(n), \"D\"(a), \"S\"(b), \"d\"(c), \"r\"(r10), \"r\"(r8), \"r\"(r9) : \"rcx\", \"r11\", \"memory\");\n"
+      "  return ret;\n"
+      "}\n"
+      "static int swapped(volatile int *p, int old, int new) {\n"
+      "  __asm__ volatile(\"lock ; cmpxchg %3, %1\" : \"=a\"(old), \"=m\"(*p) : \"a\"(old), \"r\"(new) : \"memory\");\n"
+      "  return old;\n"
+      "}\n"
+      "static int highest(ul x) { __asm__(\"bsr %1,%0\" : \"=r\"(x) : \"r\"(x)); return x; }\n"
+      "static ul thread(void) { ul t; __asm__(\"mov %%fs:0,%0\" : \"=r\"(t)); return t; }\n"
+      "static ul low(ul a, ul b, ul *high) { __asm__(\"mulq %3\" : \"=a\"(a), \"=d\"(*high) : \"%0\"(a), \"rm\"(b)); return a; }\n"
+      "static unsigned sum(const char *p, ul n) {\n"
+      "  unsigned s = 0;\n"
+      "  __asm__(\"1: movzbl (%1),%%eax; addl %%eax,%0; incq %1; decq %2; jne 1b\"\n"
+      "          : \"+r\"(s), \"+r\"(p), \"+r\"(n) : \"m\"(*(const char(*)[n])p) : \"eax\", \"cc\");\n"
+      "  return s;\n"
+      "}\n"
+      "static int carries(unsigned a, unsigned b, unsigned *s) {\n"
+      "  _Bool c;\n"
+      "  __asm__(\"addl %3,%1\" : \"=@ccc\"(c), \"=r\"(*s) : \"1\"(a), \"r\"(b));\n"
+      "  return c;\n"
+      "}\n"
+      "static int kept(int a, int b, int c, int d) {\n"
+      "  int w = a * b, x = b * c, y = c * d, z = d * a;\n"
+      "  for (int i = 0; i < 3; i++) {\n"
+      "    __asm__(\"xorl %%ebx,%%ebx; xorl %%r12d,%%r12d; xorl %%r13d,%%r13d; xorl %%r14d,%%r14d; xorl %%r15d,%%r15d; incl %0\"\n"
+      "            : \"+r\"(w) : : \"rbx\", \"r12\", \"r13\", \"r14\", \"r15\");\n"
+      "    x += w; y ^= x; z += y;\n"
+      "  }\n"
+      "  return w + x + y + z;\n"
+      "}\n"
+      "static double root(double x) { __asm__(\"sqrtsd %1, %0\" : \"=x\"(x) : \"x\"(x)); return x; }\n"
+      "static long double rest(long double x, long double y) {\n"
+      "  unsigned short state;\n"
+      "  do __asm__(\"fprem; fnstsw %%ax\" : \"+t\"(x), \"=a\"(state) : \"u\"(y)); while (state & 0x400);\n"
+      "  return x;\n"
+      "}\n"
+      "static long long rounded(long double x) { long long r; __asm__(\"fistpll %0\" : \"=m\"(r) : \"t\"(x) : \"st\"); return r; }\n"
+      "int main(void) {\n"
+      "  unsigned a, b, c, d;\n"
+      "  __asm__(\"cpuid\" : \"=a\"(a), \"=b\"(b), \"=c\"(c), \"=d\"(d) : \"a\"(0), \"c\"(0));\n"
+      "  if (!a || !(b | c | d)) return 1;\n"
+      "  if (raw(9, 0, 4096, 3, 0x22, -1, 0) <= 0 || raw(3, -1, 0, 0, 0, 0, 0) != -9) return 2;\n"
+      "  int v = 5;\n"
+      "  if (swapped(&v, 5, 9) != 5 || v != 9 || swapped(&v, 5, 7) != 9 || v != 9) return 3;\n"
+      "  ul high, some = 1;\n"
+      "  if (highest(1ul << 33) != 33 || !thread() || low(~0ul, 16, &high) != ~0ul << 4 || high != 15) return 4;\n"
+      "  if (sum(\"asm\", 3) != 'a' + 's' + 'm' || !carries(~0u, 3, &a) || a != 2 || carries(1, 3, &a)) return 5;\n"
+      "  if (kept(1, 2, 3, 4) != 92) return 6;\n"
+      "  if (root(6.25) != 2.5 || rounded(rest(1e10L, 7.L)) != 4 || rounded(41.75L) != 42) return 7;\n"
+      "  unsigned short mode, other;\n"
+      "  __asm__(\"fnstcw %0\" : \"=m\"(mode));\n"
+      "  other = mode | 0xc00;\n"
+      "  __asm__(\"fldcw %0\" : : \"m\"(other));\n"
+      "  if (rounded(41.75L) != 41) return 8;\n"
+      "  __asm__(\"fldcw %0\" : : \"m\"(mode));\n"
+      "  struct { int whole; unsigned part : 5; } s = { 1, 2 };\n"
+      "  int pair = 0x102;\n"
+      "  int at = 0, list[2] = { 0, 0 };\n"
+      "  __asm__(\"addl %1,%0\" : \"+rm\"(s.whole) : \"ri\"(100));\n"
+      "  __asm__(\"incb %b0; xchgb %b0,%h0\" : \"+Q\"(pair));\n"
+      "  __asm__(\"movl %1,%k0\" : \"=r\"(s.part) : \"i\"(9));\n"
+      "  __asm__(\"movl %1,%0\" : \"=r\"(list[at++]) : \"r\"(at + 41));\n"
+      "  __asm__(\"movl %2,%1; addl %2,4+%0\" : \"+m\"(list), \"=m\"(list[1]) : \"r\"(3));\n"
+      "  if (list[1] != 6) return 10;\n"
+      "  list[1] = 0;\n"
+      "  if (s.whole != 101 || s.part != 9 || pair != 0x301 || at != 1 || !list[0] || list[1]) return 9;\n"
+      "  __asm__(\"{lea|bad} (%1,%[by],4),%0\" : \"=&r\"(some) : \"r\"(10l), [by] \"r\"(3l));\n"
+      "  __asm__(\"jmp .Lskip%=; addq $100,%0; .Lskip%=: addq $%c1,%0\" : \"+r\"(some) : \"i\"(sizeof(int)) : \"0\", \"1\");\n"
+      "  return some != 26 ? 11 : 0;\n"
+      "}\n"
+      ))
+    for (var i = 0usize; i < 3; i++) {
+      var given: [7]str = { "-std=gnu17", ways[i][0], ways[i][1], "--no-cache", "main.c", "-o", "main" }
+      var args = makeArgVec(a, given[0..7])
+      var built = expectOk(runArgs(a, args.asSlice(), target, td.path()))
+      expectStrEqual(built.errors.asStr(), "")
+      var bin = expectOk(path_mod.join(a, td.path(), "main"))
+      var cmd = Command.new(a, bin.asStr())
+      var status = expectOk(cmd.status())
+      expectEqual(match status.code() { .Some(c) => c, .None => -1 }, 0)
+    }
+    // Neither backend leaves out an instruction that it does not know.
+    _ = expectOk(fs.writeFile(a, path.asStr(), "void f(void) { __asm__(\"nosuch %eax\"); }\n"))
+    for (var i = 0usize; i < 3; i++) {
+      var given: [6]str = { ways[i][0], ways[i][1], "--no-cache", "-c", "main.c", "-omain.o" }
+      var args = makeArgVec(a, given[0..6])
+      var built = expectOk(runArgs(a, args.asSlice(), target, td.path()))
+      expectTrue(built.status != 0)
+      expectTrue(built.errors.len() > 0)
+    }
+  }
+}
+
+test "c.driver inline assembly that cannot be placed is an error" {
+  var a = testAlloc()
+  var td = expectOk(tempDir())
+  var target = SemTarget.forId(TargetId.X8664UnknownLinuxGnu)
+  var path = expectOk(path_mod.join(a, td.path(), "bad.c"))
+  _ = expectOk(fs.writeFile(
+    a,
+    path.asStr(),
+    "struct wide { int a[3]; };\n"
+    "void all(int x, struct wide w, const int k) {\n"
+    "  __asm__(\"incl %1\" : \"+r\"(x));\n"
+    "  __asm__(\"incl %0\" : \"=f\"(x));\n"
+    "  __asm__(\"incl %0\" : \"=a\"(x) : \"0\"(x) : \"eax\");\n"
+    "  __asm__(\"incl %0\" : \"=a\"(x) : \"b\"(x), \"b\"(x + 1), \"2\"(x));\n"
+    "  __asm__(\"incl %0\" : \"=r\"(x) : : \"nosuch\");\n"
+    "  __asm__(\"incl %0\" : \"=r\"(k));\n"
+    "  __asm__(\"outb %b0,%1\" : : \"a\"(x), \"N\"(300));\n"
+    "  __asm__(\"incl %0\" : : \"r\"(w));\n"
+    "  __asm__ goto(\"jmp %l0\" : : : : out);\n"
+    "out:;\n"
+    "}\n"
+    ))
+  var problems: [9]str = {
+    ":3:3-3:10: error[C0194]: this template of inline assembly names an operand that does not exist, or a label",
+    ":4:28-4:29: error[C0194]: unsupported constraint in inline assembly",
+    ":5:28-5:29: error[C0194]: inline assembly uses the same register twice",
+    ":6:57-6:58: error[C0194]: an input of inline assembly shares the place of an output that does not exist",
+    ":7:3-7:10: error[C0194]: unsupported register in the clobbers of inline assembly",
+    ":8:28-8:29: error[C0226]: cannot modify an object of type 'const int'",
+    ":9:41-9:44: error[C0194]: this operand of inline assembly has to be a constant in the range of its constraint",
+    ":10:29-10:30: error[C0194]: the type of this operand of inline assembly does not fit its constraint",
+    ":11:3-11:10: error[C0194]: inline assembly that jumps to labels is not supported",
+  }
+  var given: [3]str = { "-std=gnu17", "-fsyntax-only", "bad.c" }
+  var args = makeArgVec(a, given[0..3])
+  var result = expectOk(runArgs(a, args.asSlice(), target, td.path()))
+  expectEqual(result.status, 1)
+  var text = ByteBuf.new(a)
+  for (var k = 0usize; k < 9; k++) {
+    _ = expectOk(text.pushStr(path.asStr()))
+    _ = expectOk(text.pushStr(problems[k]))
+    _ = expectOk(text.push('\n'))
+  }
+  expectStrEqual(result.errors.asStr(), text.asStr())
+}
+
 test "c.driver a memory clobber on asm makes a loop read memory again" {
   static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
     var a = testAlloc()

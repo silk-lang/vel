@@ -418,6 +418,45 @@ pub enum MemoryEffect {
   ReadWrite,
 }
 
+/// Where an operand of an assembly with an operand list has to be.
+pub enum AsmPlace : u8 {
+  /// A general register.
+  Register,
+  /// A general register whose second byte has a name too, such as `%ah`.
+  LegacyRegister,
+  /// A vector register.
+  Vector,
+  /// The top of the x87 stack.
+  StackTop,
+  /// The place below the top of the x87 stack.
+  StackSecond,
+  /// Memory. The value is its address.
+  Memory,
+  /// A constant written into the instruction.
+  Immediate,
+  /// A condition of the flags, as an output.
+  Flag,
+}
+
+/// The `AsmOperand.tied` of an operand with a place of its own.
+pub const NO_TIE: usize = ~0usize
+
+/// One operand of an assembly with an operand list. The operation has a value for each. It is the
+/// input itself, or the address of the memory that holds it for an output, `Memory` and the x87
+/// places.
+pub struct AsmOperand {
+  pub place: AsmPlace,
+  /// The kind of what the operand holds.
+  pub kind: Kind,
+  /// The only register it can be in, the condition of a `Flag` as x86 numbers them, or 255.
+  pub reg: u8,
+  /// The output whose place an input shares, or `NO_TIE`.
+  pub tied: usize,
+  pub isOutput: bool,
+  /// Whether the assembly writes this output before it has read every input.
+  pub isEarly: bool,
+}
+
 /// One validated native inline assembly template and its register/effect contract.
 pub owned struct InlineAsm {
   /// Assembly template text.
@@ -432,6 +471,8 @@ pub owned struct InlineAsm {
   pub sideEffects: bool,
   /// Whether control never returns from the fragment.
   pub noReturn: bool,
+  /// The operands the template numbers, outputs first, or none when `constraints` describes them.
+  pub operands: Vec<AsmOperand>,
 }
 
 /// Direct backend intrinsics, including portable SIMD operations.
@@ -3230,6 +3271,7 @@ impl SsaFunction {
       .memory = memory,
       .sideEffects = sideEffects,
       .noReturn = noReturn,
+      .operands = Vec<AsmOperand>.new(self._alloc),
     }
     try self.assemblies.push(asmRec)
     const readsMemory = memory == MemoryEffect.Read || memory == MemoryEffect.ReadWrite
@@ -3241,6 +3283,14 @@ impl SsaFunction {
       .sideEffects = sideEffects,
       .noReturn = noReturn,
     }, result, operands)
+  }
+
+  /// Emits inline assembly with one value for each of `described`. `template` writes them as
+  /// `$0` or `${0:b}`. The assembly may use any memory, and it always runs.
+  pub fn inlineAsmOperands(self: &mut Self, template: &[u8], clobbers: &[u8], described: &[AsmOperand], operands: &[u64]) -> Result<bool, AllocError> {
+    const index = self.assemblies.len()
+    _ = try self.inlineAsm(template, "", clobbers, MemoryEffect.ReadWrite, true, false, operands, Kind.unit())
+    return self.assemblies.asMutSlice()[index].operands.pushSlice(described)
   }
 
   /// Initializes a C `va_list` at `listAddress` inside a variadic C export.

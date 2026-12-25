@@ -248,6 +248,8 @@ static if (Target.os == TargetOs.Linux || Target.os == TargetOs.Darwin) {
     setLoopVecRaw: *void,
     setSlpVecRaw: *void,
     setDiagnosticHandlerRaw: *void,
+    diagnosticSeverityRaw: *void,
+    diagnosticTextRaw: *void,
     parseOptionsRaw: *void,
     marks: FunctionMarks,
     modules: ModuleCalls,
@@ -636,6 +638,8 @@ static if (Target.os == TargetOs.Linux || Target.os == TargetOs.Darwin) {
       .setLoopVecRaw = setLoopVecRaw,
       .setSlpVecRaw = setSlpVecRaw,
       .setDiagnosticHandlerRaw = setDiagnosticHandlerRaw,
+      .diagnosticSeverityRaw = loadSym(handle, "LLVMGetDiagInfoSeverity\0"),
+      .diagnosticTextRaw = loadSym(handle, "LLVMGetDiagInfoDescription\0"),
       .parseOptionsRaw = parseOptionsRaw,
       .marks = marks,
       .modules = modules,
@@ -647,16 +651,38 @@ static if (Target.os == TargetOs.Linux || Target.os == TargetOs.Darwin) {
     return true
   }
 
-  fn quietDiagnosticHandler(_diagInfo: *void, _diagCtx: *void) {}
+  /// The first error that LLVM reports about a module, such as one in its inline assembly. LLVM
+  /// goes on after it and leaves the code out.
+  struct ReportedError {
+    severityRaw: *void,
+    descriptionRaw: *void,
+    disposeMessage: *fn(*void),
+    text: [240]u8,
+    length: usize,
+  }
 
-  fn installQuietDiagnosticHandler(raw: *void, ctx: *void) {
-    if (raw == nullptr) {
-      return
+  fn keepFirstError(info: *void, context: *void) {
+    var reported = unsafe { &mut *(@cast<*ReportedError>(context)) }
+    if (reported.length != 0 || reported.severityRaw == nullptr || reported.descriptionRaw == nullptr) { return }
+    var severity = unsafe { @cast<*fn(*void) -> i32>(reported.severityRaw) }
+    var describe = unsafe { @cast<*fn(*void) -> *void>(reported.descriptionRaw) }
+    if (unsafe { severity(info) } != 0) { return }
+    const message = unsafe { describe(info) }
+    if (message == nullptr) { return }
+    const text = @cast<*const u8>(message)
+    const length = unsafe { os_env.strlen(text) }
+    const view: &[u8] = { .ptr = text, .len = length }
+    while (reported.length < length && reported.length < 240) {
+      reported.text[reported.length] = view[reported.length]
+      reported.length++
     }
+    unsafe { reported.disposeMessage(message) }
+  }
+
+  fn watchErrors(raw: *void, ctx: *void, reported: &mut ReportedError) {
+    if (raw == nullptr) { return }
     var fp = unsafe { @cast<*fn(*void, *fn(*void, *void), *void) >(raw) }
-    unsafe {
-      fp(ctx, quietDiagnosticHandler, nullptr)
-    }
+    unsafe { fp(ctx, keepFirstError, @cast<*void>(reported)) }
   }
 
   /// Loads `libLLVM` into the current process and initializes targets once (thread-safe).
@@ -1201,7 +1227,10 @@ static if (Target.os == TargetOs.Linux || Target.os == TargetOs.Darwin) {
       var detail = try ByteBuf.fromStr(a, "LLVMContextCreate failed")
       return .Ok(.Failed { .detail = detail })
     }
-    installQuietDiagnosticHandler(api.setDiagnosticHandlerRaw, ctx)
+    var reported = ReportedError {
+      .severityRaw = api.diagnosticSeverityRaw, .descriptionRaw = api.diagnosticTextRaw, .disposeMessage = api.disposeMessage, .text = {}, .length = 0,
+    }
+    watchErrors(api.setDiagnosticHandlerRaw, ctx, &mut reported)
 
     var modPtr = parseModule(&api, ctx, bitcode)
     if (modPtr == nullptr) {
@@ -1382,6 +1411,10 @@ static if (Target.os == TargetOs.Linux || Target.os == TargetOs.Darwin) {
       api.contextDispose(ctx)
     }
     var obj = try copyRes
+    if (reported.length != 0) {
+      var detail = try ByteBuf.fromSlice(a, reported.text[..reported.length])
+      return .Ok(.Failed { .detail = detail })
+    }
     return .Ok(.Compiled { .object = obj })
   }
 

@@ -712,6 +712,13 @@ fn hashOperation(f: &SsaFunction, seed: u64, op: Operation) -> u64 {
       h = hashBytes(h, a.template.asBytes())
       h = hashBytes(h, a.constraints.asBytes())
       h = hashBytes(h, a.clobbers.asBytes())
+      for (var i: usize = 0; i < a.operands.len(); i++) {
+        const one = a.operands.asSlice()[i]
+        const place = @cast<u8>(one.place)
+        h = combineHash(combineHash(h, @cast<u64>(place)), @cast<u64>(one.reg))
+        h = combineHash(combineHash(h, @cast<u64>(one.tied)), (one.isOutput ? 1u64 : 0u64) + (one.isEarly ? 2u64 : 0u64))
+        h = hashKind(h, one.kind)
+      }
       h = combineHash(h, readsMemory ? 1u64 : 0u64)
       h = combineHash(h, writesMemory ? 2u64 : 0u64)
       h = combineHash(h, sideEffects ? 4u64 : 0u64)
@@ -1008,6 +1015,10 @@ fn emitRemappedInstruction(
     },
     Operation.InlineAsm { index, .. } => {
       const asmDesc = src.asmAt(index)
+      if (asmDesc.operands.len() != 0) {
+        _ = try dst.inlineAsmOperands(asmDesc.template.asBytes(), asmDesc.clobbers.asBytes(), asmDesc.operands.asSlice(), mappedOps)
+        return .Ok(inst.result)
+      }
       return dst.inlineAsm(
         asmDesc.template.asBytes(),
         asmDesc.constraints.asBytes(),

@@ -493,7 +493,7 @@ pub enum DiagCode {
   InvalidSetjmpContext,
   /// C0193: Microsoft SEH (`__try`/`__except`/`__finally`/`__leave`) is rejected under EXT-3 (EXT-3, 6.9p1).
   MsvcSehNotSupported,
-  /// C0194: inline assembly statements are out of scope; only `__asm__("symbol")` labels are supported (EXT-1, 6.8p1).
+  /// C0194: inline assembly with a constraint, operand or register that is not supported, or outside a function (EXT-1, 6.8p1).
   InlineAsmBodyNotSupported,
   /// C0195: unsupported GNU/Microsoft C extension construct (EXT-1, 6.9p1).
   UnsupportedExtensionConstruct,
@@ -1960,7 +1960,7 @@ impl DiagCode {
       DiagCode.InvalidSetjmpContext => { return "'setjmp' invocation appears in a context restricted by ISO C 7.13.2.1" },
       DiagCode.MsvcSehNotSupported => { return "Microsoft SEH '__try' is not supported in silk cc" },
       DiagCode.InlineAsmBodyNotSupported => {
-        return "inline assembly statements are not supported; only '__asm__(\"symbol\")' labels are allowed"
+        return "this inline assembly is not supported"
       },
       DiagCode.UnsupportedExtensionConstruct => { return "unsupported GNU or Microsoft C extension construct" },
       DiagCode.DecimalBinaryFloatMix => {

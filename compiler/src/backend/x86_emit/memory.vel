@@ -3,6 +3,7 @@ import backend.ssa_function {
   AbiExtension,
   AbiValueClass,
   ArchOperation,
+  AsmPlace,
   AtomicOrdering,
   Binary,
   Block,
@@ -1474,8 +1475,171 @@ pub fn emitCompareExchange(em: &mut xst.Emitter, function: &SsaFunction, kind: K
 }
 
 // ---- Inline Assembly ----
+// Assembles `template`, or marks the function as unsupported and answers false.
+fn assembleInto(em: &mut xst.Emitter, template: &[u8], bound: &[OperandBinding]) -> Result<bool, AllocError> {
+  var relocs = Vec<AsmCallReloc>.new(em.alloc)
+  match xasm.assemble(em.alloc, &mut em.code, &mut relocs, template, bound) {
+    .Ok(_) => {},
+    .Err(err) => {
+      match err {
+        AsmError.Unsupported(bad) => {
+          try xst.failUnsupported(em, bad.detail.asBytes())
+          return .Ok(false)
+        },
+        AsmError.Alloc(e) => { return .Err(e) },
+      }
+    },
+  }
+  for (var r: usize = 0; r < relocs.len(); r++) {
+    const one = &relocs.asSlice()[r]
+    try xst.addReloc(em, one.offset, one.isCall ? RelocationKind.Plt32 : RelocationKind.Pc32, one.symbol.asBytes(), one.addend)
+  }
+  return .Ok(true)
+}
+
+// The opcode of an x87 load or store of `kind` and the digit that extends it. A kind of 128 bits is
+// the ten-byte format.
+fn emitStackAccess(em: &mut xst.Emitter, kind: Kind, isStore: bool) -> Result<bool, AllocError> {
+  const at = X86Mem.baseDisp(enc.rax(), 0)
+  if (kind.bits == 128) {
+    if (isStore) { try enc.fstptMem(&mut em.code, at) } else { try enc.fldtMem(&mut em.code, at) }
+    return .Ok(true)
+  }
+  try enc.byte(&mut em.code, kind.bits == 64 ? 0xddu8 : 0xd9u8)
+  _ = try enc.modRmMem(&mut em.code, isStore ? 3u8 : 0u8, at)
+  return .Ok(true)
+}
+
+fn hasClobber(clobbers: &[u8], name: &[u8]) -> bool {
+  var start: usize = 0
+  while (start < clobbers.len) {
+    var end = start
+    while (end < clobbers.len && clobbers[end] != ',') { end++ }
+    if (end - start == name.len) {
+      var i: usize = 0
+      while (i < name.len && clobbers[start + i] == name[i]) { i++ }
+      if (i == name.len) { return true }
+    }
+    start = end + 1
+  }
+  return false
+}
+
+// Emits an assembly with an operand list. Every register it uses is either caller-saved, and so
+// holds no value across it, or set aside for it in the whole function.
+fn emitAsmOperands(em: &mut xst.Emitter, function: &SsaFunction, code: &InlineAsm, ops: &[u64]) -> Result<bool, AllocError> {
+  const operands = code.operands.asSlice()
+  const plan = try xasm.planOperands(em.alloc, code)
+  if (!plan.fits) { return xst.failUnsupported(em, "inline assembly that needs more registers than there are") }
+  const registers = plan.registers.asSlice()
+  var bindings = try Vec<OperandBinding>.withCapacity(em.alloc, operands.len)
+  for (var i: usize = 0; i < operands.len; i++) {
+    const kind = operands[i].kind
+    var bound = OperandBinding {
+      .place = operands[i].place, .reg = registers[i], .width = @cast<u8>(kind.storeSize()), .value = 0
+    }
+    if (bound.place == AsmPlace.Immediate) {
+      if (!function.isBits(ops[i])) {
+        return xst.failUnsupported(em, "inline assembly with the address of a symbol as an immediate operand")
+      }
+      const bits = function.constantOf(ops[i]).low
+      const spare = @cast<u64>(kind.bits < 64 ? 64 - kind.bits : 0)
+      bound.value = @cast<i64>(bits << spare) >> @cast<i64>(spare)
+    }
+    try bindings.push(bound)
+  }
+
+  // Vector and x87 operands are loaded through `rax`, before it gets an operand of its own.
+  for (var i: usize = 0; i < operands.len; i++) {
+    const kind = operands[i].kind
+    if (operands[i].isOutput || operands[i].place != AsmPlace.Vector) { continue }
+    if (kind.isVector()) {
+      if (kind.storeSize() == 32) { try xval.loadVec256(em, function, ops[i], registers[i]) } else { try xval.loadVec128(em, function, ops[i], registers[i]) }
+    } else if (kind.isFloat()) {
+      try xval.loadFloat(em, function, ops[i], registers[i], enc.rax())
+    } else {
+      try xval.loadGp(em, function, ops[i], enc.rax())
+      try enc.movqToXmm(&mut em.code, registers[i], enc.rax())
+    }
+  }
+  for (var round: usize = 0; round < 2; round++) {
+    const place = round == 0 ? AsmPlace.StackSecond : AsmPlace.StackTop
+    for (var i: usize = 0; i < operands.len; i++) {
+      if (operands[i].isOutput || operands[i].place != place) { continue }
+      try xval.loadGp(em, function, ops[i], enc.rax())
+      try emitStackAccess(em, operands[i].kind, false)
+    }
+  }
+  for (var i: usize = 0; i < operands.len; i++) {
+    const place = operands[i].place
+    const isAddress = place == AsmPlace.Memory && registers[i] != xasm.NO_REGISTER
+    if (isAddress || (!operands[i].isOutput && (place == AsmPlace.Register || place == AsmPlace.LegacyRegister))) {
+      try xval.loadGp(em, function, ops[i], registers[i])
+    }
+  }
+
+  if (!(try assembleInto(em, code.template.asBytes(), bindings.asSlice()))) { return .Ok(true) }
+  for (var r = 0u8; r < 16; r++) { xst.clearRegCache(em, r) }
+  em.lastXmm0Val = none()
+
+  for (var i: usize = 0; i < operands.len; i++) {
+    const kind = operands[i].kind
+    if (!operands[i].isOutput || (operands[i].place != AsmPlace.Register && operands[i].place != AsmPlace.LegacyRegister && operands[i].place != AsmPlace.Vector)) { continue }
+    try xval.loadGpNoFlags(em, function, ops[i], plan.scratch)
+    const at = X86Mem.baseDisp(plan.scratch, 0)
+    const size = kind.storeSize()
+    if (operands[i].place == AsmPlace.Vector) {
+      if (size == 32) {
+        _ = try enc.vmovdquYmmMr(&mut em.code, at, registers[i])
+      } else if (size == 16) {
+        _ = try enc.movdquMr(&mut em.code, at, registers[i])
+      } else if (size == 8) {
+        _ = try enc.movsdMr(&mut em.code, at, registers[i])
+      } else {
+        _ = try enc.movssMr(&mut em.code, at, registers[i])
+      }
+    } else if (size == 8) {
+      _ = try enc.movMr64(&mut em.code, at, registers[i])
+    } else if (size == 4) {
+      _ = try enc.movMr32(&mut em.code, at, registers[i])
+    } else if (size == 2) {
+      _ = try enc.movMr16(&mut em.code, at, registers[i])
+    } else {
+      _ = try enc.movMr8(&mut em.code, at, registers[i])
+    }
+  }
+  // Every other output is stored, so only the flags are left to keep.
+  for (var i: usize = 0; i < operands.len; i++) {
+    if (operands[i].place != AsmPlace.Flag) { continue }
+    try xval.loadGpNoFlags(em, function, ops[i], enc.rax())
+    try enc.setcc(&mut em.code, operands[i].reg, enc.rcx())
+    _ = try enc.movMr8(&mut em.code, X86Mem.baseDisp(enc.rax(), 0), enc.rcx())
+  }
+  // An input the assembly does not name as clobbered is still on the x87 stack.
+  for (var round: usize = 0; round < 2; round++) {
+    const place = round == 0 ? AsmPlace.StackTop : AsmPlace.StackSecond
+    var output = ~0usize
+    var hasInput = false
+    for (var i: usize = 0; i < operands.len; i++) {
+      if (operands[i].place != place) { continue }
+      if (operands[i].isOutput) { output = i } else { hasInput = true }
+    }
+    if (output != ~0usize) {
+      try xval.loadGp(em, function, ops[output], enc.rax())
+      try emitStackAccess(em, operands[output].kind, true)
+    } else if (hasInput && !hasClobber(code.clobbers.asBytes(), round == 0 ? "st" : "st(1)")) {
+      // `fstp %st(0)`
+      try enc.byte(&mut em.code, 0xdd)
+      try enc.byte(&mut em.code, 0xd8)
+    }
+  }
+  for (var r = 0u8; r < 16; r++) { xst.clearRegCache(em, r) }
+  return .Ok(true)
+}
+
 pub fn emitInlineAsm(em: &mut xst.Emitter, function: &SsaFunction, asmIdx: usize, kind: Kind, ops: &[u64], result: u64) -> Result<bool, AllocError> {
   const asmInfo: &InlineAsm = function.asmAt(asmIdx)
+  if (asmInfo.operands.len() != 0) { return emitAsmOperands(em, function, asmInfo, ops) }
   const hasOut = !kind.isUnit()
   const parsed = try xasm.parseConstraints(em.alloc, asmInfo.constraints.asBytes(), hasOut)
   const cs = parsed.asSlice()
@@ -1498,10 +1662,10 @@ pub fn emitInlineAsm(em: &mut xst.Emitter, function: &SsaFunction, asmIdx: usize
   while (c < cs.len) {
     const cur = cs[c]
     if (cur.kind == ConstraintKind.FixedReg) {
-      try bindings.push(OperandBinding { .reg = cur.reg, .isMemory = false })
+      try bindings.push(OperandBinding.general(cur.reg))
     } else if (cur.kind == ConstraintKind.TiedOutput) {
       const outReg = bindings.asSlice()[0usize].reg
-      try bindings.push(OperandBinding { .reg = outReg, .isMemory = false })
+      try bindings.push(OperandBinding.general(outReg))
     } else {
       var chosen: u8 = 0
       var k = 0usize
@@ -1514,7 +1678,7 @@ pub fn emitInlineAsm(em: &mut xst.Emitter, function: &SsaFunction, asmIdx: usize
         }
         k = k + 1usize
       }
-      try bindings.push(OperandBinding { .reg = chosen, .isMemory = cur.kind == ConstraintKind.Memory })
+      try bindings.push(cur.kind == ConstraintKind.Memory ? OperandBinding.memory(chosen) : OperandBinding.general(chosen))
     }
     c = c + 1usize
   }
@@ -1530,23 +1694,7 @@ pub fn emitInlineAsm(em: &mut xst.Emitter, function: &SsaFunction, asmIdx: usize
     opAt = opAt + 1usize
   }
 
-  // Assemble the template directly into `em.code`.
-  var asmRelocs = Vec<AsmCallReloc>.new(em.alloc)
-  match xasm.assemble(em.alloc, &mut em.code, &mut asmRelocs, asmInfo.template.asBytes(), bound) {
-    .Ok(_) => {},
-    .Err(err) => {
-      match err {
-        AsmError.Unsupported(bad) => { return xst.failUnsupported(em, bad.detail.asBytes()) },
-        AsmError.Alloc(e) => { return .Err(e) },
-      }
-    },
-  }
-  const rels = asmRelocs.asSlice()
-  var r = 0usize
-  while (r < rels.len) {
-    try xst.addReloc(em, rels[r].offset, RelocationKind.Plt32, rels[r].symbol.asBytes(), -4)
-    r = r + 1usize
-  }
+  if (!(try assembleInto(em, asmInfo.template.asBytes(), bound))) { return .Ok(true) }
 
   // Store the output GPR into `result`'s home slot.
   if (hasOut && bound.len > 0usize) {
