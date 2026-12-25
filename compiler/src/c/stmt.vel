@@ -160,9 +160,49 @@ fn asmFence(template: &[u8], clobbersMemory: bool) -> BuiltinKind {
   return clobbersMemory ? BuiltinKind.AtomicSignalFence : BuiltinKind.None
 }
 
-fn isAllowedAsmClobber(raw: &[u8]) -> bool {
-  const t = trimAsciiSpaces(raw)
-  return P.sameBytes(t, "memory") || P.sameBytes(t, "cc")
+/// One operand of an `asm` statement: `[name] "constraint" (expression)`.
+struct AsmOperand {
+  name: u32,
+  /// The output that an input shares its place with, by position or by name.
+  tiedTo: u32,
+  tiedName: u32,
+  /// The letter of a constraint that allows a single register, or `0`.
+  letter: u8,
+  inMemory: bool,
+  exprId: u32,
+}
+
+impl AsmOperand {
+  fn sharesRegister(self: &Self, output: &AsmOperand, position: u32) -> bool {
+    return self.tiedTo == position
+      || (self.tiedName != Ident.NONE && self.tiedName == output.name)
+    || (self.letter != 0 && self.letter == output.letter)
+  }
+}
+
+fn readAsmConstraint(text: &[u8], operand: &mut AsmOperand, idents: &IdentTable) {
+  var start = 0usize
+  while (start < text.len && (text[start] == '=' || text[start] == '+' || text[start] == '&' || text[start] == '%')) { start++ }
+  const rest = (text)[start..text.len]
+  if (rest.len == 0) { return }
+  if (rest[0] >= '0' && rest[0] <= '9') {
+    var position = 0u32
+    for (var i = 0usize; i < rest.len && rest[i] >= '0' && rest[i] <= '9'; i++) { position = position * 10 + @cast<u32>(rest[i] - '0') }
+    operand.tiedTo = position
+    return
+  }
+  if (rest[0] == '[' && rest[rest.len - 1] == ']') {
+    if let .Some(name) = idents.lookup((rest)[1..rest.len - 1]) { operand.tiedName = name }
+    return
+  }
+  const isFixed = rest[0] == 'a' || rest[0] == 'b' || rest[0] == 'c' || rest[0] == 'd' || rest[0] == 'S' || rest[0] == 'D'
+  if (rest.len == 1 && isFixed) { operand.letter = rest[0] }
+  var allowsRegister = false
+  var allowsMemory = false
+  for (var i = 0usize; i < rest.len; i++) {
+    if (rest[i] == 'm' || rest[i] == 'o' || rest[i] == 'Q') { allowsMemory = true } else if (rest[i] != ',') { allowsRegister = true }
+  }
+  operand.inMemory = allowsMemory && !allowsRegister
 }
 
 fn isAsmQualifierToken(tok: CToken, idents: &IdentTable) -> bool {
@@ -408,114 +448,6 @@ impl BodyChecker {
     || (try Parser.canStartDeclSpec(&mut *parser, after, chunkPool, idents))
     TokenStream.restore(&mut parser.stream, cp)
     return .Ok(isDecl)
-  }
-
-  /// Attempts to parse a GNU zero-operand CPU hint or compiler memory-barrier `asm` statement
-  /// (e.g. `asm volatile("pause");`, `asm volatile("yield");`, `asm volatile("nop");`,
-  /// `asm volatile("" ::: "memory");`). Returns the fence it stands for and consumes through `;` on match,
-  /// or restores the stream to `cpStart` and returns nothing if any real operand or unsupported
-  /// instruction template is present.
-  fn tryParseZeroOpGnuAsm(
-    parser: &mut Parser,
-    chunkPool: &ChunkPool,
-    embedPool: &EmbedPool,
-    idents: &IdentTable,
-  ) -> Result<Option<BuiltinKind>, AllocError> {
-    if (!parser.mode.gnuExtensions) {
-      return .Ok(.None)
-    }
-    const cpStart = TokenStream.save(&parser.stream)
-    // Consume `asm` / `__asm` / `__asm__`.
-    try Parser.discardToken(&mut *parser, chunkPool, embedPool, idents)
-    // Consume optional qualifiers (`volatile`, `inline`, `__volatile__`, etc.); reject `goto`.
-    while (true) {
-      const q = try Parser.peek(&mut *parser, chunkPool, embedPool, idents)
-      if (isAsmQualifierToken(q, idents)) {
-        try Parser.discardToken(&mut *parser, chunkPool, embedPool, idents)
-        continue
-      }
-      break
-    }
-    const lp = try Parser.peek(&mut *parser, chunkPool, embedPool, idents)
-    if (!P.isPunct(lp, Tok.TK_LPAREN)) {
-      TokenStream.restore(&mut parser.stream, cpStart)
-      return .Ok(.None)
-    }
-    try Parser.discardToken(&mut *parser, chunkPool, embedPool, idents)
-    // Read one or more adjacent string literals for the template.
-    var tmpl = ByteBuf.new(parser.alloc)
-    var sawStr = false
-    while (true) {
-      const st = try Parser.peek(&mut *parser, chunkPool, embedPool, idents)
-      if (st.kind != CTokenKind.StringLit) {
-        break
-      }
-      sawStr = true
-      try Parser.discardToken(&mut *parser, chunkPool, embedPool, idents)
-      const data = TokenStream.tokenData(&parser.stream, st)
-      const w = @cast<usize>(st.stringInfo().unitWidth)
-      const content = (w > 0usize && data.len >= w) ? (data)[0usize..(data.len - w)] : data
-      try tmpl.pushBytes(content)
-    }
-    if (!sawStr || !isAllowedZeroOpAsmTemplate(tmpl.asBytes())) {
-      TokenStream.restore(&mut parser.stream, cpStart)
-      return .Ok(.None)
-    }
-    // Optional `: /*empty outputs*/ : /*empty inputs*/ : /*"memory"/"cc" clobbers*/`.
-    var colonCount: u32 = 0
-    var clobbersMemory = false
-    while (true) {
-      const t = try Parser.peek(&mut *parser, chunkPool, embedPool, idents)
-      if (P.isPunct(t, Tok.TK_RPAREN)) {
-        try Parser.discardToken(&mut *parser, chunkPool, embedPool, idents)
-        break
-      }
-      if (P.isPunct(t, Tok.TK_COLON)) {
-        try Parser.discardToken(&mut *parser, chunkPool, embedPool, idents)
-        colonCount = colonCount + 1
-        if (colonCount > 3) {
-          TokenStream.restore(&mut parser.stream, cpStart)
-          return .Ok(.None)
-        }
-        continue
-      }
-      if (P.isPunct(t, Tok.TK_COLON_COLON)) {
-        try Parser.discardToken(&mut *parser, chunkPool, embedPool, idents)
-        colonCount = colonCount + 2
-        if (colonCount > 3) {
-          TokenStream.restore(&mut parser.stream, cpStart)
-          return .Ok(.None)
-        }
-        continue
-      }
-      // Only section 3 (clobbers, `colonCount == 3`) may contain `"memory"` / `"cc"` strings!
-      if (colonCount == 3 && t.kind == CTokenKind.StringLit) {
-        try Parser.discardToken(&mut *parser, chunkPool, embedPool, idents)
-        const cdata = TokenStream.tokenData(&parser.stream, t)
-        const cw = @cast<usize>(t.stringInfo().unitWidth)
-        const ccontent = (cw > 0usize && cdata.len >= cw) ? (cdata)[0usize..(cdata.len - cw)] : cdata
-        if (!isAllowedAsmClobber(ccontent)) {
-          TokenStream.restore(&mut parser.stream, cpStart)
-          return .Ok(.None)
-        }
-        if (P.sameBytes(trimAsciiSpaces(ccontent), "memory")) { clobbersMemory = true }
-        const afterC = try Parser.peek(&mut *parser, chunkPool, embedPool, idents)
-        if (P.isPunct(afterC, Tok.TK_COMMA)) {
-          try Parser.discardToken(&mut *parser, chunkPool, embedPool, idents)
-        }
-        continue
-      }
-      TokenStream.restore(&mut parser.stream, cpStart)
-      return .Ok(.None)
-    }
-    // Expect terminating `;`.
-    const semi = try Parser.peek(&mut *parser, chunkPool, embedPool, idents)
-    if (P.isPunct(semi, Tok.TK_SEMI)) {
-      try Parser.discardToken(&mut *parser, chunkPool, embedPool, idents)
-      return .Ok(.Some(asmFence(tmpl.asBytes(), clobbersMemory)))
-    }
-    TokenStream.restore(&mut parser.stream, cpStart)
-    return .Ok(.None)
   }
 
   /// Checks the specifiers of a block-scope declarator (6.7.4p2, 6.7.5p5), and that its identifier
@@ -814,35 +746,9 @@ impl BodyChecker {
           }
           _ = try ScopeTable.declareOrdinary(&mut parser.scope, decl.name, dKind, Linkage.None, finalTy.index, NO_DECL, localDeclDigest(), decl.nameSpan.toLoc(), false, false)
         } else if (isExtern || (dKind == DeclKind.Function)) {
-          // Record block-scope `extern` for unit-end reconciliation WITHOUT mutating file scope!
-          try parser.body.blockExterns.push(BlockExternRecord {
-            .name = decl.name,
-            .kind = dKind,
-            .ty = finalTy,
-            .span = decl.nameSpan,
-          })
-          const localIdx = @cast<u32>(parser.body.localDecls.len())
-          try parser.body.localDecls.push(LocalDecl {
-            .inferred = false,
-            .localId = localIdx,
-            .name = decl.name,
-            .ty = finalTy,
-            .storageClass = specs.storageClass,
-            .initId = initId,
-            .constValIdx = constValIdx,
-            .alignasBytes = localAlign,
-            .isParam = false,
-            .paramIndex = 0,
-            .isStaticLocal = false,
-            .staticLocalIdx = NO_DECL,
-            .isExtern = true,
-            .isVla = false,
-            .vlaDimsStart = 0,
-            .vlaDimsLen = 0,
-            .vlaScopeId = 0,
-            .cleanupExprId = NO_EXPR,
-            .span = decl.span,
-          })
+          const localIdx = try parser.body.addExtern(
+            decl.name, dKind, finalTy, specs.storageClass, initId, constValIdx, localAlign, decl.nameSpan, decl.span
+          )
           _ = try ScopeTable.declareOrdinary(&mut parser.scope, decl.name, dKind, Linkage.External, finalTy.index, localIdx, localDeclDigest(), decl.nameSpan.toLoc(), false, false)
         } else {
           const localIdx = objectIdx
@@ -991,77 +897,252 @@ impl BodyChecker {
     return .Ok(try BodyChecker.addStmt(&mut *parser, st))
   }
 
+  /// Parses the operands of one section of an `asm` statement, up to `:` or `)`.
+  fn parseAsmOperands(
+    parser: &mut Parser,
+    operands: &mut Vec<AsmOperand>,
+    session: &mut DeclSession,
+    chunkPool: &ChunkPool,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<bool, AllocError> {
+    while (true) {
+      const lead = try Parser.peek(&mut *parser, chunkPool, embedPool, idents)
+      if (P.isPunct(lead, Tok.TK_COLON) || P.isPunct(lead, Tok.TK_COLON_COLON) || P.isPunct(lead, Tok.TK_RPAREN)) { return .Ok(true) }
+      var operand = AsmOperand {
+        .name = Ident.NONE, .tiedTo = NO_EXPR, .tiedName = Ident.NONE, .letter = 0, .inMemory = false, .exprId = NO_EXPR
+      }
+      if (try Parser.consumePunct(&mut *parser, Tok.TK_LBRACKET, chunkPool, embedPool, idents)) {
+        const name = try Parser.next(&mut *parser, chunkPool, embedPool, idents)
+        operand.name = name.ident
+        try Parser.requirePunct(&mut *parser, Tok.TK_RBRACKET, chunkPool, embedPool, idents)
+      }
+      const constraint = try Parser.peek(&mut *parser, chunkPool, embedPool, idents)
+      if (constraint.kind != CTokenKind.StringLit) {
+        try Parser.emitDiag(&mut *parser, DiagCode.ExpectedToken, Span.fromToken(constraint))
+        return .Ok(false)
+      }
+      const text = try BodyChecker.parseAsmString(&mut *parser, chunkPool, embedPool, idents)
+      readAsmConstraint(text.asBytes(), &mut operand, idents)
+      try Parser.requirePunct(&mut *parser, Tok.TK_LPAREN, chunkPool, embedPool, idents)
+      operand.exprId = try Parser.parseExpr(&mut *parser, &mut *session, chunkPool, embedPool, idents)
+      try Parser.requirePunct(&mut *parser, Tok.TK_RPAREN, chunkPool, embedPool, idents)
+      try operands.push(operand)
+      if (!(try Parser.consumePunct(&mut *parser, Tok.TK_COMMA, chunkPool, embedPool, idents))) { return .Ok(true) }
+    }
+  }
+
+  /// Reads adjacent string literals.
+  fn parseAsmString(parser: &mut Parser, chunkPool: &ChunkPool, embedPool: &EmbedPool, idents: &IdentTable) -> Result<ByteBuf, AllocError> {
+    var text = ByteBuf.new(parser.alloc)
+    while (true) {
+      const part = try Parser.peek(&mut *parser, chunkPool, embedPool, idents)
+      if (part.kind != CTokenKind.StringLit) { return .Ok(text) }
+      try Parser.discardToken(&mut *parser, chunkPool, embedPool, idents)
+      const data = TokenStream.tokenData(&parser.stream, part)
+      const width = @cast<usize>(part.stringInfo().unitWidth)
+      try text.pushBytes(width > 0usize && data.len >= width ? (data)[0usize..(data.len - width)] : data)
+    }
+  }
+
+  /// Copies the value of `exprId` to a new unnamed object, declared by a statement that joins
+  /// `outStmts`. Returns an expression that names the object.
+  fn copyToTemporary(parser: &mut Parser, exprId: u32, outStmts: &mut Vec<u32>, session: &mut DeclSession) -> Result<u32, AllocError> {
+    const value = parser.typed.getExpr(exprId)
+    const decayed = try session.types.decay(value.ty)
+    const ty = session.types.lvalueConvert(decayed)
+    const initId = try parser.typed.addInit(TT.TypedInit {
+      .kind = InitKind.Expr,
+      .ty = ty,
+      .exprId = exprId,
+      .itemsStart = 0,
+      .itemsLen = 0,
+      .activeUnionMember = -1,
+      .embedRunId = 0,
+      .embedByteCount = 0,
+      .baseInit = NO_INIT,
+      .isConst = value.isConstExpr,
+      .constValIdx = value.constValIdx,
+      .span = value.span,
+    })
+    const localIdx = @cast<u32>(parser.body.localDecls.len())
+    try parser.body.localDecls.push(LocalDecl {
+      .inferred = false,
+      .localId = localIdx,
+      .name = Ident.NONE,
+      .ty = ty,
+      .storageClass = SC_NONE,
+      .initId = initId,
+      .constValIdx = NO_CONST,
+      .alignasBytes = 0,
+      .isParam = false,
+      .paramIndex = 0,
+      .isStaticLocal = false,
+      .staticLocalIdx = NO_DECL,
+      .isExtern = false,
+      .isVla = false,
+      .vlaDimsStart = 0,
+      .vlaDimsLen = 0,
+      .vlaScopeId = 0,
+      .cleanupExprId = NO_EXPR,
+      .span = value.span,
+    })
+    var st = makeStmt(StmtKind.Decl, value.span, BodyChecker.currentVlaDepth(&*parser))
+    st.localDeclIdx = localIdx
+    const stId = try BodyChecker.addStmt(&mut *parser, st)
+    try outStmts.push(stId)
+    var ref = TT.makeExpr(ExprKind.DeclRef, ty, value.span)
+    ref.declId = localIdx
+    ref.declScopeDepth = ScopeTable.depth(&parser.scope)
+    ref.declKind = DeclKind.Object
+    ref.isLvalue = true
+    return parser.typed.addExpr(ref)
+  }
+
+  /// Parses an `asm` statement (`EXT-1`). Only templates without an effect on their operands are
+  /// supported (C0194). Such a statement evaluates its inputs, keeps memory accesses in order, and
+  /// copies each input that shares a register with an output to that output.
   fn parseAsmStmt(
     parser: &mut Parser,
     startSpan: Span,
     vlaDepth: u32,
-    voidTy: TypeId,
+    session: &mut DeclSession,
     chunkPool: &ChunkPool,
     embedPool: &EmbedPool,
     idents: &IdentTable,
   ) -> Result<u32, AllocError> {
-    if let .Some(fence) = try BodyChecker.tryParseZeroOpGnuAsm(&mut *parser, chunkPool, embedPool, idents) {
-      if (fence == BuiltinKind.None) {
-        return .Ok(try BodyChecker.addStmt(&mut *parser, makeStmt(StmtKind.Null, startSpan, vlaDepth)))
-      }
-      const noArgs = Vec<u32>.new(parser.alloc)
-      var st = makeStmt(StmtKind.Expr, startSpan, vlaDepth)
-      st.exprId = try Parser.makeBuiltinCallExpr(&mut *parser, fence, voidTy, &noArgs, startSpan)
-      return .Ok(try BodyChecker.addStmt(&mut *parser, st))
-    }
-    const bad = try Parser.next(&mut *parser, chunkPool, embedPool, idents)
-    // Consume optional qualifiers (`volatile`, `__volatile`, `__volatile__`, `inline`, `goto`).
+    const keyword = try Parser.next(&mut *parser, chunkPool, embedPool, idents)
     while (true) {
-      const q = try Parser.peek(&mut *parser, chunkPool, embedPool, idents)
-      if (P.isKw(q, Keyword.Volatile) || P.isKw(q, Keyword.Inline) || P.isKw(q, Keyword.Goto)) {
+      const qualifier = try Parser.peek(&mut *parser, chunkPool, embedPool, idents)
+      if (!isAsmQualifierToken(qualifier, idents) && !P.isKw(qualifier, Keyword.Goto)) { break }
+      try Parser.discardToken(&mut *parser, chunkPool, embedPool, idents)
+    }
+    try Parser.requirePunct(&mut *parser, Tok.TK_LPAREN, chunkPool, embedPool, idents)
+    const lead = try Parser.peek(&mut *parser, chunkPool, embedPool, idents)
+    const template = try BodyChecker.parseAsmString(&mut *parser, chunkPool, embedPool, idents)
+    if (lead.kind != CTokenKind.StringLit || !isAllowedZeroOpAsmTemplate(template.asBytes())) {
+      var depth = 1usize
+      while (true) {
+        const tok = try Parser.peek(&mut *parser, chunkPool, embedPool, idents)
+        if (tok.kind == CTokenKind.Eof || (depth == 0 && P.isPunct(tok, Tok.TK_SEMI))) { break }
+        if (P.isPunct(tok, Tok.TK_LPAREN)) { depth = depth + 1 }
+        if (P.isPunct(tok, Tok.TK_RPAREN) && depth > 0) { depth = depth - 1 }
+        if (depth == 0 && P.isPunct(tok, Tok.TK_RBRACE)) { break }
         try Parser.discardToken(&mut *parser, chunkPool, embedPool, idents)
+      }
+      _ = try Parser.consumePunct(&mut *parser, Tok.TK_SEMI, chunkPool, embedPool, idents)
+      try Parser.emitDiag(&mut *parser, DiagCode.InlineAsmBodyNotSupported, Span.fromToken(keyword))
+      try BodyChecker.drainParserDiags(&mut *parser)
+      return BodyChecker.addStmt(&mut *parser, makeStmt(StmtKind.Error, Span.fromToken(keyword), vlaDepth))
+    }
+
+    // `: outputs : inputs : clobbers : labels`
+    var outputs = Vec<AsmOperand>.new(parser.alloc)
+    var inputs = Vec<AsmOperand>.new(parser.alloc)
+    var clobbersMemory = false
+    var section = 0u32
+    while (true) {
+      const tok = try Parser.peek(&mut *parser, chunkPool, embedPool, idents)
+      const colons = P.isPunct(tok, Tok.TK_COLON) ? 1u32 : (P.isPunct(tok, Tok.TK_COLON_COLON) ? 2u32 : 0u32)
+      if (colons == 0) { break }
+      try Parser.discardToken(&mut *parser, chunkPool, embedPool, idents)
+      section = section + colons
+      if (section <= 2) {
+        const operands = section == 1 ? &mut outputs : &mut inputs
+        if (!(try BodyChecker.parseAsmOperands(&mut *parser, operands, &mut *session, chunkPool, embedPool, idents))) { break }
         continue
       }
-      if (q.kind == CTokenKind.Ident) {
-        const qs = IdentTable.spelling(idents, q.ident)
-        if (P.sameBytes(qs, "__volatile") || P.sameBytes(qs, "__volatile__")
-          || P.sameBytes(qs, "__inline") || P.sameBytes(qs, "__inline__")) {
-          try Parser.discardToken(&mut *parser, chunkPool, embedPool, idents)
-          continue
-        }
-      }
-      break
-    }
-    var isEmptyBarrier = false
-    const lp = try Parser.peek(&mut *parser, chunkPool, embedPool, idents)
-    if (P.isPunct(lp, Tok.TK_LPAREN)) {
-      try Parser.discardToken(&mut *parser, chunkPool, embedPool, idents)
-      var sawStr = false
-      var nonEmpty = false
       while (true) {
-        const st = try Parser.peek(&mut *parser, chunkPool, embedPool, idents)
-        if (st.kind == CTokenKind.StringLit) {
-          sawStr = true
-          if (st.stringInfo().unitCount > 0) { nonEmpty = true }
+        const item = try Parser.peek(&mut *parser, chunkPool, embedPool, idents)
+        if (section == 3 && item.kind == CTokenKind.StringLit) {
+          const clobber = try BodyChecker.parseAsmString(&mut *parser, chunkPool, embedPool, idents)
+          if (P.sameBytes(trimAsciiSpaces(clobber.asBytes()), "memory")) { clobbersMemory = true }
+        } else if (section == 4 && item.kind == CTokenKind.Ident) {
           try Parser.discardToken(&mut *parser, chunkPool, embedPool, idents)
-          continue
+          _ = try parser.body.useLabel(item.ident, Span.fromToken(item))
+        } else {
+          break
         }
-        break
+        if (!(try Parser.consumePunct(&mut *parser, Tok.TK_COMMA, chunkPool, embedPool, idents))) { break }
       }
-      isEmptyBarrier = sawStr && !nonEmpty
     }
-    // Skip remaining parenthesized body up to `;`.
-    while (true) {
-      const p = try Parser.peek(&mut *parser, chunkPool, embedPool, idents)
-      if (p.kind == CTokenKind.Eof || P.isPunct(p, Tok.TK_SEMI) || P.isPunct(p, Tok.TK_RBRACE)) {
-        if (P.isPunct(p, Tok.TK_SEMI)) {
-          try Parser.discardToken(&mut *parser, chunkPool, embedPool, idents)
-        }
-        break
+    try Parser.requirePunct(&mut *parser, Tok.TK_RPAREN, chunkPool, embedPool, idents)
+    try Parser.requirePunct(&mut *parser, Tok.TK_SEMI, chunkPool, embedPool, idents)
+
+    var items = Vec<u32>.new(parser.alloc)
+    var copies = Vec<u32>.new(parser.alloc)
+    for (var i = 0usize; i < inputs.len(); i++) {
+      const input = inputs.asSlice()[i]
+      const value = parser.typed.getExpr(input.exprId)
+      if (value.kind == ExprKind.Error || session.types.isVoid(value.ty)) {
+        try copies.push(NO_EXPR)
+      } else if (input.inMemory && value.isLvalue) {
+        try copies.push(NO_EXPR)
+        try BodyChecker.evaluateAddress(&mut *parser, input.exprId, &mut items, &mut *session)
+      } else {
+        const copy = try BodyChecker.copyToTemporary(&mut *parser, input.exprId, &mut items, &mut *session)
+        try copies.push(copy)
       }
-      try Parser.discardToken(&mut *parser, chunkPool, embedPool, idents)
     }
-    if (isEmptyBarrier) {
-      return .Ok(try BodyChecker.addStmt(&mut *parser, makeStmt(StmtKind.Null, Span.fromToken(bad), vlaDepth)))
+    const fence = asmFence(template.asBytes(), clobbersMemory)
+    if (fence != BuiltinKind.None) {
+      const noArgs = Vec<u32>.new(parser.alloc)
+      const call = try Parser.makeBuiltinCallExpr(&mut *parser, fence, session.types.voidType(), &noArgs, startSpan)
+      try BodyChecker.addExprStmt(&mut *parser, call, &mut items)
     }
-    try Parser.emitDiag(&mut *parser, DiagCode.InlineAsmBodyNotSupported, Span.fromToken(bad))
+    for (var i = 0usize; i < outputs.len(); i++) {
+      const output = outputs.asSlice()[i]
+      const target = parser.typed.getExpr(output.exprId)
+      if (target.kind == ExprKind.Error || !(try Parser.checkModifiable(&mut *parser, &target, &mut *session, idents))) { continue }
+      var source = NO_EXPR
+      for (var k = 0usize; k < inputs.len(); k++) {
+        if (inputs.asSlice()[k].sharesRegister(&output, @cast<u32>(i))) { source = copies.asSlice()[k] }
+      }
+      if (source == NO_EXPR) {
+        try BodyChecker.evaluateAddress(&mut *parser, output.exprId, &mut items, &mut *session)
+        continue
+      }
+      const ty = session.types.lvalueConvert(target.ty)
+      const value = parser.typed.getExpr(source)
+      if (session.types.isScalar(ty) && session.types.isScalar(value.ty)) {
+        var cast = TT.makeExpr(ExprKind.Cast, ty, value.span)
+        cast.lhs = source
+        source = try parser.typed.addExpr(cast)
+      } else {
+        _ = try Parser.checkAssignment(&mut *parser, ty, &value, &mut *session, idents)
+      }
+      var copy = TT.makeExpr(ExprKind.BinaryOp, ty, target.span)
+      copy.binaryOp = TT.BinaryOpKind.Assign
+      copy.lhs = output.exprId
+      copy.rhs = source
+      const copyId = try parser.typed.addExpr(copy)
+      try BodyChecker.addExprStmt(&mut *parser, copyId, &mut items)
+    }
     try BodyChecker.drainParserDiags(&mut *parser)
-    return .Ok(try BodyChecker.addStmt(&mut *parser, makeStmt(StmtKind.Error, Span.fromToken(bad), vlaDepth)))
+    var st = makeStmt(StmtKind.Compound, startSpan, vlaDepth)
+    st.childrenStart = @cast<u32>(parser.body.stmtChildren.len())
+    st.childrenLen = @cast<u32>(items.len())
+    try parser.body.stmtChildren.pushSlice(items.asSlice())
+    return BodyChecker.addStmt(&mut *parser, st)
+  }
+
+  fn addExprStmt(parser: &mut Parser, exprId: u32, outStmts: &mut Vec<u32>) -> Result<bool, AllocError> {
+    var st = makeStmt(StmtKind.Expr, parser.typed.getExpr(exprId).span, BodyChecker.currentVlaDepth(&*parser))
+    st.exprId = exprId
+    const id = try BodyChecker.addStmt(&mut *parser, st)
+    try outStmts.push(id)
+    return .Ok(true)
+  }
+
+  /// Evaluates the operand `exprId` without an access to the object that it names.
+  fn evaluateAddress(parser: &mut Parser, exprId: u32, outStmts: &mut Vec<u32>, session: &mut DeclSession) -> Result<bool, AllocError> {
+    const object = parser.typed.getExpr(exprId)
+    if (object.isBitField || object.kind == ExprKind.DeclRef) { return .Ok(true) }
+    var address = TT.makeExpr(ExprKind.UnaryOp, try session.types.pointerTo(object.ty), object.span)
+    address.unaryOp = TT.UnaryOpKind.AddrOf
+    address.lhs = exprId
+    const id = try parser.typed.addExpr(address)
+    return BodyChecker.addExprStmt(&mut *parser, id, &mut *outStmts)
   }
 
   fn parseLabeledStmt(
@@ -1638,7 +1719,7 @@ impl BodyChecker {
       && (statementWord(spelling, "asm")
       || statementWord(spelling, "__asm")
       || statementWord(spelling, "__asm__")))) {
-      return BodyChecker.parseAsmStmt(&mut *parser, startSpan, vlaDepth, session.types.voidType(), chunkPool, embedPool, idents)
+      return BodyChecker.parseAsmStmt(&mut *parser, startSpan, vlaDepth, &mut *session, chunkPool, embedPool, idents)
     }
 
     // GNU `__extension__` prefix on statements (`EXT-1`).

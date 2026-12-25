@@ -423,6 +423,21 @@ fn sameInteger(constant: &ConstVal, value: I128) -> bool {
   return (known.isSigned ? known.signedVal : known.unsignedVal.toI128Bits()).equals(value)
 }
 
+// Whether `name` is a library function whose result is not an `int`. Without its header, a call as
+// one that returns `int` would lose part of the result.
+fn returnsOtherThanInt(name: &[u8]) -> bool {
+  const names: [47]&[u8] = {
+    "malloc", "calloc", "realloc", "free", "alloca", "strdup", "strndup", "strcpy", "strncpy", "strcat", "strncat",
+    "strchr", "strrchr", "strstr", "strpbrk", "strtok", "strerror", "strlen", "strspn", "strcspn", "memcpy", "memmove",
+    "memset", "memchr", "getenv", "fopen", "freopen", "tmpfile", "fgets", "gets", "fread", "fwrite", "atof", "strtod",
+    "strtol", "strtoul", "bsearch", "sqrt", "sin", "cos", "tan", "exp", "log", "pow", "fabs", "floor", "ceil",
+  }
+  for (var i = 0usize; i < 47; i++) {
+    if (sameBytes(name, names[i])) { return true }
+  }
+  return false
+}
+
 pub fn isAtLeastC99(mode: LanguageMode) -> bool {
   return match mode.standard {
     CStandard.C90 => false,
@@ -1177,6 +1192,8 @@ impl Parser {
       }
       try self.chunkCachedDiags.push(CachedDeclDiag {
         .tokenIndex = span.tokenIndex,
+        .lineCount = span.endLine - span.line,
+        .width = span.endLine == span.line ? span.endCol - span.col : span.endCol,
         .diagCode = @cast<u16>(code.ordinal()),
         .warnGroup = 0,
         .defaultSeverity = sev,
@@ -1214,6 +1231,8 @@ impl Parser {
       }
       try self.chunkCachedDiags.push(CachedDeclDiag {
         .tokenIndex = span.tokenIndex,
+        .lineCount = span.endLine - span.line,
+        .width = span.endLine == span.line ? span.endCol - span.col : span.endCol,
         .diagCode = @cast<u16>(code.ordinal()),
         .warnGroup = 0,
         .defaultSeverity = sev,
@@ -1867,7 +1886,7 @@ impl Parser {
 
   /// Simple assignment and scalar initialization use the same conversion constraints.
   /// Decay arrays and functions before testing the RHS, preserving null pointer constants.
-  fn checkAssignment(
+  pub fn checkAssignment(
     self: &mut Self,
     dst: TypeId,
     rhs: &TT.TypedExpr,
@@ -2372,7 +2391,7 @@ impl Parser {
   }
 
   /// Checks that `expr` is a modifiable lvalue (6.3.2.1p1, 6.5.16p2). Returns whether it is.
-  fn checkModifiable(self: &mut Self, expr: &TT.TypedExpr, session: &mut DeclSession, idents: &IdentTable) -> Result<bool, AllocError> {
+  pub fn checkModifiable(self: &mut Self, expr: &TT.TypedExpr, session: &mut DeclSession, idents: &IdentTable) -> Result<bool, AllocError> {
     const none = TypeId.invalid()
     const isArray = session.types.node(session.types.lvalueConvert(expr.ty)).kind == TypeKind.Array
     var problem = ""
@@ -2524,6 +2543,60 @@ impl Parser {
     return .Ok(lhsId)
   }
 
+  /// The value of `operandId` as the record type `ty`, where GNU C has such a cast.
+  fn castToRecord(self: &mut Self, operandId: u32, ty: TypeId, span: Span, session: &mut DeclSession) -> Result<Option<u32>, AllocError> {
+    const operand = self.typed.getExpr(operandId)
+    const fromTy = try session.types.decay(operand.ty)
+    const from = session.types.lvalueConvert(fromTy)
+    if (session.types.isCompatible(ty, from, &self.target, self.mode)) {
+      var ex = TT.makeExpr(ExprKind.Cast, ty, span)
+      ex.lhs = operandId
+      return .Ok(.Some(try self.typed.addExpr(ex)))
+    }
+    const tag = session.types.node(ty).tag
+    if (session.types.tagRecord(tag).kind != TypeTagKind.Union) { return .Ok(.None) }
+    const count = session.types.tagRecord(tag).fields.len()
+    for (var i = 0usize; i < count; i++) {
+      const memberTy = session.types.tagRecord(tag).fields.asSlice()[i].ty
+      if (!session.types.isCompatible(session.types.lvalueConvert(memberTy), from, &self.target, self.mode)) { continue }
+      const memberInit = try self.typed.addInit(TypedInit {
+        .kind = InitKind.Expr,
+        .ty = memberTy,
+        .exprId = operandId,
+        .itemsStart = 0,
+        .itemsLen = 0,
+        .activeUnionMember = -1,
+        .embedRunId = 0,
+        .embedByteCount = 0,
+        .baseInit = NO_INIT,
+        .isConst = operand.isConstExpr,
+        .constValIdx = operand.constValIdx,
+        .span = operand.span,
+      })
+      const itemsStart = @cast<u32>(self.typed.initItems.len())
+      try self.typed.initItems.push(TT.InitItem { .index = @cast<u32>(i), .initId = memberInit })
+      const init = try self.typed.addInit(TypedInit {
+        .kind = InitKind.Aggregate,
+        .ty = ty,
+        .exprId = NO_EXPR,
+        .itemsStart = itemsStart,
+        .itemsLen = 1,
+        .activeUnionMember = @cast<i32>(i),
+        .embedRunId = 0,
+        .embedByteCount = 0,
+        .baseInit = NO_INIT,
+        .isConst = operand.isConstExpr,
+        .constValIdx = NO_CONST,
+        .span = span,
+      })
+      var ex = TT.makeExpr(ExprKind.CompoundLit, ty, span)
+      ex.lhs = init
+      ex.isConstExpr = operand.isConstExpr
+      return .Ok(.Some(try self.typed.addExpr(ex)))
+    }
+    return .Ok(.None)
+  }
+
   fn parseCastExpr(
     self: &mut Self,
     session: &mut DeclSession,
@@ -2636,6 +2709,11 @@ impl Parser {
               || (session.types.isFloating(fromTy) && session.types.isPointer(dstUnqual))) {
               try Parser.emitDiag(&mut *self, DiagCode.InvalidFloatPointerCast, castSpan)
               return .Ok(try self.typed.addExpr(TT.makeExpr(ExprKind.Error, dstUnqual, castSpan)))
+            }
+            // GNU C also casts a record to its own type, and a value to a union with a member of
+            // its type (`EXT-1`).
+            if (self.mode.gnuExtensions && session.types.isRecord(dstUnqual)) {
+              if let .Some(id) = try Parser.castToRecord(&mut *self, operandId, dstUnqual, castSpan, &mut *session) { return .Ok(id) }
             }
             // Non-scalar cast (`CV-9`, C0107).
             if (!session.types.isScalar(dstUnqual) || !session.types.isScalar(fromTy)) {
@@ -2834,11 +2912,14 @@ impl Parser {
           }
         }
       }
-      if (!targetTy.isValid() || session.types.isFunction(targetTy) || !session.types.isComplete(targetTy)) {
+      // GNU C counts `void` and functions as one byte.
+      const isByte = self.mode.gnuExtensions && targetTy.isValid()
+      && (session.types.isVoid(targetTy) || session.types.isFunction(targetTy))
+      if (!isByte && (!targetTy.isValid() || session.types.isFunction(targetTy) || !session.types.isComplete(targetTy))) {
         try Parser.emitDiag(&mut *self, DiagCode.SizeofOrAlignofInvalidOperand, fullSpan)
         return .Ok(try self.typed.addExpr(TT.makeExpr(ExprKind.Error, sizeTy, fullSpan)))
       }
-      const sz: u64 = match try Layout.typeLayout(self.alloc, &session.types, targetTy, &self.target) {
+      const sz: u64 = isByte ? 1u64 : match try Layout.typeLayout(self.alloc, &session.types, targetTy, &self.target) {
         .Some(tl) => tl.size,
         .None => 0,
       }
@@ -3271,7 +3352,8 @@ impl Parser {
           if (Type.isVariant(agg, .Aggregate)) {
             const ap = &Type.payload(agg, .Aggregate)
             if (ap.isUnion && ap.activeUnionMember != @cast<i32>(found.fieldIndex)) {
-              if (self.unevaluatedDepth == 0) {
+              // Outside a constant this reads the bytes of the other member (6.5.2.3p3).
+              if (self.unevaluatedDepth == 0 && base.isNamedConst) {
                 try Parser.emitDiag(&mut *self, DiagCode.ConstExprNonActiveUnionMember, fullSpan)
                 ex.kind = ExprKind.Error
               }
@@ -4234,6 +4316,23 @@ impl Parser {
     return .Ok(try self.typed.addExpr(call))
   }
 
+  /// Declares `name` in the current block as `extern int name();`, which C90 does for the callee of
+  /// a call without a declaration (C90 6.3.2.2), and refers to it.
+  fn declareImplicitly(self: &mut Self, name: u32, span: Span, session: &mut DeclSession) -> Result<u32, AllocError> {
+    const noParams = Vec<TypeId>.new(self.alloc)
+    const ty = try session.types.functionOf(session.types.intType(), noParams, false, false, FuncAttrs.none())
+    const localIdx = try self.body.addExtern(name, DeclKind.Function, ty, SC_EXTERN, NO_INIT, NO_CONST, 0, span, span)
+    const digest = Scope.computeDeclDigest(DeclKind.Function, Linkage.External, typeDigest(&session.types, ty), false, false, 0)
+    _ = try ScopeTable.declareOrdinary(&mut self.scope, name, DeclKind.Function, Linkage.External, ty.index, localIdx, digest, span.toLoc(), false, false)
+    var ex = TT.makeExpr(ExprKind.DeclRef, ty, span)
+    ex.symIdent = name
+    ex.declId = localIdx
+    ex.declScopeDepth = ScopeTable.depth(&self.scope)
+    ex.declLinkage = Linkage.External
+    ex.declKind = DeclKind.Function
+    return self.typed.addExpr(ex)
+  }
+
   fn parsePrimaryExpr(
     self: &mut Self,
     session: &mut DeclSession,
@@ -4570,6 +4669,12 @@ impl Parser {
         }
         return .Ok(try self.typed.addExpr(ex))
       } else {
+        const next = try Parser.peek(&mut *self, chunkPool, embedPool, idents)
+        const isPreC99 = self.mode.standard == CStandard.C90 || self.mode.standard == CStandard.C94
+        if (isPreC99 && isPunct(next, Tok.TK_LPAREN) && !ScopeTable.isFileScope(&self.scope)
+          && !returnsOtherThanInt(idents.spelling(refIdent))) {
+          return Parser.declareImplicitly(&mut *self, refIdent, sp, &mut *session)
+        }
         const idSpell = idents.spelling(refIdent)
         const isRemovedC23 = (self.mode.isC23() && sameBytes(idSpell, "ATOMIC_VAR_INIT"))
         || (self.mode.standard != CStandard.C90 && self.mode.standard != CStandard.C94
@@ -6033,7 +6138,12 @@ impl Parser {
     embedPool: &EmbedPool,
     idents: &IdentTable
   ) -> Result<TypeId, AllocError> {
+    const errorsBefore = self.errorCount
     const specs = try Parser.parseDeclSpecs(&mut *self, true, &mut *session, chunkPool, embedPool, idents)
+    if (!specs.hasExplicitType && self.errorCount == errorsBefore) {
+      const found = try Parser.peek(&mut *self, chunkPool, embedPool, idents)
+      try Parser.emitDiag(&mut *self, DiagCode.UnexpectedToken, Span.fromToken(found))
+    }
     const decl = try Parser.parseDeclarator(&mut *self, specs.ty, true, &mut *session, chunkPool, embedPool, idents)
     return Parser.reshaped(&mut *self, decl.ty, &decl.attrs, decl.nameSpan, &mut *session)
   }
@@ -6417,6 +6527,7 @@ impl Parser {
           // Prototyped parameter-type-list.
           var sawVoidParam = false
           var voidParamSpan = Span.fromToken(firstP)
+          const errorsBefore = self.errorCount
           while (true) {
             const curP = try Parser.peek(&mut *self, chunkPool, embedPool, idents)
             if (isPunct(curP, Tok.TK_ELLIPSIS)) {
@@ -6453,7 +6564,9 @@ impl Parser {
               pvri = pvri + 1usize
             }
             if (pDecl.name != Ident.NONE) {
-              if let .Some(_) = ScopeTable.lookupOrdinaryInCurrentScope(&self.scope, pDecl.name) {
+              const isRepeated = ScopeTable.lookupOrdinaryInCurrentScope(&self.scope, pDecl.name)
+              // An unknown type name reads as a parameter name. It has been reported.
+              if (Type.isVariant(&isRepeated, .Some) && self.errorCount == errorsBefore) {
                 try Parser.emitDiag(&mut *self, DiagCode.Redefinition, pDecl.nameSpan)
               }
               const pDig = Scope.computeDeclDigest(DeclKind.Object, Linkage.None, typeDigest(&session.types, localAdjTy), false, false, 0)
@@ -7562,7 +7675,7 @@ impl Parser {
   ) -> Result<bool, AllocError> {
     const kwTok = try Parser.next(&mut *self, chunkPool, embedPool, idents)
     const startSpan = Span.fromToken(kwTok)
-    const isPreC11 = !isAtLeastC11(self.mode)
+    const isPreC11 = !isAtLeastC11(self.mode) && !self.mode.gnuExtensions
     if (isPreC11) {
       try Parser.emitDiag(&mut *self, DiagCode.FeatureRequiresC11, startSpan)
     }
@@ -7578,7 +7691,7 @@ impl Parser {
     }
     const rp = try Parser.expectPunct(&mut *self, Tok.TK_RPAREN, chunkPool, embedPool, idents)
     const assertSpan = Span.merge(startSpan, Span.fromToken(rp))
-    if (!hasMsg && !self.mode.isC23() && !isPreC11) {
+    if (!hasMsg && !self.mode.isC23() && !self.mode.gnuExtensions && !isPreC11) {
       try Parser.emitDiag(&mut *self, DiagCode.FeatureRequiresC23, assertSpan)
     }
     try Parser.requirePunct(&mut *self, Tok.TK_SEMI, chunkPool, embedPool, idents)
@@ -8536,15 +8649,16 @@ pub fn parseTranslationUnit(
                 if (code.defaultSeverity() == Severity.Error) {
                   parser.errorCount = parser.errorCount + 1
                 }
+                const at = TokenStream.lineColAt(&parser.stream, chunkPool, rd.loc)
                 try parser.diags.push(ParserDiag {
                   .code = code,
                   .span = Span {
                     .chunkInstance = rd.loc.chunkInstance,
                     .tokenIndex = rd.loc.tokenIndex,
-                    .line = 1,
-                    .col = 1,
-                    .endLine = 1,
-                    .endCol = 2,
+                    .line = at.line,
+                    .col = at.col,
+                    .endLine = at.line + rd.lineCount,
+                    .endCol = rd.lineCount == 0 ? at.col + rd.width : rd.width,
                   },
                   .hasNote = rd.hasNote,
                   .noteLoc = rd.noteLoc,

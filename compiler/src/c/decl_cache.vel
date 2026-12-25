@@ -100,6 +100,9 @@ pub struct CachedBodyRange {
 /// One warning-option-free diagnostic stored relative to its chunk (§4.0, §4.3).
 pub struct CachedDeclDiag {
   pub tokenIndex: u32,
+  /// How far the span ends below its first line, and its width, or the end column when it does.
+  pub lineCount: u32,
+  pub width: u32,
   pub diagCode: u16,
   pub warnGroup: u16,
   pub defaultSeverity: u8,
@@ -121,6 +124,8 @@ pub struct ReplayedBody {
 /// Replayed diagnostic bound to the current unit's `chunkInstance` with its outer note resolved.
 pub struct ResolvedDeclDiag {
   pub loc: SourceLoc,
+  pub lineCount: u32,
+  pub width: u32,
   pub diagCode: u16,
   pub warnGroup: u16,
   pub defaultSeverity: u8,
@@ -591,6 +596,8 @@ impl DeclCacheStore {
       }
       try resolvedDiags.push(ResolvedDeclDiag {
         .loc = SourceLoc { .chunkInstance = chunkInstance, .tokenIndex = cd.tokenIndex },
+        .lineCount = cd.lineCount,
+        .width = cd.width,
         .diagCode = cd.diagCode,
         .warnGroup = cd.warnGroup,
         .defaultSeverity = cd.defaultSeverity,
@@ -728,6 +735,8 @@ test "c.decl_cache fast-path hit, pragma-change invalidation, slow-path hit, and
   }))
   _ = expectOk(builder.addDiag(CachedDeclDiag {
     .tokenIndex = 3,
+    .lineCount = 0,
+    .width = 1,
     .diagCode = 1,
     .warnGroup = 0,
     .defaultSeverity = 1,

@@ -4,7 +4,7 @@ import c.diag { DiagCode }
 import c.pragma_state { StdcPragmaState }
 import c.scope { DeclKind }
 import c.type { TypeId }
-import c.typed_tree { Span, TypedUnit }
+import c.typed_tree { NO_DECL, NO_EXPR, Span, TypedUnit }
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
@@ -352,6 +352,45 @@ impl BodyState {
       .vlaDepthAtDef = 0,
       .vlaStackStart = 0,
       .vlaStackLen = 0,
+      .span = span,
+    })
+    return .Ok(id)
+  }
+
+  /// Records a declaration with linkage in a block, for the reconciliation at the end of the unit.
+  pub fn addExtern(
+    self: &mut Self,
+    name: u32,
+    kind: DeclKind,
+    ty: TypeId,
+    storageClass: u32,
+    initId: u32,
+    constValIdx: u32,
+    alignment: u32,
+    nameSpan: Span,
+    span: Span
+  ) -> Result<u32, AllocError> {
+    try self.blockExterns.push(BlockExternRecord { .name = name, .kind = kind, .ty = ty, .span = nameSpan })
+    const id = @cast<u32>(self.localDecls.len())
+    try self.localDecls.push(LocalDecl {
+      .inferred = false,
+      .localId = id,
+      .name = name,
+      .ty = ty,
+      .storageClass = storageClass,
+      .initId = initId,
+      .constValIdx = constValIdx,
+      .alignasBytes = alignment,
+      .isParam = false,
+      .paramIndex = 0,
+      .isStaticLocal = false,
+      .staticLocalIdx = NO_DECL,
+      .isExtern = true,
+      .isVla = false,
+      .vlaDimsStart = 0,
+      .vlaDimsLen = 0,
+      .vlaScopeId = 0,
+      .cleanupExprId = NO_EXPR,
       .span = span,
     })
     return .Ok(id)
