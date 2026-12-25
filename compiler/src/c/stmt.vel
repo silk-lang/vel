@@ -33,7 +33,7 @@ import c.ident as Ident { IdentTable }
 import c.int128 { I128 }
 import c.literal { Keyword }
 import c.macro_table { ChunkPool, PpToken }
-import c.parser as P { DeclSession, Parser, ParserDiag }
+import c.parser as P { DeclSession, DeclSpecResult, DeclaratorResult, Parser, ParserDiag }
 import c.pragma_state { StdcPragmaState }
 import c.scope { BodyScope, DeclKind, Linkage, ScopeKind, ScopeTable }
 import c.standard { LanguageMode }
@@ -518,6 +518,48 @@ impl BodyChecker {
     return .Ok(.None)
   }
 
+  /// Checks the specifiers of a block-scope declarator (6.7.4p2, 6.7.5p5), and that its identifier
+  /// is not already declared in the block, except again with linkage or as the same type (6.7p3).
+  fn checkBlockDeclarator(
+    parser: &mut Parser,
+    specs: &DeclSpecResult,
+    decl: &DeclaratorResult,
+    ty: TypeId,
+    session: &mut DeclSession,
+    idents: &IdentTable,
+  ) -> Result<bool, AllocError> {
+    const isTypedef = (specs.storageClass & SC_TYPEDEF) != 0
+    const isFunction = !isTypedef && session.types.isFunction(ty)
+    if (!isFunction) {
+      if (specs.isInline) {
+        try Parser.emitDiag(&mut *parser, DiagCode.FunctionSpecifierOnNonFunction, specs.inlineSpan)
+      }
+      if (specs.isNoreturn) {
+        try Parser.emitDiag(&mut *parser, DiagCode.FunctionSpecifierOnNonFunction, specs.noreturnSpan)
+      }
+      if (!isTypedef) { try Parser.checkAlignas(&mut *parser, &*specs, ty, &*session) }
+    }
+    if let .Some(prev) = ScopeTable.lookupOrdinaryInCurrentScope(&parser.scope, decl.name) {
+      const prevTy = TypeId { .index = prev.typeId }
+      const hasLinkage = isFunction || (specs.storageClass & SC_EXTERN) != 0
+      const isSame = session.types.isCompatible(prevTy, ty, &parser.target, parser.mode)
+      var code = DiagCode.Redefinition
+      if (isTypedef != (prev.kind == DeclKind.Typedef) || prev.kind == DeclKind.EnumConst) {
+        code = DiagCode.RedeclarationDifferentKind
+      } else if (isTypedef) {
+        if (isSame && (P.isAtLeastC11(parser.mode) || parser.mode.gnuExtensions)) { return .Ok(true) }
+        code = isSame ? DiagCode.TypedefRedefinedPreC11 : DiagCode.TypedefRedefinedDifferentType
+      } else if (hasLinkage != (prev.linkage != Linkage.None)) {
+        code = DiagCode.ConflictingLinkage
+      } else if (hasLinkage) {
+        if (isSame) { return .Ok(true) }
+        code = DiagCode.IncompatibleRedeclaration
+      }
+      try Parser.emitDiag(&mut *parser, code, decl.nameSpan)
+    }
+    return BodyChecker.drainParserDiags(&mut *parser)
+  }
+
   /// Parses one block-scope declaration (may contain multiple init-declarators) and appends
   /// `StmtKind.Decl` statement IDs to `outStmts`.
   fn parseBlockDeclaration(
@@ -600,19 +642,74 @@ impl BodyChecker {
         }
       }
 
+      try BodyChecker.checkBlockDeclarator(&mut *parser, &specs, &decl, finalTy, &mut *session, idents)
+
+      // An object gets its record first: its initializer may refer to it, and a statement
+      // expression there may declare other objects.
+      const isObject = !isTypedef && !isExtern && decl.name != Ident.NONE && !session.types.isFunction(finalTy)
+      const objectIdx = @cast<u32>(parser.body.localDecls.len())
+      const staticIdx = isObject && isStatic ? @cast<u32>(parser.body.staticLocals.len()) : NO_DECL
+      if (isObject) {
+        try parser.body.localDecls.push(LocalDecl {
+          .inferred = isAutoInference,
+          .localId = objectIdx,
+          .name = decl.name,
+          .ty = finalTy,
+          .storageClass = specs.storageClass,
+          .initId = NO_INIT,
+          .constValIdx = NO_CONST,
+          .alignasBytes = localAlign,
+          .isParam = false,
+          .paramIndex = 0,
+          .isStaticLocal = isStatic,
+          .staticLocalIdx = staticIdx,
+          .isExtern = false,
+          .isVla = isVla,
+          .vlaDimsStart = 0,
+          .vlaDimsLen = 0,
+          .vlaScopeId = 0,
+          .cleanupExprId = NO_EXPR,
+          .span = decl.span,
+        })
+      }
+      if (staticIdx != NO_DECL) {
+        var symbol = try ByteBuf.fromSlice(parser.alloc, "__c_sl_")
+        try symbol.pushBytes(IdentTable.spelling(idents, parser.body.funcName))
+        try symbol.pushBytes("_")
+        try appendDecimalU32(&mut symbol, staticIdx)
+        const isCst = isConstQualified(&session.types, finalTy) || isConstexpr
+        if (!isCst) { parser.body.definesModifiableStaticLocal = true }
+        try parser.body.staticLocals.push(StaticLocalRecord {
+          .localId = objectIdx,
+          .name = decl.name,
+          .linkSymbol = symbol,
+          .ty = finalTy,
+          .initId = NO_INIT,
+          .constValIdx = NO_CONST,
+          .alignasBytes = localAlign,
+          .isThreadLocal = isThreadLocal,
+          .isConst = isCst,
+          .isModifiable = !isCst,
+          .span = decl.span,
+        })
+      }
+
       // Underspecified C23 `auto` / `constexpr` hides name during its own initializer (`CON-1`).
       const hideDuringInit = (isAutoInference || isConstexpr) && decl.name != Ident.NONE
       if (hideDuringInit) {
         try ScopeTable.beginUnderspecified(&mut parser.scope, decl.name)
-      } else if (!isTypedef && !isExtern && decl.name != Ident.NONE && !session.types.isFunction(finalTy)) {
+      } else if (isObject) {
         // C23 6.2.1p7: a normal declarator's identifier enters scope immediately after its
         // declarator, BEFORE its initializer (e.g. `T *p = malloc(sizeof(*p))`).
-        const preLocalIdx = @cast<u32>(parser.body.localDecls.len())
-        _ = try ScopeTable.declareOrdinary(&mut parser.scope, decl.name, DeclKind.Object, Linkage.None, finalTy.index, preLocalIdx, localDeclDigest(), decl.nameSpan.toLoc(), false, true)
+        _ = try ScopeTable.declareOrdinary(&mut parser.scope, decl.name, DeclKind.Object, Linkage.None, finalTy.index, objectIdx, localDeclDigest(), decl.nameSpan.toLoc(), false, true)
       }
 
       if (try Parser.consumePunct(&mut *parser, Tok.TK_EQ, chunkPool, embedPool, idents)) {
-        if (isAutoInference) {
+        if (isTypedef || session.types.isFunction(finalTy)) {
+          const eId = try Parser.parseAssignExpr(&mut *parser, &mut *session, chunkPool, embedPool, idents)
+          try Parser.emitDiag(&mut *parser, DiagCode.InitializerOnExternOrTypedef, parser.typed.getExpr(eId).span)
+          try BodyChecker.drainParserDiags(&mut *parser)
+        } else if (isAutoInference) {
           const eId = try Parser.parseAssignExpr(&mut *parser, &mut *session, chunkPool, embedPool, idents)
           try BodyChecker.drainParserDiags(&mut *parser)
           const ex = parser.typed.getExpr(eId)
@@ -636,6 +733,7 @@ impl BodyChecker {
           constValIdx = ex.constValIdx
         } else {
           const requireConst = isStatic || isThreadLocal || isConstexpr
+          const errorsBefore = parser.errorCount
           initId = try Parser.parseInitializerForStorage(&mut *parser, finalTy, isConstexpr, requireConst, requireConst, &mut *session, chunkPool, embedPool, idents)
           try BodyChecker.drainParserDiags(&mut *parser)
           const ti = parser.typed.getInit(initId)
@@ -644,7 +742,7 @@ impl BodyChecker {
           if (isExtern) {
             try BodyChecker.emit(&mut *parser, BodyDiagKind.InvalidBlockStorageClass, true, Span.merge(specs.span, ti.span))
           }
-          if (isStatic && !ti.isConst && ti.kind != InitKind.Zero && ti.kind != InitKind.EmbedRun && ti.kind != InitKind.StringLit) {
+          if (isStatic && parser.errorCount == errorsBefore && !ti.isConst && ti.kind != InitKind.Zero && ti.kind != InitKind.EmbedRun && ti.kind != InitKind.StringLit) {
             try BodyChecker.emit(&mut *parser, BodyDiagKind.StaticLocalInitNotConst, true, ti.span)
           }
           // `IN-5`: empty `{}` initializer is valid on VLAs in C23; non-empty init on VLA is rejected.
@@ -747,55 +845,20 @@ impl BodyChecker {
           })
           _ = try ScopeTable.declareOrdinary(&mut parser.scope, decl.name, dKind, Linkage.External, finalTy.index, localIdx, localDeclDigest(), decl.nameSpan.toLoc(), false, false)
         } else {
-          const localIdx = @cast<u32>(parser.body.localDecls.len())
-          var slIdx = NO_DECL
-          if (isStatic) {
-            slIdx = @cast<u32>(parser.body.staticLocals.len())
-            var sym = try ByteBuf.fromSlice(parser.alloc, "__c_sl_")
-            try sym.pushBytes(IdentTable.spelling(idents, parser.body.funcName))
-            try sym.pushBytes("_")
-            try appendDecimalU32(&mut sym, slIdx)
-            const isCst = isConstQualified(&session.types, finalTy) || isConstexpr
-            const isMod = !isCst
-            if (isMod) {
-              parser.body.definesModifiableStaticLocal = true
-            }
-            try parser.body.staticLocals.push(StaticLocalRecord {
-              .localId = localIdx,
-              .name = decl.name,
-              .linkSymbol = sym,
-              .ty = finalTy,
-              .initId = initId,
-              .constValIdx = constValIdx,
-              .alignasBytes = localAlign,
-              .isThreadLocal = isThreadLocal,
-              .isConst = isCst,
-              .isModifiable = isMod,
-              .span = decl.span,
-            })
+          const localIdx = objectIdx
+          if (staticIdx != NO_DECL) {
+            const record = &mut parser.body.staticLocals.asMutSlice()[@cast<usize>(staticIdx)]
+            record.ty = finalTy
+            record.initId = initId
+            record.constValIdx = constValIdx
           }
-
-          try parser.body.localDecls.push(LocalDecl {
-            .inferred = isAutoInference,
-            .localId = localIdx,
-            .name = decl.name,
-            .ty = finalTy,
-            .storageClass = specs.storageClass,
-            .initId = initId,
-            .constValIdx = constValIdx,
-            .alignasBytes = localAlign,
-            .isParam = false,
-            .paramIndex = 0,
-            .isStaticLocal = isStatic,
-            .staticLocalIdx = slIdx,
-            .isExtern = false,
-            .isVla = isVla,
-            .vlaDimsStart = vlaDimsStart,
-            .vlaDimsLen = vlaDimsLen,
-            .vlaScopeId = vlaId,
-            .cleanupExprId = NO_EXPR,
-            .span = decl.span,
-          })
+          const local = &mut parser.body.localDecls.asMutSlice()[@cast<usize>(localIdx)]
+          local.ty = finalTy
+          local.initId = initId
+          local.constValIdx = constValIdx
+          local.vlaDimsStart = vlaDimsStart
+          local.vlaDimsLen = vlaDimsLen
+          local.vlaScopeId = vlaId
           _ = try ScopeTable.declareOrdinary(&mut parser.scope, decl.name, dKind, linkage, finalTy.index, localIdx, localDeclDigest(), decl.nameSpan.toLoc(), false, true)
           ScopeTable.setAlignment(&mut parser.scope, decl.name, localAlign)
           const cleanupAttr = (decl.attrs.cleanup != 0) ? decl.attrs.cleanup : specs.attrs.cleanup
@@ -804,9 +867,7 @@ impl BodyChecker {
             try BodyChecker.drainParserDiags(&mut *parser)
             parser.body.localDecls.asMutSlice()[@cast<usize>(localIdx)].cleanupExprId = cleanupCall
           }
-          if (isConstexpr && constValIdx != NO_CONST) {
-            try Parser.recordConstexprVal(&mut *parser, decl.name, constValIdx)
-          }
+          if (isConstexpr) { ScopeTable.setConstant(&mut parser.scope, decl.name, constValIdx) }
           // Static locals are initialized once statically in `LowerData`, not at runtime.
           if (!isStatic) {
             var st = makeStmt(StmtKind.Decl, decl.span, BodyChecker.currentVlaDepth(&*parser))
@@ -1778,7 +1839,8 @@ pub fn parseFunctionBody(
     TokenStream.resetToRange(&mut parser.stream, body.bodyRange)
   }
 
-  const rootStmt = try BodyChecker.parseCompoundStmt(&mut parser, true, session, chunkPool, embedPool, idents)
+  // A body is one block with the parameters (6.2.1p4).
+  const rootStmt = try BodyChecker.parseCompoundStmt(&mut parser, false, session, chunkPool, embedPool, idents)
   try BodyChecker.drainParserDiags(&mut parser)
   ScopeTable.popScope(&mut parser.scope)
 

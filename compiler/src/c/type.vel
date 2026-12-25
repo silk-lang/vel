@@ -2228,6 +2228,18 @@ impl TypeArena {
     return self.topQuals(ty).isAtomic()
   }
 
+  /// Whether a record type, or an array of them, has a `const` member at any depth (6.3.2.1p1).
+  pub fn hasConstMember(self: &Self, ty: TypeId) -> bool {
+    const n = self.node(self.lvalueConvert(ty))
+    if (n.kind == TypeKind.Array) { return self.hasConstMember(n.inner) }
+    if (n.kind != TypeKind.Tag) { return false }
+    const fields = self.tagRecord(n.tag).fields.asSlice()
+    for (var i = 0usize; i < fields.len; i++) {
+      if (self.topQuals(fields[i].ty).isConst() || self.hasConstMember(fields[i].ty)) { return true }
+    }
+    return false
+  }
+
   pub fn isComplete(self: &Self, ty: TypeId) -> bool {
     const u = self.lvalueConvert(ty)
     const n = self.node(u)

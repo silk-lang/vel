@@ -343,6 +343,9 @@ struct MemberLookupResult {
   bitWidth: u32,
 }
 
+/// Marks the symbol id of a static local's address. The rest is its index in the function.
+const LOCAL_SYMBOL: u32 = 0x40000000
+
 /// Mutable parser state for a translation unit or an isolated function-body task (§3.2).
 pub owned struct Parser {
   pub alloc: AllocRef,
@@ -393,9 +396,6 @@ pub owned struct Parser {
   /// Per-file `alignas` table (parallels `ScopeTable.decls` via simple list).
   declAlignasNames: Vec<u32>,
   declAlignasVals: Vec<u32>,
-  /// Per-file `constexpr` table for fast named-constant lookup.
-  declConstexprNames: Vec<u32>,
-  declConstexprVals: Vec<u32>,
   declFuncSpecsNames: Vec<u32>,
   declIsKrFunc: Vec<bool>,
 }
@@ -415,6 +415,12 @@ pub fn sameBytes(a: &[u8], b: &[u8]) -> bool {
     i = i + 1usize
   }
   return true
+}
+
+fn sameInteger(constant: &ConstVal, value: I128) -> bool {
+  if (!Type.isVariant(constant, .Int)) { return false }
+  const known = &Type.payload(constant, .Int)
+  return (known.isSigned ? known.signedVal : known.unsignedVal.toI128Bits()).equals(value)
 }
 
 pub fn isAtLeastC99(mode: LanguageMode) -> bool {
@@ -1143,8 +1149,6 @@ impl Parser {
       .returnTy = returnTy,
       .declAlignasNames = Vec<u32>.new(a),
       .declAlignasVals = Vec<u32>.new(a),
-      .declConstexprNames = Vec<u32>.new(a),
-      .declConstexprVals = Vec<u32>.new(a),
       .declFuncSpecsNames = Vec<u32>.new(a),
       .declIsKrFunc = Vec<bool>.new(a),
     })
@@ -1521,19 +1525,6 @@ impl Parser {
     return .Ok(true)
   }
 
-  fn getConstexprValIdx(self: &Self, name: u32) -> u32 {
-    const ns = self.declConstexprNames.asSlice()
-    const vs = self.declConstexprVals.asSlice()
-    var i = ns.len
-    while (i > 0usize) {
-      i = i - 1usize
-      if (ns[i] == name) {
-        return vs[i]
-      }
-    }
-    return NO_CONST
-  }
-
   /// Resolves the link symbol name for a file-scope constant address expression (`CE-3`),
   /// applying any GNU `__asm("label")` rename (`\x01<raw>` on Darwin Mach-O).
   fn resolveConstAddressSymbol(
@@ -1564,12 +1555,26 @@ impl Parser {
     return .Ok(try ByteBuf.fromSlice(self.alloc, IdentTable.spelling(idents, symIdent)))
   }
 
-  pub fn recordConstexprVal(self: &mut Self, name: u32, constIdx: u32) -> Result<bool, AllocError> {
-    if (constIdx != NO_CONST) {
-      try self.declConstexprNames.push(name)
-      try self.declConstexprVals.push(constIdx)
+  /// The address `addend` bytes into the object or function that `ref` names, as a constant of type
+  /// `ty`. An automatic object has none.
+  fn symbolAddress(
+    self: &Self,
+    ref: &TT.TypedExpr,
+    addend: i64,
+    ty: TypeId,
+    session: &DeclSession,
+    idents: &IdentTable
+  ) -> Result<Option<ConstVal>, AllocError> {
+    if (ref.declScopeDepth > 0 && ref.declKind == DeclKind.Object && ref.declLinkage == Linkage.None) {
+      if (@cast<usize>(ref.declId) >= self.body.localDecls.len()) { return .Ok(.None) }
+      const local = self.body.localDecls.asSlice()[@cast<usize>(ref.declId)].staticLocalIdx
+      if (local == NO_DECL) { return .Ok(.None) }
+      const record = &self.body.staticLocals.asSlice()[@cast<usize>(local)]
+      if (record.isThreadLocal) { return .Ok(.None) }
+      return .Ok(.Some(try ConstVal.address(self.alloc, LOCAL_SYMBOL | local, record.linkSymbol.asBytes(), addend, false, ty)))
     }
-    return .Ok(true)
+    const symbol = try Parser.resolveConstAddressSymbol(&*self, ref.symIdent, &*session, idents)
+    return .Ok(.Some(try ConstVal.address(self.alloc, ref.symIdent, symbol.asBytes(), addend, session.types.isFunction(ref.ty), ty)))
   }
 
   fn currentRoundMode(self: &Self) -> RoundMode {
@@ -1971,19 +1976,52 @@ impl Parser {
     const lhsId = try Parser.parseConditionalExpr(&mut *self, &mut *session, chunkPool, embedPool, idents)
     try Parser.ensurePeek(&mut *self, chunkPool, embedPool, idents)
     const tok = &self.stream.peekTok
+    const opSpan = Span.fromToken(*tok)
     var optOp: Option<BinaryOpKind> = .None
+    // The operator that a compound assignment applies.
+    var plain = BinaryOpKind.Assign
     if (tok.kind == CTokenKind.Punct) {
       if (tok.punct == Tok.TK_EQ) { optOp = .Some(BinaryOpKind.Assign) }
-      else if (tok.punct == Tok.TK_STAR_EQ) { optOp = .Some(BinaryOpKind.MulAssign) }
-      else if (tok.punct == Tok.TK_SLASH_EQ) { optOp = .Some(BinaryOpKind.DivAssign) }
-      else if (tok.punct == Tok.TK_PERCENT_EQ) { optOp = .Some(BinaryOpKind.ModAssign) }
-      else if (tok.punct == Tok.TK_PLUS_EQ) { optOp = .Some(BinaryOpKind.AddAssign) }
-      else if (tok.punct == Tok.TK_MINUS_EQ) { optOp = .Some(BinaryOpKind.SubAssign) }
-      else if (tok.punct == Tok.TK_LSHIFT_EQ) { optOp = .Some(BinaryOpKind.ShlAssign) }
-      else if (tok.punct == Tok.TK_RSHIFT_EQ) { optOp = .Some(BinaryOpKind.ShrAssign) }
-      else if (tok.punct == Tok.TK_AMP_EQ) { optOp = .Some(BinaryOpKind.AndAssign) }
-      else if (tok.punct == Tok.TK_CARET_EQ) { optOp = .Some(BinaryOpKind.XorAssign) }
-      else if (tok.punct == Tok.TK_PIPE_EQ) { optOp = .Some(BinaryOpKind.OrAssign) }
+      else if (tok.punct == Tok.TK_STAR_EQ) {
+        optOp = .Some(BinaryOpKind.MulAssign)
+        plain = BinaryOpKind.Mul
+      }
+      else if (tok.punct == Tok.TK_SLASH_EQ) {
+        optOp = .Some(BinaryOpKind.DivAssign)
+        plain = BinaryOpKind.Div
+      }
+      else if (tok.punct == Tok.TK_PERCENT_EQ) {
+        optOp = .Some(BinaryOpKind.ModAssign)
+        plain = BinaryOpKind.Mod
+      }
+      else if (tok.punct == Tok.TK_PLUS_EQ) {
+        optOp = .Some(BinaryOpKind.AddAssign)
+        plain = BinaryOpKind.Add
+      }
+      else if (tok.punct == Tok.TK_MINUS_EQ) {
+        optOp = .Some(BinaryOpKind.SubAssign)
+        plain = BinaryOpKind.Sub
+      }
+      else if (tok.punct == Tok.TK_LSHIFT_EQ) {
+        optOp = .Some(BinaryOpKind.ShlAssign)
+        plain = BinaryOpKind.Shl
+      }
+      else if (tok.punct == Tok.TK_RSHIFT_EQ) {
+        optOp = .Some(BinaryOpKind.ShrAssign)
+        plain = BinaryOpKind.Shr
+      }
+      else if (tok.punct == Tok.TK_AMP_EQ) {
+        optOp = .Some(BinaryOpKind.AndAssign)
+        plain = BinaryOpKind.BitAnd
+      }
+      else if (tok.punct == Tok.TK_CARET_EQ) {
+        optOp = .Some(BinaryOpKind.XorAssign)
+        plain = BinaryOpKind.BitXor
+      }
+      else if (tok.punct == Tok.TK_PIPE_EQ) {
+        optOp = .Some(BinaryOpKind.OrAssign)
+        plain = BinaryOpKind.BitOr
+      }
     }
     match optOp {
       .Some(op) => {
@@ -1993,10 +2031,23 @@ impl Parser {
         const lhs = self.typed.getExpr(lhsId)
         const rhs = self.typed.getExpr(rhsId)
         const resTy = session.types.lvalueConvert(lhs.ty)
-        if (op == BinaryOpKind.Assign && lhs.kind != ExprKind.Error && rhs.kind != ExprKind.Error) {
-          try Parser.checkAssignment(&mut *self, resTy, &rhs, &mut *session, idents)
+        const span = Span.merge(lhs.span, rhs.span)
+        var isValid = lhs.kind != ExprKind.Error && (try Parser.checkModifiable(&mut *self, &lhs, &mut *session, idents))
+        if (isValid && rhs.kind != ExprKind.Error) {
+          if (plain == BinaryOpKind.Assign) {
+            try Parser.checkAssignment(&mut *self, resTy, &rhs, &mut *session, idents)
+          } else {
+            const result = try Parser.binaryResultType(&mut *self, plain, &lhs, &rhs, opSpan, &mut *session, idents)
+            isValid = result.isValid()
+            if (isValid && !session.types.canAssign(resTy, result, false, &self.target, self.mode)) {
+              const rhsTy = try session.types.decay(rhs.ty)
+              _ = try Parser.rejectOperands(&mut *self, resTy, rhsTy, opSpan, span, &mut *session, idents)
+              isValid = false
+            }
+          }
         }
-        var ex = TT.makeExpr(ExprKind.BinaryOp, resTy, Span.merge(lhs.span, rhs.span))
+        if (!isValid) { return self.typed.addExpr(TT.makeExpr(ExprKind.Error, resTy, span)) }
+        var ex = TT.makeExpr(ExprKind.BinaryOp, resTy, span)
         ex.binaryOp = op
         ex.lhs = lhsId
         ex.rhs = rhsId
@@ -2056,7 +2107,9 @@ impl Parser {
     }
     const thenDec = try session.types.decay(thenEx.ty)
     const elseDec = try session.types.decay(elseEx.ty)
-    const resTy = match try session.types.conditionalResultType(
+    // GNU C lets one operand be `void`, which makes the result `void`.
+    const oneVoid = self.mode.gnuExtensions && session.types.isVoid(thenDec) != session.types.isVoid(elseDec)
+    const resTy = oneVoid ? session.types.voidType() : match try session.types.conditionalResultType(
       thenDec,
       elseDec,
       thenEx.isNullPtrConst,
@@ -2065,7 +2118,14 @@ impl Parser {
       self.mode
     ) {
       .Some(t) => t,
-      .None => thenDec,
+      .None => TypeId.invalid(),
+    }
+    if (!resTy.isValid()) {
+      const span = Span.merge(cond.span, elseEx.span)
+      if (thenEx.kind != ExprKind.Error && elseEx.kind != ExprKind.Error) {
+        try Parser.emitTypeDiag(&mut *self, DiagCode.ConditionalOperandsIncompatible, span, "incompatible operand types", thenDec, "and", elseDec, &mut *session, idents)
+      }
+      return self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), span))
     }
     var ex = TT.makeExpr(ExprKind.Conditional, resTy, Span.merge(cond.span, elseEx.span))
     ex.lhs = condId
@@ -2142,6 +2202,212 @@ impl Parser {
     return self.typed.addExpr(converted)
   }
 
+  /// Reports that no binary operator takes the operand types `lhsTy` and `rhsTy`. Returns no type.
+  fn rejectOperands(
+    self: &mut Self,
+    lhsTy: TypeId,
+    rhsTy: TypeId,
+    opSpan: Span,
+    fullSpan: Span,
+    session: &mut DeclSession,
+    idents: &IdentTable
+  ) -> Result<TypeId, AllocError> {
+    if (session.types.isArithmetic(lhsTy) && session.types.isArithmetic(rhsTy)
+      && (session.types.isDecimalFloat(lhsTy) || session.types.isDecimalFloat(rhsTy))) {
+      try Parser.emitDiag(&mut *self, DiagCode.DecimalBinaryFloatMix, fullSpan)
+    } else {
+      try Parser.emitTypeDiag(&mut *self, DiagCode.IncompatibleArithmeticOperands, opSpan, "invalid operands", lhsTy, "and", rhsTy, &mut *session, idents)
+    }
+    return .Ok(TypeId.invalid())
+  }
+
+  /// Checks that arithmetic on the pointer type `ty` knows the size of what it points to
+  /// (6.5.6p2). GNU C counts `void` and functions in bytes.
+  fn checkPointee(self: &mut Self, ty: TypeId, span: Span, session: &mut DeclSession, idents: &IdentTable) -> Result<bool, AllocError> {
+    const pointee = session.types.node(session.types.unqualified(ty)).inner
+    if (session.types.isVoid(pointee) || session.types.isFunction(pointee)
+      || (try Parser.isCompleteHere(&mut *self, pointee, &*session))) { return .Ok(true) }
+    try Parser.emitTypeDiag(&mut *self, DiagCode.IncompleteTypeNotAllowed, span, "arithmetic on a pointer to incomplete type", pointee, "", TypeId.invalid(), &mut *session, idents)
+    return .Ok(false)
+  }
+
+  /// The type of `lhs op rhs`, or no type after an error (6.5.5 to 6.5.14).
+  fn binaryResultType(
+    self: &mut Self,
+    op: BinaryOpKind,
+    lhs: &TT.TypedExpr,
+    rhs: &TT.TypedExpr,
+    opSpan: Span,
+    session: &mut DeclSession,
+    idents: &IdentTable
+  ) -> Result<TypeId, AllocError> {
+    const fullSpan = Span.merge(lhs.span, rhs.span)
+    const lhsTy = try session.types.decay(lhs.ty)
+    const rhsTy = try session.types.decay(rhs.ty)
+    var resTy = session.types.intType()
+
+    if (op == BinaryOpKind.LogAnd || op == BinaryOpKind.LogOr) {
+      if (!session.types.isScalar(lhsTy) || !session.types.isScalar(rhsTy)) {
+        return Parser.rejectOperands(&mut *self, lhsTy, rhsTy, opSpan, fullSpan, &mut *session, idents)
+      }
+      resTy = session.types.intType()
+    } else if (op == BinaryOpKind.Eq || op == BinaryOpKind.Ne) {
+      resTy = session.types.intType()
+      const bothArith = session.types.isArithmetic(lhsTy) && session.types.isArithmetic(rhsTy)
+      const bothPtrOrNull = (session.types.isPointer(lhsTy) || session.types.isNullPtrT(lhsTy) || lhs.isNullPtrConst)
+      && (session.types.isPointer(rhsTy) || session.types.isNullPtrT(rhsTy) || rhs.isNullPtrConst)
+      if (bothArith) {
+        match try session.types.usualArithmeticConversion(lhsTy, rhsTy, &self.target) {
+          .None => {
+            return Parser.rejectOperands(&mut *self, lhsTy, rhsTy, opSpan, fullSpan, &mut *session, idents)
+          },
+          .Some(_) => {},
+        }
+      } else if (!bothPtrOrNull) {
+        return Parser.rejectOperands(&mut *self, lhsTy, rhsTy, opSpan, fullSpan, &mut *session, idents)
+      }
+    } else if (op == BinaryOpKind.Lt || op == BinaryOpKind.Le || op == BinaryOpKind.Gt || op == BinaryOpKind.Ge) {
+      resTy = session.types.intType()
+      if (session.types.isComplex(lhsTy) || session.types.isComplex(rhsTy)) {
+        try Parser.emitDiag(&mut *self, DiagCode.ComplexRelationalNotAllowed, opSpan)
+        return .Ok(TypeId.invalid())
+      } else if (session.types.isImaginary(lhsTy) || session.types.isImaginary(rhsTy)) {
+        try Parser.emitDiag(&mut *self, DiagCode.ImaginaryInvalidOperator, fullSpan)
+        return .Ok(TypeId.invalid())
+      } else {
+        const bothReal = session.types.isReal(lhsTy) && session.types.isReal(rhsTy)
+        // GNU C also orders a pointer and a null pointer constant.
+        const nullOk = self.mode.gnuExtensions
+        const bothPtr = (session.types.isPointer(lhsTy) || (nullOk && lhs.isNullPtrConst))
+        && (session.types.isPointer(rhsTy) || (nullOk && rhs.isNullPtrConst))
+        if (bothReal) {
+          match try session.types.usualArithmeticConversion(lhsTy, rhsTy, &self.target) {
+            .None => {
+              return Parser.rejectOperands(&mut *self, lhsTy, rhsTy, opSpan, fullSpan, &mut *session, idents)
+            },
+            .Some(_) => {},
+          }
+        } else if (!bothPtr) {
+          return Parser.rejectOperands(&mut *self, lhsTy, rhsTy, opSpan, fullSpan, &mut *session, idents)
+        }
+      }
+    } else if (op == BinaryOpKind.Add) {
+      if (session.types.isArithmetic(lhsTy) && session.types.isArithmetic(rhsTy)) {
+        match try session.types.usualArithmeticConversion(lhsTy, rhsTy, &self.target) {
+          .Some(ct) => { resTy = ct },
+          .None => {
+            return Parser.rejectOperands(&mut *self, lhsTy, rhsTy, opSpan, fullSpan, &mut *session, idents)
+          },
+        }
+      } else if (session.types.isPointer(lhsTy) && session.types.isInteger(rhsTy)) {
+        if (!(try Parser.checkPointee(&mut *self, lhsTy, opSpan, &mut *session, idents))) { return .Ok(TypeId.invalid()) }
+        resTy = lhsTy
+      } else if (session.types.isInteger(lhsTy) && session.types.isPointer(rhsTy)) {
+        if (!(try Parser.checkPointee(&mut *self, rhsTy, opSpan, &mut *session, idents))) { return .Ok(TypeId.invalid()) }
+        resTy = rhsTy
+      } else {
+        return Parser.rejectOperands(&mut *self, lhsTy, rhsTy, opSpan, fullSpan, &mut *session, idents)
+      }
+    } else if (op == BinaryOpKind.Sub) {
+      if (session.types.isArithmetic(lhsTy) && session.types.isArithmetic(rhsTy)) {
+        match try session.types.usualArithmeticConversion(lhsTy, rhsTy, &self.target) {
+          .Some(ct) => { resTy = ct },
+          .None => {
+            return Parser.rejectOperands(&mut *self, lhsTy, rhsTy, opSpan, fullSpan, &mut *session, idents)
+          },
+        }
+      } else if (session.types.isPointer(lhsTy) && session.types.isInteger(rhsTy)) {
+        if (!(try Parser.checkPointee(&mut *self, lhsTy, opSpan, &mut *session, idents))) { return .Ok(TypeId.invalid()) }
+        resTy = lhsTy
+      } else if (session.types.isPointer(lhsTy) && session.types.isPointer(rhsTy)) {
+        const left = session.types.unqualified(session.types.node(session.types.unqualified(lhsTy)).inner)
+        const right = session.types.unqualified(session.types.node(session.types.unqualified(rhsTy)).inner)
+        if (!session.types.isCompatible(left, right, &self.target, self.mode)) {
+          return Parser.rejectOperands(&mut *self, lhsTy, rhsTy, opSpan, fullSpan, &mut *session, idents)
+        }
+        if (!(try Parser.checkPointee(&mut *self, lhsTy, opSpan, &mut *session, idents))) { return .Ok(TypeId.invalid()) }
+        resTy = session.types.ptrdiffType(&self.target)
+      } else {
+        return Parser.rejectOperands(&mut *self, lhsTy, rhsTy, opSpan, fullSpan, &mut *session, idents)
+      }
+    } else if (op == BinaryOpKind.Mul || op == BinaryOpKind.Div) {
+      if (session.types.isArithmetic(lhsTy) && session.types.isArithmetic(rhsTy)) {
+        match try session.types.usualArithmeticConversion(lhsTy, rhsTy, &self.target) {
+          .Some(ct) => {
+            // ISO C23 Annex G.5.1: pure imaginary * or / pure imaginary yields REAL;
+            // pure imaginary * or / real yields pure IMAGINARY!
+            const lImag = session.types.isImaginary(lhsTy)
+            const rImag = session.types.isImaginary(rhsTy)
+            const lComp = session.types.isComplex(lhsTy)
+            const rComp = session.types.isComplex(rhsTy)
+            if (lImag && rImag) {
+              resTy = session.types.realTypeOf(ct)
+            } else if ((lImag || rImag) && !lComp && !rComp) {
+              resTy = session.types.imaginaryOfReal(ct)
+            } else {
+              resTy = ct
+            }
+          },
+          .None => {
+            return Parser.rejectOperands(&mut *self, lhsTy, rhsTy, opSpan, fullSpan, &mut *session, idents)
+          },
+        }
+      } else {
+        return Parser.rejectOperands(&mut *self, lhsTy, rhsTy, opSpan, fullSpan, &mut *session, idents)
+      }
+    } else if (op == BinaryOpKind.Mod || op == BinaryOpKind.BitAnd || op == BinaryOpKind.BitXor || op == BinaryOpKind.BitOr) {
+      if (session.types.isInteger(lhsTy) && session.types.isInteger(rhsTy)) {
+        resTy = optUnwrapOr<TypeId>(try session.types.usualArithmeticConversion(lhsTy, rhsTy, &self.target), lhsTy)
+      } else {
+        return Parser.rejectOperands(&mut *self, lhsTy, rhsTy, opSpan, fullSpan, &mut *session, idents)
+      }
+    } else if (op == BinaryOpKind.Shl || op == BinaryOpKind.Shr) {
+      if (session.types.isInteger(lhsTy) && session.types.isInteger(rhsTy)) {
+        resTy = session.types.integerPromote(lhsTy, ((lhs.isBitField) ? (lhs.bitFieldWidth) : (0)), &self.target)
+      } else {
+        return Parser.rejectOperands(&mut *self, lhsTy, rhsTy, opSpan, fullSpan, &mut *session, idents)
+      }
+    }
+    return .Ok(resTy)
+  }
+
+  /// Checks that `expr` is a modifiable lvalue (6.3.2.1p1, 6.5.16p2). Returns whether it is.
+  fn checkModifiable(self: &mut Self, expr: &TT.TypedExpr, session: &mut DeclSession, idents: &IdentTable) -> Result<bool, AllocError> {
+    const none = TypeId.invalid()
+    const isArray = session.types.node(session.types.lvalueConvert(expr.ty)).kind == TypeKind.Array
+    var problem = ""
+    if (expr.isLvalue && isArray) {
+      problem = "cannot assign to an array of type"
+    } else if (!expr.isLvalue) {
+      try Parser.emitDiag(&mut *self, DiagCode.ExpressionNotAssignable, expr.span)
+      return .Ok(false)
+    } else if (session.types.topQuals(expr.ty).isConst()) {
+      problem = "cannot modify an object of type"
+    } else if (session.types.hasConstMember(expr.ty)) {
+      problem = "cannot modify an object with a 'const' member, of type"
+    } else if (!(try Parser.isCompleteHere(&mut *self, expr.ty, &*session))) {
+      problem = "cannot modify an object of incomplete type"
+    } else {
+      return .Ok(true)
+    }
+    try Parser.emitTypeDiag(&mut *self, DiagCode.ExpressionNotAssignable, expr.span, problem, expr.ty, "", none, &mut *session, idents)
+    return .Ok(false)
+  }
+
+  /// Checks the operand of `++` or `--`, which `span` covers (6.5.2.4p1). Returns whether it is valid.
+  fn checkStep(self: &mut Self, expr: &TT.TypedExpr, opSpan: Span, span: Span, session: &mut DeclSession, idents: &IdentTable) -> Result<bool, AllocError> {
+    if (!(try Parser.checkModifiable(&mut *self, expr, &mut *session, idents))) { return .Ok(false) }
+    const ty = session.types.lvalueConvert(expr.ty)
+    if (session.types.isPointer(ty)) { return Parser.checkPointee(&mut *self, ty, opSpan, &mut *session, idents) }
+    if (session.types.isReal(ty)) { return .Ok(true) }
+    if (session.types.isComplex(ty)) {
+      try Parser.emitDiag(&mut *self, DiagCode.ComplexIncDecNotAllowed, span)
+    } else {
+      try Parser.emitTypeDiag(&mut *self, DiagCode.IncompatibleArithmeticOperands, opSpan, "cannot increment or decrement a value of type", ty, "", TypeId.invalid(), &mut *session, idents)
+    }
+    return .Ok(false)
+  }
+
   fn parseBinaryExpr(
     self: &mut Self,
     minPrec: u32,
@@ -2196,155 +2462,9 @@ impl Parser {
 
       const lhsTy = try session.types.decay(lhs.ty)
       const rhsTy = try session.types.decay(rhs.ty)
-      var resTy = session.types.intType()
-      var typeOk = true
-
-      if (op == BinaryOpKind.LogAnd || op == BinaryOpKind.LogOr) {
-        if (!session.types.isScalar(lhsTy) || !session.types.isScalar(rhsTy)) {
-          try Parser.emitDiag(&mut *self, DiagCode.IncompatibleArithmeticOperands, opSpan)
-          typeOk = false
-        }
-        resTy = session.types.intType()
-      } else if (op == BinaryOpKind.Eq || op == BinaryOpKind.Ne) {
-        resTy = session.types.intType()
-        const bothArith = session.types.isArithmetic(lhsTy) && session.types.isArithmetic(rhsTy)
-        const bothPtrOrNull = (session.types.isPointer(lhsTy) || session.types.isNullPtrT(lhsTy) || lhs.isNullPtrConst)
-        && (session.types.isPointer(rhsTy) || session.types.isNullPtrT(rhsTy) || rhs.isNullPtrConst)
-        if (bothArith) {
-          match try session.types.usualArithmeticConversion(lhsTy, rhsTy, &self.target) {
-            .None => {
-              if (session.types.isDecimalFloat(lhsTy) || session.types.isDecimalFloat(rhsTy)) {
-                try Parser.emitDiag(&mut *self, DiagCode.DecimalBinaryFloatMix, fullSpan)
-              } else {
-                try Parser.emitDiag(&mut *self, DiagCode.IncompatibleArithmeticOperands, opSpan)
-              }
-              typeOk = false
-            },
-            .Some(_) => {},
-          }
-        } else if (!bothPtrOrNull) {
-          try Parser.emitDiag(&mut *self, DiagCode.IncompatibleArithmeticOperands, opSpan)
-          typeOk = false
-        }
-      } else if (op == BinaryOpKind.Lt || op == BinaryOpKind.Le || op == BinaryOpKind.Gt || op == BinaryOpKind.Ge) {
-        resTy = session.types.intType()
-        if (session.types.isComplex(lhsTy) || session.types.isComplex(rhsTy)) {
-          try Parser.emitDiag(&mut *self, DiagCode.ComplexRelationalNotAllowed, opSpan)
-          typeOk = false
-        } else if (session.types.isImaginary(lhsTy) || session.types.isImaginary(rhsTy)) {
-          try Parser.emitDiag(&mut *self, DiagCode.ImaginaryInvalidOperator, fullSpan)
-          typeOk = false
-        } else {
-          const bothReal = session.types.isReal(lhsTy) && session.types.isReal(rhsTy)
-          const bothPtr = session.types.isPointer(lhsTy) && session.types.isPointer(rhsTy)
-          if (bothReal) {
-            match try session.types.usualArithmeticConversion(lhsTy, rhsTy, &self.target) {
-              .None => {
-                if (session.types.isDecimalFloat(lhsTy) || session.types.isDecimalFloat(rhsTy)) {
-                  try Parser.emitDiag(&mut *self, DiagCode.DecimalBinaryFloatMix, fullSpan)
-                } else {
-                  try Parser.emitDiag(&mut *self, DiagCode.IncompatibleArithmeticOperands, opSpan)
-                }
-                typeOk = false
-              },
-              .Some(_) => {},
-            }
-          } else if (!bothPtr) {
-            try Parser.emitDiag(&mut *self, DiagCode.IncompatibleArithmeticOperands, opSpan)
-            typeOk = false
-          }
-        }
-      } else if (op == BinaryOpKind.Add) {
-        if (session.types.isArithmetic(lhsTy) && session.types.isArithmetic(rhsTy)) {
-          match try session.types.usualArithmeticConversion(lhsTy, rhsTy, &self.target) {
-            .Some(ct) => { resTy = ct },
-            .None => {
-              if (session.types.isDecimalFloat(lhsTy) || session.types.isDecimalFloat(rhsTy)) {
-                try Parser.emitDiag(&mut *self, DiagCode.DecimalBinaryFloatMix, fullSpan)
-              } else {
-                try Parser.emitDiag(&mut *self, DiagCode.IncompatibleArithmeticOperands, opSpan)
-              }
-              typeOk = false
-            },
-          }
-        } else if (session.types.isPointer(lhsTy) && session.types.isInteger(rhsTy)) {
-          resTy = lhsTy
-        } else if (session.types.isInteger(lhsTy) && session.types.isPointer(rhsTy)) {
-          resTy = rhsTy
-        } else {
-          try Parser.emitDiag(&mut *self, DiagCode.IncompatibleArithmeticOperands, opSpan)
-          typeOk = false
-        }
-      } else if (op == BinaryOpKind.Sub) {
-        if (session.types.isArithmetic(lhsTy) && session.types.isArithmetic(rhsTy)) {
-          match try session.types.usualArithmeticConversion(lhsTy, rhsTy, &self.target) {
-            .Some(ct) => { resTy = ct },
-            .None => {
-              if (session.types.isDecimalFloat(lhsTy) || session.types.isDecimalFloat(rhsTy)) {
-                try Parser.emitDiag(&mut *self, DiagCode.DecimalBinaryFloatMix, fullSpan)
-              } else {
-                try Parser.emitDiag(&mut *self, DiagCode.IncompatibleArithmeticOperands, opSpan)
-              }
-              typeOk = false
-            },
-          }
-        } else if (session.types.isPointer(lhsTy) && session.types.isInteger(rhsTy)) {
-          resTy = lhsTy
-        } else if (session.types.isPointer(lhsTy) && session.types.isPointer(rhsTy)) {
-          resTy = session.types.ptrdiffType(&self.target)
-        } else {
-          try Parser.emitDiag(&mut *self, DiagCode.IncompatibleArithmeticOperands, opSpan)
-          typeOk = false
-        }
-      } else if (op == BinaryOpKind.Mul || op == BinaryOpKind.Div) {
-        if (session.types.isArithmetic(lhsTy) && session.types.isArithmetic(rhsTy)) {
-          match try session.types.usualArithmeticConversion(lhsTy, rhsTy, &self.target) {
-            .Some(ct) => {
-              // ISO C23 Annex G.5.1: pure imaginary * or / pure imaginary yields REAL;
-              // pure imaginary * or / real yields pure IMAGINARY!
-              const lImag = session.types.isImaginary(lhsTy)
-              const rImag = session.types.isImaginary(rhsTy)
-              const lComp = session.types.isComplex(lhsTy)
-              const rComp = session.types.isComplex(rhsTy)
-              if (lImag && rImag) {
-                resTy = session.types.realTypeOf(ct)
-              } else if ((lImag || rImag) && !lComp && !rComp) {
-                resTy = session.types.imaginaryOfReal(ct)
-              } else {
-                resTy = ct
-              }
-            },
-            .None => {
-              if (session.types.isDecimalFloat(lhsTy) || session.types.isDecimalFloat(rhsTy)) {
-                try Parser.emitDiag(&mut *self, DiagCode.DecimalBinaryFloatMix, fullSpan)
-              } else {
-                try Parser.emitDiag(&mut *self, DiagCode.IncompatibleArithmeticOperands, opSpan)
-              }
-              typeOk = false
-            },
-          }
-        } else {
-          try Parser.emitDiag(&mut *self, DiagCode.IncompatibleArithmeticOperands, opSpan)
-          typeOk = false
-        }
-      } else if (op == BinaryOpKind.Mod || op == BinaryOpKind.BitAnd || op == BinaryOpKind.BitXor || op == BinaryOpKind.BitOr) {
-        if (session.types.isInteger(lhsTy) && session.types.isInteger(rhsTy)) {
-          resTy = optUnwrapOr<TypeId>(try session.types.usualArithmeticConversion(lhsTy, rhsTy, &self.target), lhsTy)
-        } else {
-          try Parser.emitDiag(&mut *self, DiagCode.IncompatibleArithmeticOperands, opSpan)
-          typeOk = false
-        }
-      } else if (op == BinaryOpKind.Shl || op == BinaryOpKind.Shr) {
-        if (session.types.isInteger(lhsTy) && session.types.isInteger(rhsTy)) {
-          resTy = session.types.integerPromote(lhsTy, ((lhs.isBitField) ? (lhs.bitFieldWidth) : (0)), &self.target)
-        } else {
-          try Parser.emitDiag(&mut *self, DiagCode.IncompatibleArithmeticOperands, opSpan)
-          typeOk = false
-        }
-      }
-
-      if (!typeOk) {
-        lhsId = try self.typed.addExpr(TT.makeExpr(ExprKind.Error, resTy, fullSpan))
+      const resTy = try Parser.binaryResultType(&mut *self, op, &lhs, &rhs, opSpan, &mut *session, idents)
+      if (!resTy.isValid()) {
+        lhsId = try self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullSpan))
         continue
       }
 
@@ -2568,6 +2688,22 @@ impl Parser {
     return .Ok(try Parser.parseUnaryExpr(&mut *self, &mut *session, chunkPool, embedPool, idents))
   }
 
+  /// Checks the operand of unary `&` (6.5.3.2p1). Returns whether it is valid.
+  fn checkAddressable(self: &mut Self, expr: &TT.TypedExpr, session: &mut DeclSession, idents: &IdentTable) -> Result<bool, AllocError> {
+    if (!expr.isLvalue && !session.types.isFunction(expr.ty)) {
+      try Parser.emitTypeDiag(&mut *self, DiagCode.AddressNotAvailable, expr.span, "cannot take the address of an rvalue of type", expr.ty, "", TypeId.invalid(), &mut *session, idents)
+      return .Ok(false)
+    }
+    var object = *expr
+    while (object.kind == ExprKind.MemberAccess && !object.isArrow) { object = self.typed.getExpr(object.lhs) }
+    if (object.kind != ExprKind.DeclRef || object.declScopeDepth == 0
+      || @cast<usize>(object.declId) >= self.body.localDecls.len()
+      || (self.body.localDecls.asSlice()[@cast<usize>(object.declId)].storageClass & SC_REGISTER) == 0) { return .Ok(true) }
+    const detail = try ByteBuf.fromStr(session._alloc, "cannot take the address of a 'register' object")
+    try Parser.emitDiagWithDetail(&mut *self, DiagCode.AddressNotAvailable, expr.span, try session.addDiagDetail(detail))
+    return .Ok(false)
+  }
+
   fn parseUnaryExpr(
     self: &mut Self,
     session: &mut DeclSession,
@@ -2787,18 +2923,20 @@ impl Parser {
             try Parser.emitDiag(&mut *self, DiagCode.BitFieldAddressOf, fullSpan)
             return .Ok(try self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullSpan)))
           }
+          if (!(try Parser.checkAddressable(&mut *self, &sub, &mut *session, idents))) {
+            return self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullSpan))
+          }
           const ptrTy = try session.types.pointerTo(sub.ty)
           var ex = TT.makeExpr(ExprKind.UnaryOp, ptrTy, fullSpan)
           ex.unaryOp = UnaryOpKind.AddrOf
           ex.lhs = subId
           // Address constant (`CE-3`): `&var`, `&a[i]`, `&s.m`, `&(((S*)0)->m)`.
           if (sub.kind == ExprKind.DeclRef) {
-            const symBytes = try Parser.resolveConstAddressSymbol(&*self, sub.symIdent, &*session, idents)
-            const isFn = session.types.isFunction(sub.ty)
-            const cv = try ConstVal.address(self.alloc, sub.symIdent, symBytes.asBytes(), 0, isFn, ptrTy)
-            ex.isConstExpr = true
-            ex.isAddressConst = true
-            ex.constValIdx = try session.addConstVal(cv)
+            if let .Some(cv) = try Parser.symbolAddress(&*self, &sub, 0, ptrTy, &*session, idents) {
+              ex.isConstExpr = true
+              ex.isAddressConst = true
+              ex.constValIdx = try session.addConstVal(cv)
+            }
           } else if (sub.kind == ExprKind.CompoundLit && sub.isConstExpr && ScopeTable.isFileScope(&self.scope)) {
             ex.isConstExpr = true
             ex.isAddressConst = true
@@ -2831,11 +2969,11 @@ impl Parser {
                 ex.constValIdx = try session.addConstVal(ConstVal.Address { .addr = addr, .ty = ptrTy })
               }
             } else if (!sub.isArrow && baseEx.kind == ExprKind.DeclRef) {
-              const symBytes = try Parser.resolveConstAddressSymbol(&*self, baseEx.symIdent, &*session, idents)
-              const cv = try ConstVal.address(self.alloc, baseEx.symIdent, symBytes.asBytes(), @cast<i64>(@cast<u64>(sub.extra)), false, ptrTy)
-              ex.isConstExpr = true
-              ex.isAddressConst = true
-              ex.constValIdx = try session.addConstVal(cv)
+              if let .Some(cv) = try Parser.symbolAddress(&*self, &baseEx, @cast<i64>(@cast<u64>(sub.extra)), ptrTy, &*session, idents) {
+                ex.isConstExpr = true
+                ex.isAddressConst = true
+                ex.constValIdx = try session.addConstVal(cv)
+              }
             }
           } else if (sub.kind == ExprKind.Subscript) {
             const baseEx = self.typed.getExpr(sub.lhs)
@@ -2887,8 +3025,8 @@ impl Parser {
 
         if (opTok.punct == Tok.TK_PLUS_PLUS || opTok.punct == Tok.TK_MINUS_MINUS) {
           const resTy = session.types.lvalueConvert(sub.ty)
-          if (session.types.isComplex(resTy)) {
-            try Parser.emitDiag(&mut *self, DiagCode.ComplexIncDecNotAllowed, fullSpan)
+          if (!(try Parser.checkStep(&mut *self, &sub, Span.fromToken(opTok), fullSpan, &mut *session, idents))) {
+            return self.typed.addExpr(TT.makeExpr(ExprKind.Error, resTy, fullSpan))
           }
           var ex = TT.makeExpr(ExprKind.UnaryOp, resTy, fullSpan)
           ex.unaryOp = ((opTok.punct == Tok.TK_PLUS_PLUS) ? (UnaryOpKind.PreInc) : (UnaryOpKind.PreDec))
@@ -3161,8 +3299,10 @@ impl Parser {
         const base = self.typed.getExpr(baseId)
         const resTy = session.types.lvalueConvert(base.ty)
         const postSpan = Span.merge(base.span, Span.fromToken(opTok))
-        if (session.types.isComplex(resTy)) {
-          try Parser.emitDiag(&mut *self, DiagCode.ComplexIncDecNotAllowed, postSpan)
+        if (base.kind == ExprKind.Error
+          || !(try Parser.checkStep(&mut *self, &base, Span.fromToken(opTok), postSpan, &mut *session, idents))) {
+          baseId = try self.typed.addExpr(TT.makeExpr(ExprKind.Error, resTy, postSpan))
+          continue
         }
         var ex = TT.makeExpr(ExprKind.UnaryOp, resTy, postSpan)
         ex.unaryOp = ((opTok.punct == Tok.TK_PLUS_PLUS) ? (UnaryOpKind.PostInc) : (UnaryOpKind.PostDec))
@@ -4411,7 +4551,7 @@ impl Parser {
         ex.declKind = rec.kind
         ex.isLvalue = rec.kind == DeclKind.Object
         // Check if `constexpr` named constant (`CE-4`)!
-        const ceValIdx = Parser.getConstexprValIdx(&*self, refIdent)
+        const ceValIdx = rec.constant
         if (ceValIdx != NO_CONST) {
           ex.isConstExpr = true
           ex.isNamedConst = true
@@ -4422,11 +4562,11 @@ impl Parser {
           || session.types.isFunction(recTy)) {
           // Array/function designators decay to address constants at file scope (`CE-3`).
           const ptrTy = try session.types.decay(recTy)
-          const symBytes = try Parser.resolveConstAddressSymbol(&*self, refIdent, &*session, idents)
-          const cv = try ConstVal.address(self.alloc, refIdent, symBytes.asBytes(), 0, session.types.isFunction(recTy), ptrTy)
-          ex.isConstExpr = true
-          ex.isAddressConst = true
-          ex.constValIdx = try session.addConstVal(cv)
+          if let .Some(cv) = try Parser.symbolAddress(&*self, &ex, 0, ptrTy, &*session, idents) {
+            ex.isConstExpr = true
+            ex.isAddressConst = true
+            ex.constValIdx = try session.addConstVal(cv)
+          }
         }
         return .Ok(try self.typed.addExpr(ex))
       } else {
@@ -4978,6 +5118,7 @@ impl Parser {
     var minVal = I128.zero()
     var maxVal = I128.zero()
     var anyEnum = false
+    const isRepeated = session.types.tagRecord(typeTagId).isComplete
 
     while (true) {
       const t = try Parser.peek(&mut *self, chunkPool, embedPool, idents)
@@ -5027,6 +5168,18 @@ impl Parser {
       }
       nextVal = val.add(I128.one())
 
+      if let .Some(prev) = ScopeTable.lookupOrdinaryInCurrentScope(&self.scope, eTok.ident) {
+        // C23 lets an enumeration be declared again with the same values.
+        var isRepeat = prev.kind == DeclKind.EnumConst && self.mode.isC23() && isRepeated
+          && sameInteger(session.getConstVal(prev.declId), val)
+        for (var i = 0usize; i < enumIdents.len(); i++) {
+          if (enumIdents.asSlice()[i] == eTok.ident) { isRepeat = false }
+        }
+        if (!isRepeat) {
+          const code = prev.kind == DeclKind.EnumConst ? DiagCode.Redefinition : DiagCode.RedeclarationDifferentKind
+          try Parser.emitDiag(&mut *self, code, eStart)
+        }
+      }
       const eTy = ((hasFixedUnderlying) ? (tagType) : (session.types.intType()))
       const cv = ((isUnsignedEnum) ? (ConstVal.fromUnsigned(val.toU128Bits(), eTy)) : (ConstVal.fromSigned(val, eTy)))
       const cvIdx = try session.addConstVal(cv)
@@ -5061,6 +5214,7 @@ impl Parser {
           .tokenIndex = eStart.tokenIndex,
           .isTentative = false,
           .isDefined = true,
+          .constant = NO_CONST,
         })
       }
       try enums.push(EnumeratorSpec {
@@ -6299,6 +6453,9 @@ impl Parser {
               pvri = pvri + 1usize
             }
             if (pDecl.name != Ident.NONE) {
+              if let .Some(_) = ScopeTable.lookupOrdinaryInCurrentScope(&self.scope, pDecl.name) {
+                try Parser.emitDiag(&mut *self, DiagCode.Redefinition, pDecl.nameSpan)
+              }
               const pDig = Scope.computeDeclDigest(DeclKind.Object, Linkage.None, typeDigest(&session.types, localAdjTy), false, false, 0)
               _ = try ScopeTable.declareOrdinary(
                 &mut self.scope,
@@ -7440,6 +7597,17 @@ impl Parser {
     return .Ok(true)
   }
 
+  /// Checks that `alignas` does not weaken the alignment of an object of type `ty` (`DE-8`, C0135).
+  pub fn checkAlignas(self: &mut Self, specs: &DeclSpecResult, ty: TypeId, session: &DeclSession) -> Result<bool, AllocError> {
+    if (!specs.hasAlignas || specs.alignasBytes == 0 || !session.types.isComplete(ty)) { return .Ok(true) }
+    if let .Some(layout) = try Layout.typeLayout(self.alloc, &session.types, ty, &self.target) {
+      if (specs.alignasBytes < layout.alignment) {
+        try Parser.emitDiag(&mut *self, DiagCode.AlignasWeakerThanNatural, specs.alignasSpan)
+      }
+    }
+    return .Ok(true)
+  }
+
   // -------------------------------------------------------------------------
   // External declarations (`DE-1`–`DE-12`, `CON-1`–`CON-8`, `LEG-2`–`LEG-4`)
   // -------------------------------------------------------------------------
@@ -7758,16 +7926,7 @@ impl Parser {
       }
 
       // Check `alignas` weaker than natural (`DE-8`, C0135) on object declarations.
-      if (specs.hasAlignas && specs.alignasBytes > 0 && !isTypedef && !isFunc && session.types.isComplete(finalTy)) {
-        match try Layout.typeLayout(self.alloc, &session.types, finalTy, &self.target) {
-          .Some(tl) => {
-            if (specs.alignasBytes < tl.alignment) {
-              try Parser.emitDiag(&mut *self, DiagCode.AlignasWeakerThanNatural, specs.alignasSpan)
-            }
-          },
-          .None => {},
-        }
-      }
+      if (!isTypedef && !isFunc) { try Parser.checkAlignas(&mut *self, &specs, finalTy, &*session) }
 
       // Determine linkage (`CON-2`), `DeclKind`, tentative/defined status, and check redeclarations (`DE-12`, `TY-23`).
       const dKind = isTypedef
@@ -7901,9 +8060,6 @@ impl Parser {
         if (specs.hasAlignas && specs.alignasBytes > 0) {
           try Parser.recordDeclAlignas(&mut *self, decl.name, specs.alignasBytes)
         }
-        if (isConstexpr && constValIdx != NO_CONST) {
-          try Parser.recordConstexprVal(&mut *self, decl.name, constValIdx)
-        }
         const ceHash: u64 = ((isConstexpr && constValIdx != NO_CONST) ? (CE.constValDigest(session.getConstVal(constValIdx)).low) : krDigest)
         const isNoreturn = isFunc && (specs.isNoreturn || specs.attrs.isNoreturn || decl.attrs.isNoreturn)
         // Between a push and a pop, `#pragma GCC visibility` counts as an attribute.
@@ -7993,20 +8149,21 @@ impl Parser {
           .declDigest = dDigest,
           .span = decl.nameSpan,
         })
-        const scopeDeclPayload = ((isConstexpr && constValIdx != NO_CONST) ? (constValIdx) : (storedDeclId))
+        const constant = isConstexpr ? constValIdx : NO_CONST
         _ = try ScopeTable.declareOrdinary(
           &mut self.scope,
           decl.name,
           dKind,
           linkage,
           finalTy.index,
-          scopeDeclPayload,
+          storedDeclId,
           dDigest,
           decl.nameSpan.toLoc(),
           isTentative,
           isDefined
         )
         ScopeTable.setAlignment(&mut self.scope, decl.name, objectAlign)
+        ScopeTable.setConstant(&mut self.scope, decl.name, constant)
 
         if (self.recordingChunk && ScopeTable.isFileScope(&self.scope)) {
           try self.chunkDecls.push(CachedDecl {
@@ -8014,12 +8171,13 @@ impl Parser {
             .kind = dKind,
             .linkage = linkage,
             .typeId = finalTy.index,
-            .declId = scopeDeclPayload,
+            .declId = storedDeclId,
             .declDigest = dDigest,
             .tokenIndex = decl.nameSpan.tokenIndex,
             .isTentative = isTentative,
             .isDefined = isDefined,
             .alignment = objectAlign,
+            .constant = constant,
           })
           if (isTentative) {
             try self.chunkTentatives.push(CachedTentativeDef {
@@ -8194,8 +8352,6 @@ pub fn parseTranslationUnit(
     .returnTy = TypeId.invalid(),
     .declAlignasNames = Vec<u32>.new(a),
     .declAlignasVals = Vec<u32>.new(a),
-    .declConstexprNames = Vec<u32>.new(a),
-    .declConstexprVals = Vec<u32>.new(a),
     .declFuncSpecsNames = Vec<u32>.new(a),
     .declIsKrFunc = Vec<bool>.new(a),
   }

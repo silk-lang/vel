@@ -63,6 +63,8 @@ pub struct CachedDecl {
   pub isTentative: bool,
   pub isDefined: bool,
   pub alignment: u32,
+  /// The constant value of a `constexpr` object, or `NO_CONST`.
+  pub constant: u32,
 }
 
 /// One cached file-scope tag declaration or completion effect.
@@ -630,6 +632,7 @@ impl DeclCacheStore {
         cd.isDefined
       )
       if (cd.alignment != 0) { scope.setAlignment(cd.name, cd.alignment) }
+      if (cd.constant != ~0u32) { scope.setConstant(cd.name, cd.constant) }
       k = k + 1usize
     }
 
@@ -712,6 +715,7 @@ test "c.decl_cache fast-path hit, pragma-change invalidation, slow-path hit, and
     .tokenIndex = 3,
     .isTentative = false,
     .isDefined = true,
+    .constant = ~0u32,
   }))
   _ = expectOk(builder.addBodyRange(CachedBodyRange {
     .funcName = idInner,
