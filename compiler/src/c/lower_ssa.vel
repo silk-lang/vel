@@ -2088,6 +2088,15 @@ impl SsaLowerer {
       },
       ExprKind.Subscript => {
         const baseEx = body.typed.exprRef(ex.lhs)
+        if (session.types.isVector(baseEx.ty)) {
+          // The value of a vector is its address, whether or not it is an lvalue.
+          const vector = try self.lowerExpr(ex.lhs, body, unitDecls, session, embedPool, idents)
+          const index = try self.lowerExpr(ex.rhs, body, unitDecls, session, embedPool, idents)
+          const wordTy = session.types.scalar(ptrSignedScalarForBits(self.ptrBits))
+          const word = try self.convertValue(index, body.typed.exprRef(ex.rhs).ty, wordTy, &session.types)
+          const offset = try self.scaledIndex(word, ex.ty, body, unitDecls, session, embedPool, idents)
+          return .Ok(plainLValue(try self.f.indexed(vector, offset), ex.ty, isVol))
+        }
         const baseIsPtrOrArr = session.types.isPointer(baseEx.ty)
         || session.types.node(session.types.unqualified(baseEx.ty)).kind == TypeKind.Array
         const ptrExprId = (baseIsPtrOrArr) ? (ex.lhs) : (ex.rhs)
@@ -2538,6 +2547,18 @@ impl SsaLowerer {
       ExprKind.Cast => {
         const inner = try self.lowerExpr(ex.lhs, body, unitDecls, session, embedPool, idents)
         const innerEx = body.typed.exprRef(ex.lhs)
+        const fromVector = session.types.isVector(innerEx.ty)
+        if (session.types.isVector(ex.ty)) {
+          // The bits stay the same.
+          if (fromVector) { return .Ok(inner) }
+          const vector = try self.fixedSlot(ex.ty, 0, &session.types)
+          const lay = try self.layoutOf(&session.types, innerEx.ty)
+          try self.f.store(inner, vector, 0, @cast<usize>(lay.align))
+          return .Ok(vector)
+        }
+        if (fromVector && session.types.isInteger(ex.ty)) {
+          return self.f.load(cTypeToSsaKind(&session.types, ex.ty, &self.target), inner, 0, 1)
+        }
         return .Ok(try self.convertValue(inner, innerEx.ty, ex.ty, &session.types))
       },
       ExprKind.UnaryOp => {
@@ -3146,6 +3167,11 @@ impl SsaLowerer {
     embedPool: &EmbedPool,
     idents: &IdentTable,
   ) -> Result<u64, AllocError> {
+    if (session.types.isVector(ex.ty)
+      && (ex.unaryOp == UnaryOpKind.Plus || ex.unaryOp == UnaryOpKind.Minus || ex.unaryOp == UnaryOpKind.BitNot)) {
+      const vector = try self.lowerExpr(ex.lhs, body, unitDecls, session, embedPool, idents)
+      return self.lowerVectorUnary(ex.unaryOp, vector, ex.ty, &session.types)
+    }
     match ex.unaryOp {
       UnaryOpKind.AddrOf => {
         const lv = try self.lowerLValue(ex.lhs, body, unitDecls, session, embedPool, idents)
@@ -3275,6 +3301,17 @@ impl SsaLowerer {
         const isInc = ex.unaryOp == UnaryOpKind.PreInc || ex.unaryOp == UnaryOpKind.PostInc
         const isPre = ex.unaryOp == UnaryOpKind.PreInc || ex.unaryOp == UnaryOpKind.PreDec
         const lv = try self.lowerLValue(ex.lhs, body, unitDecls, session, embedPool, idents)
+        if (session.types.isVector(lv.ty)) {
+          const types = &session.types
+          const current = try self.loadLValue(lv, types)
+          const one = try self.f.integer(32, 1)
+          const next = try self.lowerVectorBinary(isInc ? BinaryOpKind.Add : BinaryOpKind.Sub, current, lv.ty, one, types.intType(), ex.ty, types)
+          if (isPre) { return self.storeLValue(lv, next, ex.ty, types) }
+          const old = try self.fixedSlot(ex.ty, 0, types)
+          try self.f.copyBytes(old, current, (try self.layoutOf(types, ex.ty)).size)
+          _ = try self.storeLValue(lv, next, ex.ty, types)
+          return .Ok(old)
+        }
         // Lock-free `_Atomic` `++`/`--` (`EX-18`)!
         if (session.types.isAtomic(lv.ty)) {
           const lay = try self.layoutOf(&session.types, lv.ty)
@@ -3615,6 +3652,227 @@ impl SsaLowerer {
       || (self.hasX86Fma && isX86Target)
   }
 
+  // Whether `lc op rc` holds, for real values or enumerations of type `cmpTy`: a flag with `flagOnly`,
+  // else an `int`.
+  fn compareValues(
+    self: &mut Self,
+    op: BinaryOpKind,
+    lc: u64,
+    rc: u64,
+    cmpTy: TypeId,
+    flagOnly: bool,
+    types: &TypeArena,
+  ) -> Result<u64, AllocError> {
+    if (isDecimalCType(types, cmpTy)) {
+      return .Ok(try self.lowerDecimalCmp(op, lc, rc, cmpTy, types))
+    }
+    if (isFloat16CType(types, cmpTy)) {
+      const left = try self.float16ToF32(lc)
+      const right = try self.float16ToF32(rc)
+      const pred = match op {
+        BinaryOpKind.Eq => Predicate.Oeq,
+        BinaryOpKind.Ne => Predicate.Une,
+        BinaryOpKind.Lt => Predicate.Olt,
+        BinaryOpKind.Le => Predicate.Ole,
+        BinaryOpKind.Gt => Predicate.Ogt,
+        _ => Predicate.Oge,
+      }
+      const fl = try self.f.compare(pred, left, right)
+      if (flagOnly) { return .Ok(fl) }
+      return .Ok(try self.f.cast(Cast.ZExt, fl, Kind.integer(32)))
+    }
+    if (isFloat128CType(types, cmpTy)) {
+      return .Ok(try self.lowerFloat128Cmp(op, lc, rc))
+    }
+    if (isX87LongDoubleCType(types, cmpTy, &self.target)) {
+      return .Ok(try self.lowerX87Cmp(op, lc, rc))
+    }
+    const isFlt = isFloatCType(types, cmpTy)
+    const isSig = isSignedCType(types, cmpTy, &self.target)
+    var pred: Predicate = Predicate.Eq
+    if (isFlt) {
+      pred = match op {
+        BinaryOpKind.Eq => Predicate.Oeq,
+        BinaryOpKind.Ne => Predicate.Une,
+        BinaryOpKind.Lt => Predicate.Olt,
+        BinaryOpKind.Le => Predicate.Ole,
+        BinaryOpKind.Gt => Predicate.Ogt,
+        BinaryOpKind.Ge => Predicate.Oge,
+        _ => Predicate.Oeq,
+      }
+    } else if (isSig) {
+      pred = match op {
+        BinaryOpKind.Eq => Predicate.Eq,
+        BinaryOpKind.Ne => Predicate.Ne,
+        BinaryOpKind.Lt => Predicate.Slt,
+        BinaryOpKind.Le => Predicate.Sle,
+        BinaryOpKind.Gt => Predicate.Sgt,
+        BinaryOpKind.Ge => Predicate.Sge,
+        _ => Predicate.Eq,
+      }
+    } else {
+      pred = match op {
+        BinaryOpKind.Eq => Predicate.Eq,
+        BinaryOpKind.Ne => Predicate.Ne,
+        BinaryOpKind.Lt => Predicate.Ult,
+        BinaryOpKind.Le => Predicate.Ule,
+        BinaryOpKind.Gt => Predicate.Ugt,
+        BinaryOpKind.Ge => Predicate.Uge,
+        _ => Predicate.Eq,
+      }
+    }
+    const fl = try self.f.compare(pred, lc, rc)
+    if (flagOnly) { return .Ok(fl) }
+    return .Ok(try self.f.cast(Cast.ZExt, fl, Kind.integer(32)))
+  }
+
+  // The value of element `at` of the vector at `vector`. A vector can have any alignment here.
+  fn loadLane(self: &mut Self, vector: u64, lane: TypeId, at: u64, types: &TypeArena) -> Result<u64, AllocError> {
+    const size = (try self.layoutOf(types, lane)).size
+    return self.f.load(cTypeToSsaKind(types, lane, &self.target), vector, at * size, 1)
+  }
+
+  fn storeLane(self: &mut Self, value: u64, vector: u64, lane: TypeId, at: u64, types: &TypeArena) -> Result<bool, AllocError> {
+    const size = (try self.layoutOf(types, lane)).size
+    return self.f.store(value, vector, at * size, 1)
+  }
+
+  // GNU C `left op right` where an operand is a vector: on each element, with a scalar for all of
+  // them. The result, of type `resTy`, is the address of a new object. A comparison gives 0 or -1.
+  fn lowerVectorBinary(
+    self: &mut Self,
+    op: BinaryOpKind,
+    left: u64,
+    leftTy: TypeId,
+    right: u64,
+    rightTy: TypeId,
+    resTy: TypeId,
+    types: &TypeArena,
+  ) -> Result<u64, AllocError> {
+    const isLeft = types.isVector(leftTy)
+    const isRight = types.isVector(rightTy)
+    var lane = types.laneType(isLeft ? leftTy : rightTy)
+    const leftFrom = isLeft ? lane : types.lvalueConvert(leftTy)
+    const rightFrom = isRight ? types.laneType(rightTy) : types.lvalueConvert(rightTy)
+    const isCompare = match op {
+      BinaryOpKind.Lt | BinaryOpKind.Le | BinaryOpKind.Gt | BinaryOpKind.Ge | BinaryOpKind.Eq | BinaryOpKind.Ne => true,
+      _ => false,
+    }
+    // Narrow elements are computed as `int`, which has all their values.
+    var opTy = lane
+    if (types.isInteger(lane)) {
+      const bits = types.integerWidthBits(lane, &self.target)
+      const isMixed = isLeft && isRight && isSignedCType(types, leftFrom, &self.target) != isSignedCType(types, rightFrom, &self.target)
+      if (isCompare && isMixed) { lane = types.laneInteger(bits, false, &self.target) }
+      opTy = bits < 32 ? types.intType() : lane
+    }
+    const resLane = types.laneType(resTy)
+    const out = try self.fixedSlot(resTy, 0, types)
+    var l = left
+    var r = right
+    if (!isLeft) {
+      const element = try self.convertValue(left, leftFrom, lane, types)
+      l = try self.convertValue(element, lane, opTy, types)
+    }
+    if (!isRight) {
+      const element = try self.convertValue(right, rightFrom, lane, types)
+      r = try self.convertValue(element, lane, opTy, types)
+    }
+    const count = types.laneCount(resTy)
+    for (var i = 0u64; i < count; i++) {
+      if (isLeft) {
+        const raw = try self.loadLane(left, leftFrom, i, types)
+        const element = try self.convertValue(raw, leftFrom, lane, types)
+        l = try self.convertValue(element, lane, opTy, types)
+      }
+      if (isRight) {
+        const raw = try self.loadLane(right, rightFrom, i, types)
+        const element = try self.convertValue(raw, rightFrom, lane, types)
+        r = try self.convertValue(element, lane, opTy, types)
+      }
+      var value: u64 = 0
+      if (isCompare) {
+        const holds = try self.compareValues(op, l, r, opTy, false, types)
+        const zero = try self.f.integer(32, 0)
+        const mask = try self.f.binary(Binary.Sub, zero, holds)
+        value = try self.convertValue(mask, types.intType(), resLane, types)
+      } else {
+        const computed = try self.applyBinOp(op, l, r, opTy, types)
+        value = try self.convertValue(computed, opTy, resLane, types)
+      }
+      try self.storeLane(value, out, resLane, i, types)
+    }
+    return .Ok(out)
+  }
+
+  // GNU C `-vector` or `~vector`, on each element.
+  fn lowerVectorUnary(self: &mut Self, op: UnaryOpKind, vector: u64, ty: TypeId, types: &TypeArena) -> Result<u64, AllocError> {
+    if (op == UnaryOpKind.Plus) { return .Ok(vector) }
+    const lane = types.laneType(ty)
+    if (types.isInteger(lane)) {
+      // `-x` is `0 - x` and `~x` is `-1 ^ x`.
+      const isMinus = op == UnaryOpKind.Minus
+      const first = try self.f.integer(32, isMinus ? 0u64 : 0xffffffffu64)
+      return self.lowerVectorBinary(isMinus ? BinaryOpKind.Sub : BinaryOpKind.BitXor, first, types.intType(), vector, ty, ty, types)
+    }
+    const out = try self.fixedSlot(ty, 0, types)
+    const count = types.laneCount(ty)
+    for (var i = 0u64; i < count; i++) {
+      const value = try self.loadLane(vector, lane, i, types)
+      var negative: u64 = 0
+      if (isFloat128CType(types, lane)) {
+        negative = try self.lowerFloat128UnaryNeg(value)
+      } else if (isFloat16CType(types, lane)) {
+        const sign = try self.f.integer(16, 0x8000)
+        negative = try self.f.binary(Binary.Xor, value, sign)
+      } else {
+        negative = try self.f.negate(value)
+      }
+      try self.storeLane(negative, out, lane, i, types)
+    }
+    return .Ok(out)
+  }
+
+  // Stores in a new vector of type `ty` the elements of the vectors at `first` and `second` that the
+  // vector at `mask` numbers, modulo how many there are.
+  fn lowerShuffle(
+    self: &mut Self,
+    first: u64,
+    second: u64,
+    mask: u64,
+    maskTy: TypeId,
+    ty: TypeId,
+    types: &TypeArena,
+  ) -> Result<u64, AllocError> {
+    const lane = types.laneType(ty)
+    const maskLane = types.laneType(maskTy)
+    const wordTy = types.scalar(ptrUnsignedScalarForBits(self.ptrBits))
+    const count = types.laneCount(ty)
+    const size = (try self.layoutOf(types, lane)).size
+    const isPair = second != none()
+    // Next to each other, the elements of both have one numbering.
+    const pool = try self.f.slotOf(count * size * (isPair ? 2u64 : 1u64), @cast<u32>(size))
+    try self.f.copyBytes(pool, first, count * size)
+    if (isPair) {
+      const upper = try self.f.offset(pool, count * size)
+      try self.f.copyBytes(upper, second, count * size)
+    }
+    const last = try self.f.word(count * (isPair ? 2u64 : 1u64) - 1)
+    const scale = try self.f.word(size)
+    const kind = cTypeToSsaKind(types, lane, &self.target)
+    const out = try self.fixedSlot(ty, 0, types)
+    for (var i = 0u64; i < count; i++) {
+      const raw = try self.loadLane(mask, maskLane, i, types)
+      const number = try self.convertValue(raw, maskLane, wordTy, types)
+      const at = try self.f.binary(Binary.And, number, last)
+      const bytes = try self.f.binary(Binary.Mul, at, scale)
+      const from = try self.f.indexed(pool, bytes)
+      const value = try self.f.load(kind, from, 0, 1)
+      try self.storeLane(value, out, lane, i, types)
+    }
+    return .Ok(out)
+  }
+
   fn lowerBinaryOp(
     self: &mut Self,
     ex: TypedExpr,
@@ -3683,6 +3941,7 @@ impl SsaLowerer {
       if ((ex.binaryOp == BinaryOpKind.AddAssign || ex.binaryOp == BinaryOpKind.SubAssign)
         && !session.types.isAtomic(lv.ty)
         && !session.types.isPointer(lv.ty)
+        && !session.types.isVector(lv.ty)
         && !isComplexType(&session.types, lv.ty)
         && !isComplexType(&session.types, rhsEx.ty)
         && !isImaginaryCType(&session.types, lv.ty)
@@ -3719,6 +3978,11 @@ impl SsaLowerer {
       }
 
       const rhsV = try self.lowerExpr(ex.rhs, body, unitDecls, session, embedPool, idents)
+      if (session.types.isVector(lv.ty)) {
+        const vector = try self.loadLValue(lv, &session.types)
+        const computed = try self.lowerVectorBinary(ex.binaryOp, vector, lv.ty, rhsV, rhsEx.ty, ex.ty, &session.types)
+        return self.storeLValue(lv, computed, ex.ty, &session.types)
+      }
 
       // Lock-free `_Atomic` compound assignment (`EX-18`): `atomicModify` or CAS loop!
       if (session.types.isAtomic(lv.ty)) {
@@ -3892,6 +4156,9 @@ impl SsaLowerer {
     }
     const lhsV = try self.lowerExpr(ex.lhs, body, unitDecls, session, embedPool, idents)
     const rhsV = try self.lowerExpr(ex.rhs, body, unitDecls, session, embedPool, idents)
+    if (session.types.isVector(lhsEx.ty) || session.types.isVector(rhsEx.ty)) {
+      return self.lowerVectorBinary(ex.binaryOp, lhsV, lhsEx.ty, rhsV, rhsEx.ty, ex.ty, &session.types)
+    }
 
     const lhsIsPtr = session.types.isPointer(lhsEx.ty)
     || session.types.node(session.types.unqualified(lhsEx.ty)).kind == TypeKind.Array
@@ -4009,78 +4276,9 @@ impl SsaLowerer {
         if (flagOnly) { return .Ok(fl) }
         return .Ok(try self.f.cast(Cast.ZExt, fl, Kind.integer(32)))
       }
-      const cmpTy = cmpTyPre
-      if (isDecimalCType(&session.types, cmpTy)) {
-        const lc = try self.convertValue(lhsV, lhsEx.ty, cmpTy, &session.types)
-        const rc = try self.convertValue(rhsV, rhsEx.ty, cmpTy, &session.types)
-        return .Ok(try self.lowerDecimalCmp(ex.binaryOp, lc, rc, cmpTy, &session.types))
-      }
-      if (isFloat16CType(&session.types, cmpTy)) {
-        const lc16 = try self.convertValue(lhsV, lhsEx.ty, cmpTy, &session.types)
-        const rc16 = try self.convertValue(rhsV, rhsEx.ty, cmpTy, &session.types)
-        const lc = try self.float16ToF32(lc16)
-        const rc = try self.float16ToF32(rc16)
-        const pred = match ex.binaryOp {
-          BinaryOpKind.Eq => Predicate.Oeq,
-          BinaryOpKind.Ne => Predicate.Une,
-          BinaryOpKind.Lt => Predicate.Olt,
-          BinaryOpKind.Le => Predicate.Ole,
-          BinaryOpKind.Gt => Predicate.Ogt,
-          _ => Predicate.Oge,
-        }
-        const fl = try self.f.compare(pred, lc, rc)
-        if (flagOnly) { return .Ok(fl) }
-        return .Ok(try self.f.cast(Cast.ZExt, fl, Kind.integer(32)))
-      }
-      if (isFloat128CType(&session.types, cmpTy)) {
-        const lc = try self.convertValue(lhsV, lhsEx.ty, cmpTy, &session.types)
-        const rc = try self.convertValue(rhsV, rhsEx.ty, cmpTy, &session.types)
-        return .Ok(try self.lowerFloat128Cmp(ex.binaryOp, lc, rc))
-      }
-      if (isX87LongDoubleCType(&session.types, cmpTy, &self.target)) {
-        const lc = try self.convertValue(lhsV, lhsEx.ty, cmpTy, &session.types)
-        const rc = try self.convertValue(rhsV, rhsEx.ty, cmpTy, &session.types)
-        return .Ok(try self.lowerX87Cmp(ex.binaryOp, lc, rc))
-      }
-      const lc = try self.convertValue(lhsV, lhsEx.ty, cmpTy, &session.types)
-      const rc = try self.convertValue(rhsV, rhsEx.ty, cmpTy, &session.types)
-      const isFlt = isFloatCType(&session.types, cmpTy)
-      const isSig = isSignedCType(&session.types, cmpTy, &self.target)
-      var pred: Predicate = Predicate.Eq
-      if (isFlt) {
-        pred = match ex.binaryOp {
-          BinaryOpKind.Eq => Predicate.Oeq,
-          BinaryOpKind.Ne => Predicate.Une,
-          BinaryOpKind.Lt => Predicate.Olt,
-          BinaryOpKind.Le => Predicate.Ole,
-          BinaryOpKind.Gt => Predicate.Ogt,
-          BinaryOpKind.Ge => Predicate.Oge,
-          _ => Predicate.Oeq,
-        }
-      } else if (isSig) {
-        pred = match ex.binaryOp {
-          BinaryOpKind.Eq => Predicate.Eq,
-          BinaryOpKind.Ne => Predicate.Ne,
-          BinaryOpKind.Lt => Predicate.Slt,
-          BinaryOpKind.Le => Predicate.Sle,
-          BinaryOpKind.Gt => Predicate.Sgt,
-          BinaryOpKind.Ge => Predicate.Sge,
-          _ => Predicate.Eq,
-        }
-      } else {
-        pred = match ex.binaryOp {
-          BinaryOpKind.Eq => Predicate.Eq,
-          BinaryOpKind.Ne => Predicate.Ne,
-          BinaryOpKind.Lt => Predicate.Ult,
-          BinaryOpKind.Le => Predicate.Ule,
-          BinaryOpKind.Gt => Predicate.Ugt,
-          BinaryOpKind.Ge => Predicate.Uge,
-          _ => Predicate.Eq,
-        }
-      }
-      const fl = try self.f.compare(pred, lc, rc)
-      if (flagOnly) { return .Ok(fl) }
-      return .Ok(try self.f.cast(Cast.ZExt, fl, Kind.integer(32)))
+      const lc = try self.convertValue(lhsV, lhsEx.ty, cmpTyPre, &session.types)
+      const rc = try self.convertValue(rhsV, rhsEx.ty, cmpTyPre, &session.types)
+      return self.compareValues(ex.binaryOp, lc, rc, cmpTyPre, flagOnly, &session.types)
     }
 
     // Pure `_Imaginary` Annex G arithmetic (`i * i = -a*b`, `i / i = a/b`, `r + i = Complex(r, i)`, etc.)!
@@ -6522,6 +6720,39 @@ impl SsaLowerer {
       },
       BuiltinKind.Prefetch => {
         return .Ok(none())
+      },
+      BuiltinKind.ConvertVector => {
+        const out = try self.fixedSlot(ex.ty, 0, &session.types)
+        const from = session.types.laneType(tSlice[0])
+        const to = session.types.laneType(ex.ty)
+        const count = session.types.laneCount(ex.ty)
+        for (var i = 0u64; i < count; i++) {
+          const value = try self.loadLane(vSlice[0], from, i, &session.types)
+          const converted = try self.convertValue(value, from, to, &session.types)
+          try self.storeLane(converted, out, to, i, &session.types)
+        }
+        return .Ok(out)
+      },
+      BuiltinKind.ShuffleVector => {
+        const out = try self.fixedSlot(ex.ty, 0, &session.types)
+        const lane = session.types.laneType(ex.ty)
+        const count = session.types.laneCount(tSlice[0])
+        for (var i = 2usize; i < argCount; i++) {
+          const index = body.typed.exprRef(callArgs[argStart + i]).constValIdx
+          const number = &Type.payload(session.getConstVal(index), .Int)
+          var at = number.isSigned ? number.signedVal.lo : number.unsignedVal.lo
+          // Any element will do for -1.
+          if (at >= 2 * count) { at = 0 }
+          const value = at < count
+            ? try self.loadLane(vSlice[0], lane, at, &session.types)
+          : try self.loadLane(vSlice[1], lane, at - count, &session.types)
+          try self.storeLane(value, out, lane, @cast<u64>(i) - 2, &session.types)
+        }
+        return .Ok(out)
+      },
+      BuiltinKind.Shuffle => {
+        const isPair = argCount == 3
+        return self.lowerShuffle(vSlice[0], isPair ? vSlice[1] : none(), vSlice[argCount - 1], tSlice[argCount - 1], ex.ty, &session.types)
       },
       BuiltinKind.Bswap16 => {
         if (vSlice.len >= 1) {

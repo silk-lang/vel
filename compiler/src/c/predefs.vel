@@ -322,6 +322,8 @@ pub fn evalFeatureQuery(
     return 0
   }
   if (kind == Memo.FEAT_BUILTIN) {
+    // `__builtin_shufflevector` works but is not reported. GCC has it since version 12, so code
+    // like SIMDe's that finds it expects more of a compiler than the version of `__GNUC__` here.
     if (sameBytes(spelling, "__builtin_expect")
       || sameBytes(spelling, "__builtin_unreachable")
       || sameBytes(spelling, "__builtin_trap")
@@ -350,6 +352,8 @@ pub fn evalFeatureQuery(
       || sameBytes(spelling, "__builtin_clrsbl")
       || sameBytes(spelling, "__builtin_clrsbll")
       || sameBytes(spelling, "__builtin_prefetch")
+      || sameBytes(spelling, "__builtin_convertvector")
+      || sameBytes(spelling, "__builtin_shuffle")
       || sameBytes(spelling, "__builtin_assume_aligned")
       || sameBytes(spelling, "__builtin_bswap16")
       || sameBytes(spelling, "__builtin_bswap32")
@@ -477,6 +481,8 @@ pub fn evalFeatureQuery(
       || sameBytes(spelling, "alias")
       || sameBytes(spelling, "__alias__")
       || sameBytes(spelling, "mode")
+      || sameBytes(spelling, "vector_size")
+      || sameBytes(spelling, "__vector_size__")
       || sameBytes(spelling, "__mode__")
       || sameBytes(spelling, "nothrow")
       || sameBytes(spelling, "__nothrow__")
