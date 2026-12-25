@@ -85,7 +85,7 @@ const MAGIC_L1: u32 = 0x34544343 // "CCT4"
 const MAGIC_PLACES: u32 = 0x31504343 // "CCP1"
 const MAGIC_L2: u32 = 0x324C4343 // "CCL2"
 const MAGIC_L3: u32 = 0x334C4343 // "CCL3"
-const MAGIC_L4: u32 = 0x364C4343 // "CCL6"
+const MAGIC_L4: u32 = 0x374C4343 // "CCL7"
 const MAGIC_NOOP: u32 = 0x334F4E43 // "CNO3"
 const MAGIC_FRAG: u32 = 0x36524643 // "CFR6"
 /// Permissions for link-time C load relaxation. Only Full units may
@@ -1269,7 +1269,7 @@ fn encodeBodyRecord(
   _ := try pushBytes(&mut out, tmpl.reconcileFacts.funcName.asBytes())
   _ := try pushU8(&mut out, tmpl.reconcileFacts.isInline ? 1u8 : 0u8)
   _ := try pushU8(&mut out, tmpl.reconcileFacts.hasStaticStorage ? 1u8 : 0u8)
-  _ := try pushU8(&mut out, tmpl.reconcileFacts.hasBlockExterns ? 1u8 : 0u8)
+  _ := try pushU8(&mut out, tmpl.reconcileFacts.mustParse ? 1u8 : 0u8)
   _ := try pushU8(&mut out, tmpl.reconcileFacts.addressTaken ? 1u8 : 0u8)
   _ := try pushU8(&mut out, tmpl.reconcileFacts.usesModifiableStaticLocal ? 1u8 : 0u8)
   _ := try pushU8(&mut out, tmpl.reconcileFacts.usesInternalLinkageRef ? 1u8 : 0u8)
@@ -1281,6 +1281,7 @@ fn encodeBodyRecord(
     _ := try pushU32(&mut out, @cast<u32>(places[i]))
     i = i + 1
   }
+  _ := try pushBytes(&mut out, tmpl.locals.asBytes())
 
   return .Ok(out)
 }
@@ -1489,11 +1490,10 @@ fn decodeBodyRecord(
   funcName := try readBytes(a, data, &mut r)
   const isInline := readU8(data, &mut r) != 0
   const hasStaticStorage := readU8(data, &mut r) != 0
-  const hasBlockExterns := readU8(data, &mut r) != 0
+  const mustParse := readU8(data, &mut r) != 0
   const addressTaken := readU8(data, &mut r) != 0
   const usesModStatic := readU8(data, &mut r) != 0
   const usesInternalRef := readU8(data, &mut r) != 0
-  // A record written before local places existed ends here and is not reused.
   const placeCount := @cast<usize>(readU32(data, &mut r))
   if (!r.ok || placeCount > (data.len - r.pos) / 4) {
     return .Ok(.None)
@@ -1504,6 +1504,7 @@ fn decodeBodyRecord(
     _ := try localPlaces.push(@cast<i32>(readU32(data, &mut r)))
     i = i + 1
   }
+  locals := try readBytes(a, data, &mut r)
   if (!r.ok) {
     return .Ok(.None)
   }
@@ -1526,11 +1527,12 @@ fn decodeBodyRecord(
     .diagnostics = Vec<StoredDiagnostic>.new(a),
     .debugRows = Vec<TemplateDebugRow>.new(a),
     .localPlaces = localPlaces,
+    .locals = locals,
     .reconcileFacts = BodyReconcileFacts {
       .funcName = funcName,
       .isInline = isInline,
       .hasStaticStorage = hasStaticStorage,
-      .hasBlockExterns = hasBlockExterns,
+      .mustParse = mustParse,
       .addressTaken = addressTaken,
       .usesModifiableStaticLocal = usesModStatic,
       .usesInternalLinkageRef = usesInternalRef,
@@ -3046,11 +3048,12 @@ test "c.persist_cache disabled handle, L1-L4 wire roundtrip, worker mergeStaged,
       .diagnostics = Vec<StoredDiagnostic>.new(a),
       .debugRows = Vec<TemplateDebugRow>.new(a),
       .localPlaces = places,
+      .locals = expectOk(ByteBuf.fromStr(a, "locals")),
       .reconcileFacts = BodyReconcileFacts {
         .funcName = expectOk(ByteBuf.fromStr(a, "fn_a")),
         .isInline = true,
         .hasStaticStorage = false,
-        .hasBlockExterns = true,
+        .mustParse = true,
         .addressTaken = false,
         .usesModifiableStaticLocal = false,
         .usesInternalLinkageRef = true,
@@ -3142,6 +3145,7 @@ test "c.persist_cache disabled handle, L1-L4 wire roundtrip, worker mergeStaged,
     expectEqual<usize>(loadedTmpl.localPlaces.len(), 3)
     expectEqual<i32>(loadedTmpl.localPlaces.asSlice()[0], -16)
     expectEqual<i32>(loadedTmpl.localPlaces.asSlice()[2], -32)
+    expectTrue(loadedTmpl.locals.eqStr("locals"))
     expectEqual<usize>(loadedTmpl.localData.len(), 1)
     expectStrEqual(loadedTmpl.localData.asSlice()[0].bytes.asStr(), "fn_a")
 
