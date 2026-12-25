@@ -1962,3 +1962,40 @@ silk_cf128 SILK_RT_PREFIX(__divtc3)(silk_f128 a, silk_f128 b, silk_f128 c, silk_
   silk_cf128 z = { x, y };
   return z;
 }
+
+/* `__builtin_powi`: `x` to an integer power, in the order in which GCC's library multiplies. */
+float SILK_RT_PREFIX(__powisf2)(float x, int n) {
+  unsigned m = n < 0 ? -(unsigned)n : (unsigned)n;
+  float y = m & 1u ? x : 1.0f;
+  while (m >>= 1) {
+    x *= x;
+    if (m & 1u) y *= x;
+  }
+  return n < 0 ? 1.0f / y : y;
+}
+
+double SILK_RT_PREFIX(__powidf2)(double x, int n) {
+  unsigned m = n < 0 ? -(unsigned)n : (unsigned)n;
+  double y = m & 1u ? x : 1.0;
+  while (m >>= 1) {
+    x *= x;
+    if (m & 1u) y *= x;
+  }
+  return n < 0 ? 1.0 / y : y;
+}
+
+#if defined(__LDBL_MANT_DIG__) && __LDBL_MANT_DIG__ > 53
+#if __LDBL_MANT_DIG__ == 64
+long double SILK_RT_PREFIX(__powixf2)(long double x, int n) {
+#else
+long double SILK_RT_PREFIX(__powitf2)(long double x, int n) {
+#endif
+  unsigned m = n < 0 ? -(unsigned)n : (unsigned)n;
+  long double y = m & 1u ? x : 1.0L;
+  while (m >>= 1) {
+    x *= x;
+    if (m & 1u) y *= x;
+  }
+  return n < 0 ? 1.0L / y : y;
+}
+#endif

@@ -34,6 +34,7 @@ import c.embed { EmbedPool }
 import c.ident as Ident { IdentTable }
 import c.int128 { I128, U128 }
 import c.layout as Layout
+import c.library_functions { isLibraryFunction, libraryFunction }
 import c.literal as Lit { FloatSuffix, IntLiteralType, Keyword, WideBitIntLiteral }
 import c.loc as Loc { Loc as SourceLoc }
 import c.macro_table { ChunkPool, PpToken }
@@ -4257,7 +4258,7 @@ impl Parser {
     } else if (sameBytes(idBytes, "__atomic_clear") || sameBytes(idBytes, "__sync_lock_release")) {
       bKind = BuiltinKind.AtomicClear
       retTy = session.types.voidType()
-    } else if (sameBytes(idBytes, "__builtin_fma") || sameBytes(idBytes, "__builtin_fmal")) {
+    } else if (sameBytes(idBytes, "__builtin_fma")) {
       bKind = BuiltinKind.Fma
       retTy = session.types.doubleType()
     } else if (sameBytes(idBytes, "__builtin_fmaf")) {
@@ -4332,6 +4333,14 @@ impl Parser {
     const rp = try Parser.expectPunct(&mut *self, Tok.TK_RPAREN, chunkPool, embedPool, idents)
     const fullSp = Span.merge(sp, Span.fromToken(rp))
 
+    if let .Some(library) = libraryFunction(idBytes) {
+      const fnTy = try library.functionType(self.alloc, &mut session.types, &self.target)
+      const errors = self.errorCount
+      try Parser.checkCallArgs(&mut *self, fnTy, args.asSlice(), Span.fromToken(rp), &mut *session, idents)
+      if (self.errorCount != errors) {
+        return .Ok(.Some(try self.typed.addExpr(TT.makeExpr(ExprKind.Error, retTy, fullSp))))
+      }
+    }
     if (bKind == BuiltinKind.ShuffleVector || bKind == BuiltinKind.Shuffle) {
       retTy = try Parser.shuffledType(&mut *self, bKind, args.asSlice(), fullSp, &mut *session, idents)
       if (!retTy.isValid()) {
@@ -4854,19 +4863,32 @@ impl Parser {
         return .Ok(try self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), sp)))
       }
       // `__builtin_f` for a library function `f` that has no special form here is `f` itself,
-      // when `f` is declared.
+      // whether it is declared or not.
       var refIdent = idTok.ident
       var slot = try self.scope.lookupOrdinarySlot(idTok.ident)
       if (slot == NO_INDEX && idBytes.len > 10 && sameBytes(idBytes[0..10], "__builtin_")) {
-        match idents.lookup(idBytes[10..idBytes.len]) {
-          .Some(plain) => {
-            const plainSlot = try self.scope.lookupOrdinarySlot(plain)
-            if (plainSlot != NO_INDEX && self.scope.decls.asSlice()[@cast<usize>(plainSlot)].kind == DeclKind.Function) {
-              slot = plainSlot
-              refIdent = plain
-            }
-          },
-          .None => {},
+        const library = libraryFunction(idBytes)
+        if (isLibraryFunction(idBytes) && !(try Parser.peekPunct(&mut *self, Tok.TK_LPAREN, chunkPool, embedPool, idents))) {
+          const text = try session.addDiagText("a builtin function can only be called")
+          try Parser.emitDiagWithDetail(&mut *self, DiagCode.UndeclaredIdentifier, sp, text)
+          return .Ok(try self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), sp)))
+        }
+        if let .Some(plain) = idents.lookup(idBytes[10..idBytes.len]) {
+          const plainSlot = try self.scope.lookupOrdinarySlot(plain)
+          if (plainSlot != NO_INDEX && self.scope.decls.asSlice()[@cast<usize>(plainSlot)].kind == DeclKind.Function) {
+            slot = plainSlot
+            refIdent = plain
+          }
+        }
+        if (slot == NO_INDEX) {
+          if let .Some(found) = library {
+            const fnTy = try found.functionType(self.alloc, &mut session.types, &self.target)
+            var ex = TT.makeExpr(ExprKind.DeclRef, fnTy, sp)
+            ex.symIdent = refIdent
+            ex.declLinkage = Linkage.External
+            ex.declKind = DeclKind.Function
+            return .Ok(try self.typed.addExpr(ex))
+          }
         }
       }
       if (slot != NO_INDEX) {

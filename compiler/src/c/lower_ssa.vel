@@ -52,6 +52,7 @@ import c.ident { IdentTable }
 import c.inline_asm { AsmCode, UNTIED }
 import c.layout as Layout
 import c.layout { FieldLayout, RecordLayout }
+import c.library_functions { isLibraryFunction, libraryFunction, librarySymbol }
 import c.loc as Loc
 import c.loc { LineCol, LineDirectiveMark }
 import c.lower_data as LD
@@ -424,7 +425,9 @@ fn resolveFileLinkSymbol(
       return .Ok(try ByteBuf.fromSlice(a, raw))
     }
   }
-  return .Ok(try ByteBuf.fromSlice(a, idents.spelling(symIdent)))
+  const name = idents.spelling(symIdent)
+  if (!fact.occupied && isLibraryFunction(name)) { return ByteBuf.fromSlice(a, librarySymbol(name, target)) }
+  return .Ok(try ByteBuf.fromSlice(a, name))
 }
 
 /// Build once per emitted unit. At most half the slots are occupied, so each
@@ -488,6 +491,27 @@ fn isLocallyDefinedFunc(symIdent: u32, unitDecls: &[TypedDecl]) -> bool {
     i = i + 1usize
   }
   return false
+}
+
+// The bits of a floating number, all of them and without the sign, and what they are compared with.
+struct NumberBits {
+  whole: u64,
+  magnitude: u64,
+  signMask: u64,
+  infinity: u64,
+  leastNormal: u64,
+}
+
+enum ComplexPart { None, Real, Imaginary, Conjugate }
+
+/// What the library function `name` does with a complex number whose parts are of type `scalar`.
+fn complexPart(name: &[u8], scalar: ScalarKind) -> ComplexPart {
+  const suffix = scalar == ScalarKind.Float ? 'f' : scalar == ScalarKind.LongDouble ? 'l' : scalar == ScalarKind.Double ? '\0' : '?'
+  const length = name.len - (suffix != '\0' && name.len > 0 ? 1usize : 0usize)
+  if (suffix != '\0' && (length == name.len || name[length] != suffix)) { return ComplexPart.None }
+  if (sameBytesSsa(name[0..length], "creal")) { return ComplexPart.Real }
+  if (sameBytesSsa(name[0..length], "cimag")) { return ComplexPart.Imaginary }
+  return sameBytesSsa(name[0..length], "conj") ? ComplexPart.Conjugate : ComplexPart.None
 }
 
 /// The library function that takes an absolute value of this type and returns it.
@@ -565,6 +589,15 @@ fn isReturnsTwiceTarget(symIdent: u32, facts: &[LinkFact], idents: &IdentTable) 
     return true
   }
   return facts[linkFactSlot(facts, symIdent)].returnsTwice
+}
+
+fn doesNotReturn(symIdent: u32, facts: &[LinkFact], idents: &IdentTable) -> bool {
+  const fact = &facts[linkFactSlot(facts, symIdent)]
+  if (fact.occupied) { return fact.noReturn }
+  return match libraryFunction(idents.spelling(symIdent)) {
+    .Some(library) => library.isNoreturn(),
+    .None => false,
+  }
 }
 
 fn scalarBitWidth(types: &TypeArena, ty: TypeId, target: &CTarget) -> usize {
@@ -1218,6 +1251,81 @@ impl SsaLowerer {
 
   fn layoutOf(self: &Self, types: &TypeArena, ty: TypeId) -> Result<SizeAlign, AllocError> {
     return .Ok(try targetSizeAlign(self._alloc, types, ty, &self.target))
+  }
+
+  // The bits of `value`, of type `ty`, as a floating number: a `double` unless `ty` is a binary
+  // floating type.
+  fn numberBits(self: &mut Self, value: u64, ty: TypeId, types: &TypeArena) -> Result<NumberBits, AllocError> {
+    var number = value
+    var numberTy = types.lvalueConvert(ty)
+    if (!types.isBinaryRealFloating(numberTy)) {
+      number = try self.convertValue(value, numberTy, types.doubleType(), types)
+      numberTy = types.doubleType()
+    }
+    const format = types.realFormat(numberTy, &self.target)
+    // The sign, the exponent of infinity and that of the least normal number, in the highest word.
+    var top: u64 = 0x8000
+    var exponents: u64 = 0x7fff
+    var least: u64 = 1
+    match format {
+      RealFormat.Binary16 => {
+        exponents = 0x7c00
+        least = 0x0400
+      },
+      RealFormat.Binary32 => {
+        top = 0x80000000
+        exponents = 0x7f800000
+        least = 0x00800000
+      },
+      RealFormat.Binary64 => {
+        top = 0x8000000000000000u64
+        exponents = 0x7ff0000000000000u64
+        least = 0x0010000000000000u64
+      },
+      RealFormat.Binary128 => {
+        top = 0x8000000000000000u64
+        exponents = 0x7fff000000000000u64
+        least = 0x0001000000000000u64
+      },
+      RealFormat.Extended80 => {},
+    }
+    const kind = self.f.kindOf(number)
+    const whole = kind.isFloat() ? try self.f.cast(Cast.Bitcast, number, Kind.integer(kind.bits)) : number
+    var signMask: u64 = 0
+    var rest: u64 = 0
+    var infinity: u64 = 0
+    var leastNormal: u64 = 0
+    if (kind.bits > 64) {
+      // The x87 stores the leading bit.
+      const leading: u64 = format == RealFormat.Extended80 ? 0x8000000000000000u64 : 0
+      signMask = try self.f.wideConstant(0, top)
+      rest = try self.f.wideConstant(~0u64, top - 1)
+      infinity = try self.f.wideConstant(leading, exponents)
+      leastNormal = try self.f.wideConstant(leading, least)
+    } else {
+      const held = Kind.integer(kind.bits)
+      signMask = try self.f.constant(held, top)
+      rest = try self.f.constant(held, top - 1)
+      infinity = try self.f.constant(held, exponents)
+      leastNormal = try self.f.constant(held, least)
+    }
+    const magnitude = try self.f.binary(Binary.And, whole, rest)
+    return .Ok(NumberBits {
+      .whole = whole, .magnitude = magnitude, .signMask = signMask, .infinity = infinity, .leastNormal = leastNormal,
+    })
+  }
+
+  // One for a number with its sign set and zero for others, as an `int`.
+  fn signOf(self: &mut Self, number: &NumberBits) -> Result<u64, AllocError> {
+    const kind = self.f.kindOf(number.whole)
+    if (kind.bits > 64) {
+      const sign = try self.f.binary(Binary.And, number.whole, number.signMask)
+      const flag = try self.f.nonzeroInteger(sign, kind)
+      return self.f.cast(Cast.ZExt, flag, Kind.integer(32))
+    }
+    const at = try self.f.constant(kind, @cast<u64>(kind.bits - 1))
+    const bit = try self.f.binary(Binary.LShr, number.whole, at)
+    return kind.bits == 32 ? .Ok(bit) : self.f.cast(kind.bits == 64 ? Cast.Trunc : Cast.ZExt, bit, Kind.integer(32))
   }
 
   /// The absolute value of an integer, or of a floating number by clearing its sign.
@@ -4481,6 +4589,32 @@ impl SsaLowerer {
         return .Ok(try self.absolute(value))
       }
     }
+    // The parts of a complex number and its conjugate need no call either.
+    if (isDirect && @cast<usize>(ex.extra) == 1 && fixedParamCount == 1 && session.types.isComplex(fnNode.params.asSlice()[0])
+      && !isLocallyDefinedFunc(calleeEx.symIdent, unitDecls)) {
+      const paramTy = session.types.lvalueConvert(fnNode.params.asSlice()[0])
+      const partTy = session.types.complexElementType(paramTy)
+      const part = complexPart(directSym.asBytes(), session.types.node(partTy).scalar)
+      const wantsPart = part == ComplexPart.Real || part == ComplexPart.Imaginary
+      if (part != ComplexPart.None && session.types.unqualified(retTy).index == (wantsPart ? partTy.index : paramTy.index)) {
+        const argId = body.typed.callArgs.asSlice()[@cast<usize>(ex.rhs)]
+        const raw = try self.lowerExpr(argId, body, unitDecls, session, embedPool, idents)
+        const value = try self.convertValue(raw, body.typed.exprRef(argId).ty, paramTy, &session.types)
+        const layout = try self.layoutOf(&session.types, partTy)
+        const align = @cast<usize>(layout.align)
+        const kind = cTypeToSsaKind(&session.types, partTy, &self.target)
+        if (wantsPart) {
+          return self.f.load(kind, value, part == ComplexPart.Real ? 0u64 : layout.size, align)
+        }
+        const real = try self.f.load(kind, value, 0, align)
+        const imaginary = try self.f.load(kind, value, layout.size, align)
+        const opposite = try self.negated(imaginary, partTy, &session.types)
+        const slot = try self.f.slotOf(layout.size * 2, layout.align)
+        try self.f.store(real, slot, 0, align)
+        try self.f.store(opposite, slot, layout.size, align)
+        return .Ok(slot)
+      }
+    }
     if (isDirect && @cast<usize>(ex.extra) == 3 && !isLocallyDefinedFunc(calleeEx.symIdent, unitDecls)) {
       const compares = sameBytesSsa(directSym.asBytes(), "memcmp")
       if (compares || sameBytesSsa(directSym.asBytes(), "memcpy")) {
@@ -4844,7 +4978,7 @@ impl SsaLowerer {
       }
       // Nothing after a function that does not return runs. What follows in the source goes into a
       // block that nothing reaches.
-      if (r1.isUnit() && self.linkFacts.asSlice()[linkFactSlot(self.linkFacts.asSlice(), calleeEx.symIdent)].noReturn) {
+      if (r1.isUnit() && doesNotReturn(calleeEx.symIdent, self.linkFacts.asSlice(), idents)) {
         try self.f.unreachable()
         return .Ok(none())
       }
@@ -6434,48 +6568,56 @@ impl SsaLowerer {
         return .Ok(try self.f.integer(64, 0))
       },
       BuiltinKind.Fabs => {
-        if (vSlice.len >= 1) {
-          const value = try self.convertValue(vSlice[0], tSlice[0], ex.ty, &session.types)
-          return .Ok(try self.absolute(value))
-        }
-        return .Ok(try self.f.exactConstant(cTypeToSsaKind(&session.types, ex.ty, &self.target), 0, 0))
+        const value = try self.convertValue(vSlice[0], tSlice[0], ex.ty, &session.types)
+        if (self.f.kindOf(value).isFloat()) { return self.absolute(value) }
+        const number = try self.numberBits(value, ex.ty, &session.types)
+        return .Ok(number.magnitude)
       },
       BuiltinKind.Copysign => {
-        if (vSlice.len >= 2) {
-          const fk = cTypeToSsaKind(&session.types, ex.ty, &self.target)
-          const x = try self.convertValue(vSlice[0], tSlice[0], ex.ty, &session.types)
-          const y = try self.convertValue(vSlice[1], tSlice[1], ex.ty, &session.types)
-          const ik = Kind.integer(fk.bits)
-          const absMask: u64 = (fk.bits == 32) ? (0x7fffffff) : (0x7fffffffffffffffu64)
-          const sgnMask: u64 = (fk.bits == 32) ? (0x80000000u64) : (0x8000000000000000u64)
-          const xRaw = try self.f.cast(Cast.Bitcast, x, ik)
-          const absMC = try self.f.constant(ik, absMask)
-          const xb = try self.f.binary(Binary.And, xRaw, absMC)
-          const yRaw = try self.f.cast(Cast.Bitcast, y, ik)
-          const sgnMC = try self.f.constant(ik, sgnMask)
-          const yb = try self.f.binary(Binary.And, yRaw, sgnMC)
-          const merged = try self.f.binary(Binary.Or, xb, yb)
-          return .Ok(try self.f.cast(Cast.Bitcast, merged, fk))
-        }
-        return .Ok(try self.f.exactConstant(cTypeToSsaKind(&session.types, ex.ty, &self.target), 0, 0))
+        const value = try self.convertValue(vSlice[0], tSlice[0], ex.ty, &session.types)
+        const other = try self.convertValue(vSlice[1], tSlice[1], ex.ty, &session.types)
+        const number = try self.numberBits(value, ex.ty, &session.types)
+        const model = try self.numberBits(other, ex.ty, &session.types)
+        const sign = try self.f.binary(Binary.And, model.whole, model.signMask)
+        const merged = try self.f.binary(Binary.Or, number.magnitude, sign)
+        const kind = self.f.kindOf(value)
+        return kind.isFloat() ? self.f.cast(Cast.Bitcast, merged, kind) : .Ok(merged)
       },
       BuiltinKind.IsUnordered | BuiltinKind.IsGreater | BuiltinKind.IsGreaterEqual
         | BuiltinKind.IsLess | BuiltinKind.IsLessEqual | BuiltinKind.IsLessGreater => {
         if (vSlice.len >= 2) {
           const cmpTy = self.commonArithType(tSlice[0], tSlice[1], &session.types)
-          const fTy = (isFloatCType(&session.types, cmpTy)) ? (cmpTy) : (session.types.doubleType())
+          const fTy = session.types.isRealFloating(cmpTy) ? cmpTy : session.types.doubleType()
           const lv = try self.convertValue(vSlice[0], tSlice[0], fTy, &session.types)
           const rv = try self.convertValue(vSlice[1], tSlice[1], fTy, &session.types)
-          const pred = match ex.builtinKind {
-            BuiltinKind.IsUnordered => Predicate.Uno,
-            BuiltinKind.IsGreater => Predicate.Ogt,
-            BuiltinKind.IsGreaterEqual => Predicate.Oge,
-            BuiltinKind.IsLess => Predicate.Olt,
-            BuiltinKind.IsLessEqual => Predicate.Ole,
-            BuiltinKind.IsLessGreater => Predicate.One,
-            _ => Predicate.Uno,
+          var fl: u64 = 0
+          if (self.f.kindOf(lv).isFloat()) {
+            fl = try self.f.compare(match ex.builtinKind {
+              BuiltinKind.IsUnordered => Predicate.Uno,
+              BuiltinKind.IsGreater => Predicate.Ogt,
+              BuiltinKind.IsGreaterEqual => Predicate.Oge,
+              BuiltinKind.IsLess => Predicate.Olt,
+              BuiltinKind.IsLessEqual => Predicate.Ole,
+              _ => Predicate.One,
+            }, lv, rv)
+          } else if (ex.builtinKind == BuiltinKind.IsUnordered) {
+            const left = try self.numberBits(lv, fTy, &session.types)
+            const right = try self.numberBits(rv, fTy, &session.types)
+            const isLeft = try self.f.compare(Predicate.Ugt, left.magnitude, left.infinity)
+            const isRight = try self.f.compare(Predicate.Ugt, right.magnitude, right.infinity)
+            fl = try self.f.binary(Binary.Or, isLeft, isRight)
+          } else if (ex.builtinKind == BuiltinKind.IsLessGreater) {
+            const isLess = try self.compareFlag(BinaryOpKind.Lt, lv, rv, fTy, &session.types)
+            const isGreater = try self.compareFlag(BinaryOpKind.Gt, lv, rv, fTy, &session.types)
+            fl = try self.f.binary(Binary.Or, isLess, isGreater)
+          } else {
+            fl = try self.compareFlag(match ex.builtinKind {
+              BuiltinKind.IsGreater => BinaryOpKind.Gt,
+              BuiltinKind.IsGreaterEqual => BinaryOpKind.Ge,
+              BuiltinKind.IsLess => BinaryOpKind.Lt,
+              _ => BinaryOpKind.Le,
+            }, lv, rv, fTy, &session.types)
           }
-          const fl = try self.f.compare(pred, lv, rv)
           return .Ok(try self.f.cast(Cast.ZExt, fl, Kind.integer(32)))
         }
         return .Ok(try self.f.integer(32, 0))
@@ -6483,67 +6625,28 @@ impl SsaLowerer {
       BuiltinKind.IsNan | BuiltinKind.IsInf | BuiltinKind.IsInfSign | BuiltinKind.IsFinite
         | BuiltinKind.IsNormal | BuiltinKind.Signbit => {
         if (vSlice.len >= 1) {
-          const xVal = vSlice[0]
-          const fk = self.f.kindOf(xVal)
-          var xF: u64 = 0
-          if (fk.isFloat()) {
-            xF = xVal
-          } else {
-            xF = try self.convertValue(xVal, tSlice[0], session.types.doubleType(), &session.types)
-          }
-          const isF32 = self.f.kindOf(xF).bits == 32
-          const ik = Kind.integer((isF32) ? (32) : (64))
-          const bits = try self.f.cast(Cast.Bitcast, xF, ik)
-          const absMask: u64 = (isF32) ? (0x7fffffff) : (0x7fffffffffffffffu64)
-          const infBits: u64 = (isF32) ? (0x7f800000) : (0x7ff0000000000000u64)
-          const minNorm: u64 = (isF32) ? (0x00800000) : (0x0010000000000000u64)
-          const signShift: u64 = (isF32) ? (31) : (63)
-          const absMC = try self.f.constant(ik, absMask)
-          const absB = try self.f.binary(Binary.And, bits, absMC)
-          const infC = try self.f.constant(ik, infBits)
-          if (ex.builtinKind == BuiltinKind.Signbit) {
-            const shC = try self.f.constant(ik, signShift)
-            const s = try self.f.binary(Binary.LShr, bits, shC)
-            if (isF32) {
-              return .Ok(s)
-            }
-            return .Ok(try self.f.cast(Cast.Trunc, s, Kind.integer(32)))
-          }
-          if (ex.builtinKind == BuiltinKind.IsNan) {
-            const fl = try self.f.compare(Predicate.Ugt, absB, infC)
-            return .Ok(try self.f.cast(Cast.ZExt, fl, Kind.integer(32)))
-          }
-          if (ex.builtinKind == BuiltinKind.IsInf) {
-            const fl = try self.f.compare(Predicate.Eq, absB, infC)
-            return .Ok(try self.f.cast(Cast.ZExt, fl, Kind.integer(32)))
-          }
+          const number = try self.numberBits(vSlice[0], tSlice[0], &session.types)
+          if (ex.builtinKind == BuiltinKind.Signbit) { return self.signOf(&number) }
           if (ex.builtinKind == BuiltinKind.IsInfSign) {
-            const isInfF = try self.f.compare(Predicate.Eq, absB, infC)
-            const shC = try self.f.constant(ik, signShift)
-            const sBit = try self.f.binary(Binary.LShr, bits, shC)
-            var s32: u64 = 0
-            if (isF32) {
-              s32 = sBit
-            } else {
-              s32 = try self.f.cast(Cast.Trunc, sBit, Kind.integer(32))
-            }
-            const negOne = try self.f.integer(32, (0 - 1))
-            const posOne = try self.f.integer(32, 1)
-            const zero32 = try self.f.integer(32, 0)
-            const sFlag = try self.f.compare(Predicate.Ne, s32, zero32)
-            const signedOne = try self.f.select(sFlag, negOne, posOne)
-            return .Ok(try self.f.select(isInfF, signedOne, zero32))
+            const isInfinite = try self.f.compare(Predicate.Eq, number.magnitude, number.infinity)
+            const zero = try self.f.integer(32, 0)
+            const sign = try self.signOf(&number)
+            const isNegative = try self.f.compare(Predicate.Ne, sign, zero)
+            const below = try self.f.integer(32, (0 - 1))
+            const above = try self.f.integer(32, 1)
+            const unit = try self.f.select(isNegative, below, above)
+            return self.f.select(isInfinite, unit, zero)
           }
-          if (ex.builtinKind == BuiltinKind.IsFinite) {
-            const fl = try self.f.compare(Predicate.Ult, absB, infC)
-            return .Ok(try self.f.cast(Cast.ZExt, fl, Kind.integer(32)))
+          var fl = try self.f.compare(match ex.builtinKind {
+            BuiltinKind.IsNan => Predicate.Ugt,
+            BuiltinKind.IsInf => Predicate.Eq,
+            _ => Predicate.Ult,
+          }, number.magnitude, number.infinity)
+          if (ex.builtinKind == BuiltinKind.IsNormal) {
+            const isEnough = try self.f.compare(Predicate.Uge, number.magnitude, number.leastNormal)
+            fl = try self.f.binary(Binary.And, isEnough, fl)
           }
-          // `IsNormal`: `absB >= minNorm && absB < infBits`
-          const minNormC = try self.f.constant(ik, minNorm)
-          const geMin = try self.f.compare(Predicate.Uge, absB, minNormC)
-          const ltInf = try self.f.compare(Predicate.Ult, absB, infC)
-          const both = try self.f.binary(Binary.And, geMin, ltInf)
-          return .Ok(try self.f.cast(Cast.ZExt, both, Kind.integer(32)))
+          return self.f.cast(Cast.ZExt, fl, Kind.integer(32))
         }
         return .Ok(try self.f.integer(32, 0))
       },
@@ -6554,25 +6657,12 @@ impl SsaLowerer {
           const cNorm = try self.convertValue(vSlice[2], tSlice[2], session.types.intType(), &session.types)
           const cSub = try self.convertValue(vSlice[3], tSlice[3], session.types.intType(), &session.types)
           const cZero = try self.convertValue(vSlice[4], tSlice[4], session.types.intType(), &session.types)
-          const xVal = vSlice[5]
-          var xF: u64 = 0
-          if (self.f.kindOf(xVal).isFloat()) {
-            xF = xVal
-          } else {
-            xF = try self.convertValue(xVal, tSlice[5], session.types.doubleType(), &session.types)
-          }
-          const isF32 = self.f.kindOf(xF).bits == 32
-          const ik = Kind.integer((isF32) ? (32) : (64))
-          const bits = try self.f.cast(Cast.Bitcast, xF, ik)
-          const absMC = try self.f.constant(ik, (isF32) ? (0x7fffffff) : (0x7fffffffffffffffu64))
-          const absB = try self.f.binary(Binary.And, bits, absMC)
-          const infC = try self.f.constant(ik, (isF32) ? (0x7f800000) : (0x7ff0000000000000u64))
-          const minNormC = try self.f.constant(ik, (isF32) ? (0x00800000) : (0x0010000000000000u64))
-          const zeroC = try self.f.constant(ik, 0)
-          const isZ = try self.f.compare(Predicate.Eq, absB, zeroC)
-          const isN = try self.f.compare(Predicate.Ugt, absB, infC)
-          const isI = try self.f.compare(Predicate.Eq, absB, infC)
-          const isS = try self.f.compare(Predicate.Ult, absB, minNormC)
+          const number = try self.numberBits(vSlice[5], tSlice[5], &session.types)
+          const zeroC = try self.f.constant(self.f.kindOf(number.whole), 0)
+          const isZ = try self.f.compare(Predicate.Eq, number.magnitude, zeroC)
+          const isN = try self.f.compare(Predicate.Ugt, number.magnitude, number.infinity)
+          const isI = try self.f.compare(Predicate.Eq, number.magnitude, number.infinity)
+          const isS = try self.f.compare(Predicate.Ult, number.magnitude, number.leastNormal)
           const r1 = try self.f.select(isS, cSub, cNorm)
           const r2 = try self.f.select(isI, cInf, r1)
           const r3 = try self.f.select(isN, cNan, r2)

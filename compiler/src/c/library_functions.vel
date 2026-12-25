@@ -1,0 +1,199 @@
+//! The functions of the C library that `__builtin_` in front of their names calls without a
+//! declaration, as in GCC and Clang.
+import c.type { FuncAttrs, QUAL_CONST, Quals, ScalarKind, TypeArena, TypeId }
+import semantic.ctarget { CTarget, LongDoubleFormat }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+// Functions by signature: the result, then the parameters. The letters stand for
+//   n  no result, and no return     v  `void`                 i  `int`
+//   l  `long`                       L  `long long`            z  `size_t`
+//   p  `void *`                     P  `const void *`         V  `va_list`
+//   s  `char *`                     S  `const char *`         I  `int *`
+//   T  `double`                     t  `double *`             C  `double _Complex`
+//   x  `long double`                .  further arguments
+// Names of functions with a `T` or `C` also exist with `f` for `float` and `l` for `long double`.
+// A `FILE *` is a `void *`, because only `<stdio.h>` knows the type.
+const GROUPS: [59][2]str<'static> = {
+  {
+    "TT", "acos acosh asin asinh atan atanh cbrt ceil cos cosh erf erfc exp exp10 exp2 expm1 fabs floor j0 j1 lgamma log log10 log1p log2 logb nearbyint rint round roundeven sin sinh sqrt tan tanh tgamma trunc y0 y1"
+  },
+  { "TTT", "atan2 copysign fdim fmax fmin fmod hypot nextafter pow remainder" },
+  { "TTTT", "fma" },
+  { "TTi", "ldexp powi scalbn" },
+  { "TTl", "scalbln" },
+  { "TTI", "frexp" },
+  { "TTt", "modf" },
+  { "TTTI", "remquo" },
+  { "TTx", "nexttoward" },
+  { "TiT", "jn yn" },
+  { "vTtt", "sincos" },
+  { "iT", "ilogb" },
+  { "lT", "lrint lround" },
+  { "LT", "llrint llround" },
+  {
+    "CC", "cacos cacosh casin casinh catan catanh ccos ccosh cexp clog conj cproj csin csinh csqrt ctan ctanh"
+  },
+  { "TC", "cabs carg cimag creal" },
+  { "CCC", "cpow" },
+  { "pz", "malloc" },
+  { "pzz", "aligned_alloc calloc" },
+  { "ppz", "realloc" },
+  { "vp", "free" },
+  { "n", "abort" },
+  { "ni", "_Exit _exit exit" },
+  {
+    "ii", "abs isalnum isalpha isblank iscntrl isdigit isgraph islower isprint ispunct isspace isupper isxdigit putchar tolower toupper"
+  },
+  { "ll", "labs" },
+  { "LL", "llabs" },
+  { "ppPz", "memcpy memmove mempcpy" },
+  { "ppPzz", "__memcpy_chk __memmove_chk __mempcpy_chk" },
+  { "ppiz", "memset" },
+  { "ppizz", "__memset_chk" },
+  { "iPPz", "bcmp memcmp" },
+  { "pPiz", "memchr" },
+  { "vpz", "bzero" },
+  { "zS", "strlen" },
+  { "zSz", "strnlen" },
+  { "sSi", "index rindex strchr strrchr" },
+  { "sSS", "strpbrk strstr" },
+  { "zSS", "strcspn strspn" },
+  { "iSS", "strcasecmp strcmp" },
+  { "iSSz", "strncasecmp strncmp" },
+  { "ssS", "stpcpy strcat strcpy" },
+  { "ssSz", "__stpcpy_chk __strcat_chk __strcpy_chk stpncpy strncat strncpy" },
+  { "ssSzz", "__stpncpy_chk __strncat_chk __strncpy_chk" },
+  { "sS", "strdup" },
+  { "sSz", "strndup" },
+  { "iS.", "printf scanf" },
+  { "iiS.", "__printf_chk" },
+  { "isS.", "sprintf" },
+  { "iSS.", "sscanf" },
+  { "ipS.", "fprintf fscanf" },
+  { "ipiS.", "__fprintf_chk" },
+  { "iszS.", "snprintf" },
+  { "iszizS.", "__snprintf_chk" },
+  { "isizS.", "__sprintf_chk" },
+  { "iSV", "vprintf vscanf" },
+  { "iS", "puts" },
+  { "iSp", "fputs" },
+  { "iip", "fputc" },
+  { "zPzzp", "fwrite" },
+}
+
+/// A function of the library.
+pub struct LibraryFunction {
+  signature: &'static [u8],
+  // The type that `T` stands for.
+  real: ScalarKind,
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) { return false }
+  for (var i = 0usize; i < a.len; i++) {
+    if (a[i] != b[i]) { return false }
+  }
+  return true
+}
+
+fn hasWord(words: &[u8], word: &[u8]) -> bool {
+  var start = 0usize
+  for (var i = 0usize; i <= words.len; i++) {
+    if (i < words.len && words[i] != ' ') { continue }
+    if (sameBytes(words[start..i], word)) { return true }
+    start = i + 1
+  }
+  return false
+}
+
+fn find(name: &[u8], real: ScalarKind) -> Option<LibraryFunction> {
+  for (var i = 0usize; i < 59; i++) {
+    const signature: &'static [u8] = GROUPS[i][0]
+    const isMath = signature[0] == 'T' || signature[0] == 'C' || (signature.len > 1 && signature[1] == 'T')
+    if ((isMath || real == ScalarKind.Double) && hasWord(GROUPS[i][1], name)) {
+      return .Some(LibraryFunction { .signature = signature, .real = real })
+    }
+  }
+  return .None
+}
+
+/// The library function that `builtin` calls, a name that starts with `__builtin_`.
+pub fn libraryFunction(builtin: &[u8]) -> Option<LibraryFunction> {
+  if (builtin.len < 12 || !sameBytes(builtin[0..10], "__builtin_")) { return .None }
+  const name = builtin[10..builtin.len]
+  if let .Some(found) = find(name, ScalarKind.Double) { return .Some(found) }
+  const last = name[name.len - 1]
+  if (last != 'f' && last != 'l') { return .None }
+  return find(name[0..name.len - 1], last == 'f' ? ScalarKind.Float : ScalarKind.LongDouble)
+}
+
+pub fn isLibraryFunction(builtin: &[u8]) -> bool {
+  return match libraryFunction(builtin) {
+    .Some(_) => true,
+    .None => false,
+  }
+}
+
+/// The symbol of the function that `builtin` calls.
+pub fn librarySymbol<'a>(builtin: &'a [u8], target: &CTarget) -> &'a [u8] {
+  const name = builtin[10..builtin.len]
+  // The runtime of the compiler has these, not the library.
+  if (sameBytes(name, "powi")) { return "__powidf2" }
+  if (sameBytes(name, "powif")) { return "__powisf2" }
+  if (!sameBytes(name, "powil")) { return name }
+  return match target.longDoubleFormat() {
+    LongDoubleFormat.X87Extended80 => "__powixf2",
+    LongDoubleFormat.Binary128 => "__powitf2",
+    _ => "__powidf2",
+  }
+}
+
+impl LibraryFunction {
+  fn typeOf(self: &Self, letter: u8, types: &mut TypeArena, target: &CTarget) -> Result<TypeId, AllocError> {
+    const byte = types.charType()
+    const nothing = types.voidType()
+    const real = types.scalar(self.real)
+    return match letter {
+      'i' => .Ok(types.intType()),
+      'l' => .Ok(types.scalar(ScalarKind.Long)),
+      'L' => .Ok(types.scalar(ScalarKind.LongLong)),
+      'z' => .Ok(types.sizeType(target)),
+      'T' => .Ok(real),
+      'C' => .Ok(types.complexOfReal(real)),
+      'x' => .Ok(types.longDoubleType()),
+      'p' => types.pointerTo(nothing),
+      's' => types.pointerTo(byte),
+      't' => types.pointerTo(real),
+      'I' => types.pointerTo(types.intType()),
+      'P' => {
+        const fixed = try types.qualify(nothing, Quals.fromBits(QUAL_CONST))
+        types.pointerTo(fixed)
+      },
+      'S' => {
+        const fixed = try types.qualify(byte, Quals.fromBits(QUAL_CONST))
+        types.pointerTo(fixed)
+      },
+      'V' => {
+        const list = try types.vaListType(target)
+        types.decay(list)
+      },
+      _ => .Ok(nothing),
+    }
+  }
+
+  /// The type of the function.
+  pub fn functionType(self: &Self, a: AllocRef, types: &mut TypeArena, target: &CTarget) -> Result<TypeId, AllocError> {
+    const letters = self.signature
+    var params = Vec<TypeId>.new(a)
+    const isVariadic = letters[letters.len - 1] == '.'
+    for (var i = 1usize; i < letters.len; i++) {
+      if (letters[i] != '.') { try params.push(try self.typeOf(letters[i], &mut *types, target)) }
+    }
+    const result = try self.typeOf(letters[0], &mut *types, target)
+    return types.functionOf(result, params, isVariadic, true, FuncAttrs.none())
+  }
+
+  pub fn isNoreturn(self: &Self) -> bool { return self.signature[0] == 'n' }
+}
