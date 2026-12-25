@@ -64,6 +64,8 @@ owned struct Work {
   lent: usize,
   dividing: usize,
   closed: bool,
+  // Whether nobody needs what is left.
+  dropped: bool,
 }
 
 owned struct Shared {
@@ -167,6 +169,8 @@ fn divide(shared: &Shared, waiting: Waiting, copies: &Option<ByteBuf>) -> Result
   }
   guard := shared.work.lock()
   const work := guard.getMut()
+  // The jobs that its parts would wait for may be with modules that nobody waits for any more.
+  if (work.dropped) { return .Ok(true) }
   const at := work.open.len()
   try work.open.push(Open { .unit = unit, .objects = objects, .left = count, .failed = false })
   while (true) {
@@ -273,7 +277,7 @@ impl LlvmAhead {
     const a := alloc.asAllocRef()
     const work: Work = {
       .held = Vec<Waiting>.new(a), .arrived = Vec<bool>.new(a), .units = Vec<Waiting>.new(a), .taken = 0, .open = Vec<Open>.new(a), .parts = Vec<Part>.new(a),
-      .running = 0, .lent = 0, .dividing = 0, .closed = false,
+      .running = 0, .lent = 0, .dividing = 0, .closed = false, .dropped = false,
     }
     return .Ok({
       .shared = try Arc<Shared>.new(alloc, Shared {
@@ -340,6 +344,7 @@ impl LlvmAhead {
       const work := guard.getMut()
       work.closed = true
       if (drop) {
+        work.dropped = true
         work.taken = work.units.len()
         work.parts.clear()
       }
