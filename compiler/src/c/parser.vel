@@ -686,6 +686,28 @@ fn recordsMatchSameScope(
   return true
 }
 
+// Whether `value` is a comparison of vectors as long as the vector type `ty`. GNU C gives it to a
+// vector of any elements of that size.
+fn isMaskFor(ty: TypeId, value: &TT.TypedExpr, types: &TypeArena) -> bool {
+  if (value.kind != ExprKind.BinaryOp || !types.isVector(value.ty) || !types.isVector(ty)
+    || types.laneCount(ty) != types.laneCount(value.ty)) { return false }
+  return match value.binaryOp {
+    BinaryOpKind.Lt | BinaryOpKind.Le | BinaryOpKind.Gt | BinaryOpKind.Ge | BinaryOpKind.Eq | BinaryOpKind.Ne => true,
+    _ => false,
+  }
+}
+
+// How many binary digits the values of the real floating type `ty` have.
+fn laneDigits(types: &TypeArena, ty: TypeId) -> u32 {
+  return match types.node(types.unqualified(ty)).scalar {
+    ScalarKind.Float16 => 11u32,
+    ScalarKind.Float | ScalarKind.Float32 => 24u32,
+    ScalarKind.Double | ScalarKind.Float64 | ScalarKind.Float32x => 53u32,
+    ScalarKind.LongDouble | ScalarKind.Float64x => 64u32,
+    _ => 113u32,
+  }
+}
+
 /// Sentinel for "no node" in an initializer tree.
 const NO_INIT_NODE: u32 = ~0u32
 
@@ -1766,7 +1788,7 @@ impl Parser {
       self.stream.restore(start)
       const expr = try Parser.parseConditionalExpr(&mut *self, &mut *session, chunkPool, embedPool, idents)
       if let .Some(n) = try Parser.evalIntConstExpr(&mut *self, expr, &*session) {
-        if (n.hi == 0 && n.lo != 0 && n.lo <= 64) { attrs.vectorBytes = @cast<u32>(n.lo) }
+        if (n.hi == 0 && n.lo != 0 && n.lo <= 0xffffffff) { attrs.vectorBytes = @cast<u32>(n.lo) }
       }
       if (attrs.vectorBytes == 0) {
         const span = self.typed.exprRef(expr).span
@@ -1898,7 +1920,7 @@ impl Parser {
     idents: &IdentTable
   ) -> Result<TypeId, AllocError> {
     const srcTy = try session.types.decay(rhs.ty)
-    if (!session.types.canAssign(dst, srcTy, rhs.isNullPtrConst, &self.target, self.mode)) {
+    if (!session.types.canAssign(dst, srcTy, rhs.isNullPtrConst, &self.target, self.mode) && !isMaskFor(dst, rhs, &session.types)) {
       const code = session.types.isNullPtrT(srcTy)
       ? DiagCode.InvalidNullptrConversion
         : DiagCode.IncompatiblePointerConversion
@@ -1928,7 +1950,8 @@ impl Parser {
       if (i < paramCount) {
         const paramTy = session.types.node(fnTy).params.asSlice()[i]
         if (paramTy.equals(argTy)
-          || session.types.canPassArgument(paramTy, argTy, arg.isNullPtrConst, &self.target, self.mode)) { continue }
+          || session.types.canPassArgument(paramTy, argTy, arg.isNullPtrConst, &self.target, self.mode)
+          || isMaskFor(paramTy, &arg, &session.types)) { continue }
         var between = try ByteBuf.fromStr(self.alloc, "to parameter ")
         try between.pushU64(@cast<u64>(i) + 1)
         try between.pushStr(" of incompatible type")
@@ -1961,7 +1984,8 @@ impl Parser {
     }
     if (ex.kind == ExprKind.Error) { return .Ok(true) }
     const srcTy = try session.types.decay(ex.ty)
-    if (session.types.canAssign(self.returnTy, srcTy, ex.isNullPtrConst, &self.target, self.mode)) { return .Ok(true) }
+    if (session.types.canAssign(self.returnTy, srcTy, ex.isNullPtrConst, &self.target, self.mode)
+      || isMaskFor(self.returnTy, &ex, &session.types)) { return .Ok(true) }
     const returnTy = session.types.lvalueConvert(self.returnTy)
     return Parser.emitTypeDiag(&mut *self, DiagCode.ReturnTypeIncompatible, ex.span, "returning", srcTy, "from a function with incompatible result type", returnTy, &mut *session, idents)
   }
@@ -2062,7 +2086,8 @@ impl Parser {
           } else {
             const result = try Parser.binaryResultType(&mut *self, plain, &lhs, &rhs, opSpan, &mut *session, idents)
             isValid = result.isValid()
-            if (isValid && !session.types.canAssign(resTy, result, false, &self.target, self.mode)) {
+            if (isValid && (!session.types.canAssign(resTy, result, false, &self.target, self.mode)
+              || (session.types.isVector(resTy) && session.types.isAtomic(lhs.ty)))) {
               const rhsTy = try session.types.decay(rhs.ty)
               _ = try Parser.rejectOperands(&mut *self, resTy, rhsTy, opSpan, span, &mut *session, idents)
               isValid = false
@@ -2254,6 +2279,61 @@ impl Parser {
     return .Ok(false)
   }
 
+  /// Whether GNU C lets the scalar `expr` stand for a vector of elements of type `lane`: each value
+  /// it can have must fit in one. An element can be shifted by any integer.
+  fn isLaneValue(self: &Self, lane: TypeId, expr: &TT.TypedExpr, isCount: bool, session: &DeclSession) -> bool {
+    const types = &session.types
+    const ty = types.lvalueConvert(expr.ty)
+    const isInteger = types.isInteger(ty)
+    if (isCount && isInteger) { return true }
+    const isKnown = expr.isConstExpr && expr.constValIdx != NO_CONST
+    if (types.isInteger(lane)) {
+      if (!isInteger) { return false }
+      const width = types.integerWidthBits(lane, &self.target)
+      if (!isKnown) { return types.integerWidthBits(ty, &self.target) <= width }
+      const value = session.getConstVal(expr.constValIdx)
+      if (!Type.isVariant(value, .Int)) { return false }
+      const bits = &Type.payload(value, .Int)
+      if (!bits.isSigned) { return bits.unsignedVal.fitsWidth(width) }
+      return bits.signedVal.isNegative() ? bits.signedVal.fitsWidth(width) : bits.signedVal.absUnsigned().fitsWidth(width)
+    }
+    if (!isInteger && !types.isBinaryRealFloating(ty)) { return false }
+    if (isKnown) {
+      return CV.isExactlyRepresentable(session.getConstVal(expr.constValIdx), lane, types, &self.target)
+    }
+    const digits = laneDigits(types, lane)
+    return (isInteger ? types.integerWidthBits(ty, &self.target) : laneDigits(types, ty)) <= digits
+  }
+
+  /// The type of `lhs op rhs` when an operand is a vector, or no type when they do not match.
+  fn vectorResultType(
+    self: &mut Self,
+    op: BinaryOpKind,
+    lhs: &TT.TypedExpr,
+    rhs: &TT.TypedExpr,
+    session: &mut DeclSession
+  ) -> Result<TypeId, AllocError> {
+    const left = session.types.lvalueConvert(lhs.ty)
+    const right = session.types.lvalueConvert(rhs.ty)
+    const isLeft = session.types.isVector(left)
+    const ty = isLeft ? left : right
+    const lane = session.types.laneType(ty)
+    const isShift = op == BinaryOpKind.Shl || op == BinaryOpKind.Shr
+    const isMatch = isLeft && session.types.isVector(right)
+    ? session.types.hasSameLanes(left, right, &self.target)
+    : Parser.isLaneValue(&*self, lane, isLeft ? rhs : lhs, isShift && isLeft, &*session)
+    if (!isMatch) { return .Ok(TypeId.invalid()) }
+    return match op {
+      BinaryOpKind.Add | BinaryOpKind.Sub | BinaryOpKind.Mul | BinaryOpKind.Div => .Ok(ty),
+      BinaryOpKind.Mod | BinaryOpKind.Shl | BinaryOpKind.Shr
+        | BinaryOpKind.BitAnd | BinaryOpKind.BitXor | BinaryOpKind.BitOr =>
+      .Ok(session.types.isInteger(lane) ? ty : TypeId.invalid()),
+      BinaryOpKind.Lt | BinaryOpKind.Le | BinaryOpKind.Gt | BinaryOpKind.Ge | BinaryOpKind.Eq | BinaryOpKind.Ne =>
+      session.types.vectorMask(ty, &self.target),
+      _ => .Ok(TypeId.invalid()),
+    }
+  }
+
   /// The type of `lhs op rhs`, or no type after an error (6.5.5 to 6.5.14).
   fn binaryResultType(
     self: &mut Self,
@@ -2269,6 +2349,11 @@ impl Parser {
     const rhsTy = try session.types.decay(rhs.ty)
     var resTy = session.types.intType()
 
+    if (session.types.isVector(lhsTy) || session.types.isVector(rhsTy)) {
+      resTy = try Parser.vectorResultType(&mut *self, op, lhs, rhs, &mut *session)
+      if (resTy.isValid()) { return .Ok(resTy) }
+      return Parser.rejectOperands(&mut *self, lhsTy, rhsTy, opSpan, fullSpan, &mut *session, idents)
+    }
     if (op == BinaryOpKind.LogAnd || op == BinaryOpKind.LogOr) {
       if (!session.types.isScalar(lhsTy) || !session.types.isScalar(rhsTy)) {
         return Parser.rejectOperands(&mut *self, lhsTy, rhsTy, opSpan, fullSpan, &mut *session, idents)
@@ -2422,7 +2507,7 @@ impl Parser {
     if (!(try Parser.checkModifiable(&mut *self, expr, &mut *session, idents))) { return .Ok(false) }
     const ty = session.types.lvalueConvert(expr.ty)
     if (session.types.isPointer(ty)) { return Parser.checkPointee(&mut *self, ty, opSpan, &mut *session, idents) }
-    if (session.types.isReal(ty)) { return .Ok(true) }
+    if (session.types.isReal(ty) || (session.types.isVector(ty) && !session.types.isAtomic(expr.ty))) { return .Ok(true) }
     if (session.types.isComplex(ty)) {
       try Parser.emitDiag(&mut *self, DiagCode.ComplexIncDecNotAllowed, span)
     } else {
@@ -2548,6 +2633,17 @@ impl Parser {
   }
 
   /// The value of `operandId` as the record type `ty`, where GNU C has such a cast.
+  /// Whether GNU C casts from `from` to `to`, one of them a vector: it keeps the bits, so the other
+  /// must be a vector or an integer of the same size.
+  fn canReinterpret(self: &Self, from: TypeId, to: TypeId, session: &DeclSession) -> Result<bool, AllocError> {
+    const types = &session.types
+    if (!(types.isVector(from) || types.isInteger(from)) || !(types.isVector(to) || types.isInteger(to))) { return .Ok(false) }
+    const before = try Layout.typeLayout(self.alloc, types, from, &self.target)
+    const after = try Layout.typeLayout(self.alloc, types, to, &self.target)
+    if let .Some(a) = before { if let .Some(b) = after { return .Ok(a.size == b.size) } }
+    return .Ok(false)
+  }
+
   fn castToRecord(self: &mut Self, operandId: u32, ty: TypeId, span: Span, session: &mut DeclSession) -> Result<Option<u32>, AllocError> {
     const operand = self.typed.getExpr(operandId)
     const fromTy = try session.types.decay(operand.ty)
@@ -2713,6 +2809,15 @@ impl Parser {
               || (session.types.isFloating(fromTy) && session.types.isPointer(dstUnqual))) {
               try Parser.emitDiag(&mut *self, DiagCode.InvalidFloatPointerCast, castSpan)
               return .Ok(try self.typed.addExpr(TT.makeExpr(ExprKind.Error, dstUnqual, castSpan)))
+            }
+            if (session.types.isVector(dstUnqual) || session.types.isVector(fromTy)) {
+              if (!(try Parser.canReinterpret(&*self, fromTy, dstUnqual, &*session))) {
+                try Parser.emitTypeDiag(&mut *self, DiagCode.InvalidCastType, castSpan, "converting", fromTy, "to", dstUnqual, &mut *session, idents)
+                return self.typed.addExpr(TT.makeExpr(ExprKind.Error, dstUnqual, castSpan))
+              }
+              var bits = TT.makeExpr(ExprKind.Cast, session.types.lvalueConvert(dstUnqual), castSpan)
+              bits.lhs = operandId
+              return self.typed.addExpr(bits)
             }
             // GNU C also casts a record to its own type, and a value to a union with a member of
             // its type (`EXT-1`).
@@ -3130,15 +3235,18 @@ impl Parser {
           uop = UnaryOpKind.BitNot
         }
         var resTy = session.types.intType()
-        if (uop == UnaryOpKind.LogNot) {
+        if (session.types.isVector(subDec) && uop != UnaryOpKind.LogNot
+          && (uop != UnaryOpKind.BitNot || session.types.isInteger(session.types.laneType(subDec)))) {
+          resTy = session.types.lvalueConvert(subDec)
+        } else if (uop == UnaryOpKind.LogNot) {
           if (!session.types.isScalar(subDec)) {
-            try Parser.emitDiag(&mut *self, DiagCode.IncompatibleArithmeticOperands, Span.fromToken(opTok))
+            try Parser.emitTypeDiag(&mut *self, DiagCode.IncompatibleArithmeticOperands, Span.fromToken(opTok), "invalid operand", subDec, "", TypeId.invalid(), &mut *session, idents)
             return .Ok(try self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullSpan)))
           }
           resTy = session.types.intType()
         } else if (uop == UnaryOpKind.BitNot) {
           if (!session.types.isInteger(subDec)) {
-            try Parser.emitDiag(&mut *self, DiagCode.IncompatibleArithmeticOperands, Span.fromToken(opTok))
+            try Parser.emitTypeDiag(&mut *self, DiagCode.IncompatibleArithmeticOperands, Span.fromToken(opTok), "invalid operand", subDec, "", TypeId.invalid(), &mut *session, idents)
             return .Ok(try self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullSpan)))
           }
           resTy = session.types.integerPromote(subDec, ((sub.isBitField) ? (sub.bitFieldWidth) : (0)), &self.target)
@@ -3221,17 +3329,20 @@ impl Parser {
         const bDec = try session.types.decay(base.ty)
         const iDec = try session.types.decay(idx.ty)
         var elemTy = session.types.intType()
-        if (session.types.isPointer(bDec) && session.types.isInteger(iDec)) {
+        const isLane = session.types.isVector(bDec) && session.types.isInteger(iDec)
+        if (isLane) {
+          elemTy = try session.types.qualify(session.types.laneType(bDec), session.types.topQuals(base.ty))
+        } else if (session.types.isPointer(bDec) && session.types.isInteger(iDec)) {
           elemTy = session.types.node(session.types.lvalueConvert(bDec)).inner
         } else if (session.types.isPointer(iDec) && session.types.isInteger(bDec)) {
           elemTy = session.types.node(session.types.lvalueConvert(iDec)).inner
         } else {
-          try Parser.emitDiag(&mut *self, DiagCode.IncompatibleArithmeticOperands, fullSpan)
+          try Parser.emitTypeDiag(&mut *self, DiagCode.IncompatibleArithmeticOperands, fullSpan, "cannot subscript", bDec, "with", iDec, &mut *session, idents)
         }
         var ex = TT.makeExpr(ExprKind.Subscript, elemTy, fullSpan)
         ex.lhs = baseId
         ex.rhs = idxId
-        ex.isLvalue = true
+        ex.isLvalue = !isLane || base.isLvalue
         // ISO C23 6.6p11 (`CE-4`): subscripting a `constexpr` array is NOT a named constant!
         if (base.isNamedConst && session.types.node(session.types.unqualified(base.ty)).kind == TypeKind.Array) {
           ex.isConstexprArraySubscript = true
@@ -3680,6 +3791,75 @@ impl Parser {
     return .Ok(try self.typed.addExpr(ex))
   }
 
+  /// The type of a `__builtin_shufflevector` or `__builtin_shuffle` of `args`, or no type after an
+  /// error.
+  fn shuffledType(
+    self: &mut Self,
+    kind: BuiltinKind,
+    args: &[u32],
+    span: Span,
+    session: &mut DeclSession,
+    idents: &IdentTable
+  ) -> Result<TypeId, AllocError> {
+    for (var i = 0usize; i < args.len; i++) {
+      if (self.typed.exprRef(args[i]).kind == ExprKind.Error) { return .Ok(TypeId.invalid()) }
+    }
+    const isByVector = kind == BuiltinKind.Shuffle
+    if (args.len < 2 || (isByVector ? args.len > 3 : args.len < 3)) {
+      try Parser.emitDiag(&mut *self, DiagCode.ArgumentCountMismatch, span)
+      return .Ok(TypeId.invalid())
+    }
+    const sources = isByVector ? args.len - 1 : 2usize
+    const ty = session.types.lvalueConvert(self.typed.exprRef(args[0]).ty)
+    for (var i = 0usize; i < sources; i++) {
+      const other = session.types.lvalueConvert(self.typed.exprRef(args[i]).ty)
+      if (session.types.isVector(other) && session.types.isCompatible(ty, other, &self.target, self.mode)) { continue }
+      const given = try session.types.decay(other)
+      const at = self.typed.exprRef(args[i]).span
+      if (i == 0) {
+        try Parser.emitTypeDiag(&mut *self, DiagCode.IncompatibleArithmeticOperands, at, "not a vector:", given, "", TypeId.invalid(), &mut *session, idents)
+      } else {
+        try Parser.emitTypeDiag(&mut *self, DiagCode.IncompatibleArithmeticOperands, at, "shuffling", ty, "with", given, &mut *session, idents)
+      }
+      return .Ok(TypeId.invalid())
+    }
+    const count = session.types.laneCount(ty)
+    if (isByVector) {
+      const mask = session.types.lvalueConvert(self.typed.exprRef(args[sources]).ty)
+      if (session.types.isVector(mask) && session.types.isInteger(session.types.laneType(mask))) {
+        const wanted = try session.types.vectorMask(ty, &self.target)
+        if (session.types.hasSameLanes(wanted, mask, &self.target)) { return .Ok(ty) }
+      }
+      const given = try session.types.decay(mask)
+      const at = self.typed.exprRef(args[sources]).span
+      try Parser.emitTypeDiag(&mut *self, DiagCode.IncompatibleArithmeticOperands, at, "shuffling", ty, "by", given, &mut *session, idents)
+      return .Ok(TypeId.invalid())
+    }
+    for (var i = sources; i < args.len; i++) {
+      const at = self.typed.exprRef(args[i]).span
+      const index = match try Parser.evalIntConstExpr(&mut *self, args[i], &*session) {
+        .Some(value) => value.toI64Trunc(),
+        .None => { return .Ok(TypeId.invalid()) },
+      }
+      if (index >= -1 && index < @cast<i64>(2 * count)) { continue }
+      const text = try session.addDiagText("the vectors have no element with this number")
+      try Parser.emitDiagWithDetail(&mut *self, DiagCode.IncompatibleArithmeticOperands, at, text)
+      return .Ok(TypeId.invalid())
+    }
+    const lane = session.types.laneType(ty)
+    const laneBytes = match try Layout.typeLayout(self.alloc, &session.types, lane, &self.target) {
+      .Some(layout) => layout.size,
+      .None => 0u64,
+    }
+    const bytes = @cast<u32>(laneBytes) * @cast<u32>(args.len - sources)
+    const result = try session.types.vectorOf(lane, bytes, bytes, &self.target)
+    if (!result.isValid()) {
+      const text = try session.addDiagText("no vector has this many elements")
+      try Parser.emitDiagWithDetail(&mut *self, DiagCode.IncompatibleArithmeticOperands, span, text)
+    }
+    return .Ok(result)
+  }
+
   /// Parses M5 compiler builtins (`EXT-1`–`EXT-2`, `EX-18`, `LIB-5`) when `idBytes` followed by `(`
   /// names a recognized builtin. Returns `Some(exprId)` if consumed, `None` otherwise.
   fn tryParseBuiltinCall(
@@ -3753,6 +3933,28 @@ impl Parser {
       ex.isNullPtrConst = !ok
       ex.constValIdx = try session.addConstVal(ConstVal.fromSigned(((ok) ? (I128.one()) : (I128.zero())), intTy))
       return .Ok(.Some(try self.typed.addExpr(ex)))
+    }
+    if (sameBytes(idBytes, "__builtin_convertvector")) {
+      try Parser.discardToken(&mut *self, chunkPool, embedPool, idents)
+      const valueId = try Parser.parseAssignExpr(&mut *self, &mut *session, chunkPool, embedPool, idents)
+      try Parser.requirePunct(&mut *self, Tok.TK_COMMA, chunkPool, embedPool, idents)
+      const named = try Parser.parseTypeName(&mut *self, &mut *session, chunkPool, embedPool, idents)
+      const rp = try Parser.expectPunct(&mut *self, Tok.TK_RPAREN, chunkPool, embedPool, idents)
+      const span = Span.merge(sp, Span.fromToken(rp))
+      const value = self.typed.getExpr(valueId)
+      if (value.kind == ExprKind.Error || !named.isValid()) {
+        return .Ok(.Some(try self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), span))))
+      }
+      const to = session.types.lvalueConvert(named)
+      if (!session.types.isVector(value.ty) || !session.types.isVector(to)
+        || session.types.laneCount(value.ty) != session.types.laneCount(to)) {
+        const from = try session.types.decay(value.ty)
+        try Parser.emitTypeDiag(&mut *self, DiagCode.InvalidCastType, span, "converting", from, "to", to, &mut *session, idents)
+        return .Ok(.Some(try self.typed.addExpr(TT.makeExpr(ExprKind.Error, to, span))))
+      }
+      var given = Vec<u32>.new(self.alloc)
+      try given.push(valueId)
+      return .Ok(.Some(try Parser.makeBuiltinCallExpr(&mut *self, BuiltinKind.ConvertVector, to, &given, span)))
     }
     if (sameBytes(idBytes, "__builtin_choose_expr")) {
       try Parser.discardToken(&mut *self, chunkPool, embedPool, idents)
@@ -4104,6 +4306,10 @@ impl Parser {
     } else if (sameBytes(idBytes, "__builtin_prefetch")) {
       bKind = BuiltinKind.Prefetch
       retTy = session.types.voidType()
+    } else if (sameBytes(idBytes, "__builtin_shufflevector")) {
+      bKind = BuiltinKind.ShuffleVector
+    } else if (sameBytes(idBytes, "__builtin_shuffle")) {
+      bKind = BuiltinKind.Shuffle
     } else if (sameBytes(idBytes, "__builtin_ffs") || sameBytes(idBytes, "__builtin_ffsl") || sameBytes(idBytes, "__builtin_ffsll")) {
       bKind = BuiltinKind.Ffs
       retTy = session.types.intType()
@@ -4121,6 +4327,13 @@ impl Parser {
     var args = try Parser.parseBuiltinArgs(&mut *self, &mut *session, chunkPool, embedPool, idents)
     const rp = try Parser.expectPunct(&mut *self, Tok.TK_RPAREN, chunkPool, embedPool, idents)
     const fullSp = Span.merge(sp, Span.fromToken(rp))
+
+    if (bKind == BuiltinKind.ShuffleVector || bKind == BuiltinKind.Shuffle) {
+      retTy = try Parser.shuffledType(&mut *self, bKind, args.asSlice(), fullSp, &mut *session, idents)
+      if (!retTy.isValid()) {
+        return .Ok(.Some(try self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), fullSp))))
+      }
+    }
 
     // These have prototypes: the bits counted are those of the parameter's type, which the name ends in.
     if ((bKind == BuiltinKind.Clz || bKind == BuiltinKind.Ctz || bKind == BuiltinKind.Popcount
@@ -7201,7 +7414,10 @@ impl Parser {
         const savedErrs = self.errorCount
         const eId = try Parser.parseAssignExpr(&mut *self, &mut *session, chunkPool, embedPool, idents)
         const ex = self.typed.getExpr(eId)
-        if (ex.kind != ExprKind.Error && session.types.isCompatible(session.types.unqualified(ex.ty), dst, &self.target, self.mode)) {
+        const isWhole = ex.kind != ExprKind.Error
+          && (session.types.isCompatible(session.types.unqualified(ex.ty), dst, &self.target, self.mode)
+          || (session.types.isVector(dst) && session.types.isVector(ex.ty)))
+        if (isWhole) {
           const res = try Parser.checkScalarInitExpr(&mut *self, ty, eId, isConstexpr, requireConst, &mut *session, idents)
           nodes.asMutSlice()[@cast<usize>(at)].leaf = try self.typed.addInit(res)
           return .Ok(true)

@@ -819,7 +819,7 @@ fn applyGnuAttribute(
       if (size.kind == CTokenKind.IntConst) {
         const given = try stream.next(chunkPool, embedPool, idents, target)
         const close = try stream.peek(chunkPool, embedPool, idents, target)
-        if (isPunct(close, Tok.TK_RPAREN) && given.intVal().value <= 64) { attrs.vectorBytes = @cast<u32>(given.intVal().value) }
+        if (isPunct(close, Tok.TK_RPAREN) && given.intVal().value <= 0xffffffff) { attrs.vectorBytes = @cast<u32>(given.intVal().value) }
       }
       if (attrs.vectorBytes == 0) {
         stream.restore(cp)

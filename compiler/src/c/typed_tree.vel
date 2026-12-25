@@ -210,6 +210,12 @@ pub enum BuiltinKind : u8 {
   Clrsb,
   /// `__builtin_prefetch`: evaluates its arguments and does nothing.
   Prefetch,
+  /// `__builtin_convertvector`: converts each element.
+  ConvertVector,
+  /// `__builtin_shufflevector`: takes the elements of two vectors that constants number.
+  ShuffleVector,
+  /// `__builtin_shuffle`: takes the elements of one or two vectors that a vector numbers.
+  Shuffle,
 }
 
 /// Unary operator kind.

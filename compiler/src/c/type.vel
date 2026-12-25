@@ -2339,14 +2339,15 @@ impl TypeArena {
     const kind = self.node(lane).scalar
     if (self.node(lane).kind != TypeKind.Scalar || kind == ScalarKind.Bool) { return .Ok(TypeId.invalid()) }
     const width = match kind {
-      ScalarKind.Float => 4u32,
-      ScalarKind.Double => 8u32,
+      ScalarKind.Float16 => 2u32,
+      ScalarKind.Float | ScalarKind.Float32 => 4u32,
+      ScalarKind.Double | ScalarKind.Float64 | ScalarKind.Float32x => 8u32,
       ScalarKind.Float128 => 16u32,
       _ => self.isInteger(lane) ? self.integerWidthBits(lane, target) / 8 : 0u32,
     }
-    if (width == 0 || (bytes != 8 && bytes != 16 && bytes != 32 && bytes != 64) || bytes % width != 0) { return .Ok(TypeId.invalid()) }
+    if (width == 0 || bytes < 8 || bytes > 1024 || (bytes & (bytes - 1)) != 0 || bytes % width != 0) { return .Ok(TypeId.invalid()) }
     var name = try ByteBuf.fromStr(self._alloc, VECTOR_NAME)
-    for (var rest = (@cast<u64>(kind) << 40) | (@cast<u64>(bytes) << 32) | @cast<u64>(align); rest != 0; rest = rest / 10) {
+    for (var rest = (@cast<u64>(kind) << 48) | (@cast<u64>(bytes) << 32) | @cast<u64>(align); rest != 0; rest = rest / 10) {
       try name.push(@cast<u8>(48 + rest % 10))
     }
     const known = self.tags.asSlice()
@@ -3072,6 +3073,54 @@ impl TypeArena {
   }
 
   /// Checks ISO C23 6.5.16.1 simple assignment constraints (`CV-9`, `CV-10`, `EX-17`).
+  /// The type of the elements of the vector type `ty`.
+  pub fn laneType(self: &Self, ty: TypeId) -> TypeId {
+    const lanes = self.tagRecord(self.valueNode(ty).tag).fields.asSlice()[0].ty
+    return self.unqualified(self.node(lanes).inner)
+  }
+
+  /// How many elements the vector type `ty` has.
+  pub fn laneCount(self: &Self, ty: TypeId) -> u64 {
+    return self.node(self.tagRecord(self.valueNode(ty).tag).fields.asSlice()[0].ty).arrayLen
+  }
+
+  /// Whether two vector types have the same number of elements, of one floating type or integers
+  /// of one width.
+  pub fn hasSameLanes(self: &Self, left: TypeId, right: TypeId, target: &CTarget) -> bool {
+    if (self.laneCount(left) != self.laneCount(right)) { return false }
+    const a = self.laneType(left)
+    const b = self.laneType(right)
+    return a.equals(b)
+    || (self.isInteger(a) && self.isInteger(b) && self.integerWidthBits(a, target) == self.integerWidthBits(b, target))
+  }
+
+  /// The standard integer type of `bits` bits that an element of a vector can have.
+  pub fn laneInteger(self: &Self, bits: u32, isSigned: bool, target: &CTarget) -> TypeId {
+    const isLong = target.dataModel() == DataModel.LP64
+    return self.scalar(match bits {
+      8 => isSigned ? ScalarKind.SignedChar : ScalarKind.UnsignedChar,
+      16 => isSigned ? ScalarKind.Short : ScalarKind.UnsignedShort,
+      32 => isSigned ? ScalarKind.Int : ScalarKind.UnsignedInt,
+      64 => isLong ? (isSigned ? ScalarKind.Long : ScalarKind.UnsignedLong)
+      : (isSigned ? ScalarKind.LongLong : ScalarKind.UnsignedLongLong),
+      _ => isSigned ? ScalarKind.Int128 : ScalarKind.UnsignedInt128,
+    })
+  }
+
+  /// The type of a comparison of vectors of type `ty`: signed integers as wide as its elements.
+  pub fn vectorMask(self: &mut Self, ty: TypeId, target: &CTarget) -> Result<TypeId, AllocError> {
+    const lane = self.laneType(ty)
+    const bits = match self.node(lane).scalar {
+      ScalarKind.Float16 => 16u32,
+      ScalarKind.Float | ScalarKind.Float32 => 32u32,
+      ScalarKind.Double | ScalarKind.Float64 | ScalarKind.Float32x => 64u32,
+      ScalarKind.Float128 => 128u32,
+      _ => self.integerWidthBits(lane, target),
+    }
+    const bytes = @cast<u32>(self.laneCount(ty)) * bits / 8
+    return self.vectorOf(self.laneInteger(bits, true, target), bytes, bytes, target)
+  }
+
   pub fn canAssign(
     self: &Self,
     lhs: TypeId,
@@ -3099,6 +3148,7 @@ impl TypeArena {
     }
     if (self.isRecord(l) && self.isRecord(r)) {
       return self.isCompatible(l, r, target, mode)
+      || (self.isVector(l) && self.isVector(r) && self.hasSameLanes(l, r, target))
     }
     if (self.isNullPtrT(l)) {
       return self.isNullPtrT(r) || rhsIsNullPtrConst
