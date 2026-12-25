@@ -5665,7 +5665,7 @@ fn runCompileCommand(
       }
       _ := try session.sources.persist.publish()
       if (Type.isVariant(&image, .Some)) {
-        _ := try Type.payload(&mut image, .Some).save(a, cacheDir.asBytes(), sessionKey, inputsSlice[0].asBytes())
+        _ := try Type.payload(&mut image, .Some).save(a, cacheDir.asBytes(), sessionKey, inputsSlice)
       }
     }
     return .Ok(llvmOutcome)
@@ -5735,7 +5735,7 @@ fn runCompileCommand(
     }
     _ := try session.sources.persist.publish()
     if (Type.isVariant(&image, .Some)) {
-      _ := try Type.payload(&mut image, .Some).save(a, cacheDir.asBytes(), sessionKey, inputsSlice[0].asBytes())
+      _ := try Type.payload(&mut image, .Some).save(a, cacheDir.asBytes(), sessionKey, inputsSlice)
     }
   }
 
@@ -7044,6 +7044,51 @@ test "c.driver a kept C session follows every change of the files it knows" {
       }
     }
     expectTrue(kept)
+  }
+}
+
+test "c.driver a kept C session is not written again for the text of the compiled files" {
+  static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
+    a := testAlloc()
+    target := SemTarget.forId(TargetId.X8664UnknownLinuxGnu)
+    td := expectOk(tempDir())
+    cache := expectOk(path_mod.join(a, td.path(), "cache"))
+    filler := ByteBuf.new(a)
+    for (i: usize = 0; i < 400; i++) { _ := expectOk(filler.pushStr("/* a line of a long file */\n")) }
+    header := expectOk(ByteBuf.fromStr(a, "int two(void);\n"))
+    _ := expectOk(header.pushBytes(filler.asBytes()))
+    headerPath := expectOk(path_mod.join(a, td.path(), "two.h"))
+    _ := expectOk(fs.writeFile(a, headerPath.asStr(), header.asStr()))
+    onePath := expectOk(path_mod.join(a, td.path(), "one.c"))
+    _ := expectOk(fs.writeFile(a, onePath.asStr(), "#include \"two.h\"\nint main(void) { return two(); }\n"))
+    twoPath := expectOk(path_mod.join(a, td.path(), "two.c"))
+    program := expectOk(path_mod.join(a, td.path(), "main"))
+    // The second build reads all of `two.c`, which is long enough to be worth a file, and nothing new.
+    kept: [2]u64 = { 0, 0 }
+    for (step: usize = 0; step < 2; step++) {
+      two := expectOk(ByteBuf.fromStr(a, "#include \"two.h\"\n"))
+      for (i: usize = 0; i < 3; i++) { _ := expectOk(two.pushBytes(filler.asBytes())) }
+      _ := expectOk(two.pushStr("int two(void) { return "))
+      _ := expectOk(two.pushI64(@cast<i64>(step + 1)))
+      _ := expectOk(two.pushStr("; }\n"))
+      _ := expectOk(fs.writeFile(a, twoPath.asStr(), two.asStr()))
+      flags: [8]str = { "--backend=direct", "-j1", "--cache-dir", cache.asStr(), "one.c", "two.c", "-o", "main" }
+      args := makeArgVec(a, flags[..])
+      built := expectOk(runArgs(a, args.asSlice(), target, td.path()))
+      expectStrEqual(built.errors.asStr(), "")
+      cmd := Command.new(a, program.asStr())
+      status := expectOk(cmd.status())
+      expectEqual(match status.code() { .Some(c) => c, .None => -1 }, @cast<i32>(step + 1))
+      names := expectOk(fs.listDir(a, cache.asStr()))
+      for (k: usize = 0; k < names.len(); k++) {
+        if (Type.isVariant(&findStr(names.asSlice()[k].asStr(), "session_", 0), .Some)) {
+          file := expectOk(path_mod.join(a, cache.asStr(), names.asSlice()[k].asStr()))
+          kept[step] = expectOk(fs.stat(a, file.asStr())).ino
+        }
+      }
+    }
+    expectTrue(kept[0] != 0)
+    expectEqual(kept[1], kept[0])
   }
 }
 

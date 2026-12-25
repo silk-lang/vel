@@ -528,9 +528,11 @@ impl SourceStore {
   }
 
   /// Gives back the texts and tokens of all files. They are read again if they are needed.
-  /// The one that no other file is expected to include is `main`.
-  pub fn drop(self: &mut Self, main: &[u8], tokenFiles: &mut TokenFileCache) -> Result<bool, AllocError> {
-    if let .Some(at) = try self.find(main) { self.files.asMutSlice()[at].stale = true }
+  /// The ones that no other file is expected to include are `mains`.
+  pub fn drop(self: &mut Self, mains: &[ByteBuf], tokenFiles: &mut TokenFileCache) -> Result<bool, AllocError> {
+    for (i: usize = 0; i < mains.len; i++) {
+      if let .Some(at) = try self.find(mains[i].asBytes()) { self.files.asMutSlice()[at].stale = true }
+    }
     files := self.files.asMutSlice()
     const now := unixNowNs()
     for (i: usize = 0; i < files.len; i++) {
@@ -1198,10 +1200,10 @@ impl PpSession {
     self.tokenFiles.text = a
   }
 
-  /// Gives back everything that only the unit of `main` needed.
-  pub fn dropUnit(self: &mut Self, main: &[u8]) -> Result<bool, AllocError> {
+  /// Gives back everything that only the units of the files `mains` needed.
+  pub fn dropUnit(self: &mut Self, mains: &[ByteBuf]) -> Result<bool, AllocError> {
     self.chunkPool.dropLone()
-    return self.sources.drop(main, &mut self.tokenFiles)
+    return self.sources.drop(mains, &mut self.tokenFiles)
   }
 
   /// Creates a session with explicit raw dialect bits (backward-compatible with Spike 3 tests).

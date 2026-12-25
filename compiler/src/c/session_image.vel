@@ -280,21 +280,24 @@ fn mapFile(a: AllocRef, path: str, key: ContentHash) -> Result<*Arena, AllocErro
     const file := mmap(nullptr, size, PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd, 0)
     _ := os_fs.close(fd)
     if (@cast<isize>(file) == -1) { return .Ok(nullptr) }
-    defer _ := munmap(file, size)
     const header := @cast<*const Header>(file)
     const used := @cast<usize>((*header).arena)
-    if ((*header).magic != MAGIC || !ContentHash.equals((*header).key, key)
-      || used < Type.sizeOf<Arena>() || used > RESERVED / 2) { return .Ok(nullptr) }
-    const arena := mapNew()
-    if (arena == nullptr) { return .Ok(nullptr) }
-    // Nearly all of these pages get something. This is cheaper than a fault for each.
-    const flags := MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_POPULATE
-    const whole := (used + PAGE - 1) & ~(PAGE - 1)
-    if (mmap(@cast<*void>(BASE), whole, PROT_READ_WRITE, flags, -1, 0) == @cast<*void>(BASE)
-      && unpack(@cast<*const u64>(@cast<usize>(file) + start), (size - start) / 8, used)) { return .Ok(arena) }
-    _ := munmap(@cast<*void>(BASE), RESERVED)
+    const valid := (*header).magic == MAGIC && ContentHash.equals((*header).key, key)
+      && used >= Type.sizeOf<Arena>() && used <= RESERVED / 2
+    arena: *Arena = valid ? mapNew() : nullptr
+    if (arena != nullptr) {
+      // Nearly all of these pages get something. This is cheaper than a fault for each.
+      const flags := MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_POPULATE
+      const whole := (used + PAGE - 1) & ~(PAGE - 1)
+      if (mmap(@cast<*void>(BASE), whole, PROT_READ_WRITE, flags, -1, 0) != @cast<*void>(BASE)
+        || !unpack(@cast<*const u64>(@cast<usize>(file) + start), (size - start) / 8, used)) {
+        _ := munmap(@cast<*void>(BASE), RESERVED)
+        arena = nullptr
+      }
+    }
+    _ := munmap(file, size)
+    return .Ok(arena)
   }
-  return .Ok(nullptr)
 }
 }
 
@@ -427,15 +430,19 @@ impl Image {
   }
 
   /// Leaves the session for later processes if it knows much that the file does not have.
-  /// Nothing can use it afterwards. `input` is the file that was compiled.
-  pub fn save(self: &mut Self, a: AllocRef, directory: &[u8], key: ContentHash, input: &[u8]) -> Result<bool, AllocError> {
+  /// Nothing can use it afterwards. `inputs` are the files that were compiled, whose
+  /// own text is no use to others.
+  pub fn save(self: &mut Self, a: AllocRef, directory: &[u8], key: ContentHash, inputs: &[ByteBuf]) -> Result<bool, AllocError> {
     unsafe {
       arena := &mut *self.arena
       sessions := &mut *@cast<*Sessions>(arena.root)
-      const own := try sessions.pp.sources.sizeOf(input)
-      const text := sessions.pp.sources.bytesRead - own
+      own: usize = 0
+      for (i: usize = 0; i < inputs.len; i++) { own += try sessions.pp.sources.sizeOf(inputs[i].asBytes()) }
+      // The same file can be given twice.
+      const read := sessions.pp.sources.bytesRead
+      const text := read > own ? read - own : 0
       if (text < (self.mapped ? 2 * MIN_TEXT : MIN_TEXT) || sessions.pp.sources.torn) { return .Ok(false) }
-      try self.separate(input)
+      try self.separate(inputs)
       arena.text += text
       const size := arena.top - BASE
       path := try pathFor(a, directory, key)
@@ -455,14 +462,14 @@ impl Image {
   }
 
   // Gives back what the session has outside of the arena.
-  unsafe fn separate(self: &mut Self, input: &[u8]) -> Result<bool, AllocError> {
+  unsafe fn separate(self: &mut Self, inputs: &[ByteBuf]) -> Result<bool, AllocError> {
     if (!self.mixed) { return .Ok(true) }
     self.mixed = false
     sessions := &mut *@cast<*Sessions>((*self.arena).root)
     old := replace<PersistCache>(&mut sessions.pp.sources.persist, PersistCache.disabled(self.alloc))
     _ := &old
     sessions.pp.allocateText(self.alloc)
-    try sessions.pp.dropUnit(input)
+    try sessions.pp.dropUnit(inputs)
     return sessions.decl.moveConstVals(self.alloc)
   }
 
@@ -530,7 +537,7 @@ impl Output {
       }
       try appendU64Le(&mut self.part, eighths)
       for (i: usize = 0; i < count; i++) {
-        if ((eighths >> @cast<u32>(i)) & 1 == 0) { continue }
+        if (((eighths >> @cast<u32>(i)) & 1) == 0) { continue }
         const words := from + i * 64
         mask: u64 = 0
         for (k: usize = 0; k < 64; k++) {
@@ -618,7 +625,8 @@ impl Drop for Image {
   fn drop(self: &mut Self) {
     static if (SUPPORTED) {
       unsafe {
-        _ := self.separate("")
+        const none: &[ByteBuf] = { .ptr = nullptr, .len = 0 }
+        _ := self.separate(none)
         _ := munmap(@cast<*void>(BASE), RESERVED)
       }
     }
