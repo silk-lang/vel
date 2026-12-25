@@ -828,6 +828,17 @@ static if (Target.os == TargetOs.Linux || Target.os == TargetOs.Darwin) {
   // One pass over the functions that took something in. They have been through all of `-O2` before.
   const FINISH_CHANGED: str = "elim-avail-extern,globaldce,function<eager-inv>(loop-mssa(loop-instsimplify,loop-simplifycfg,licm<no-allowspeculation>,loop-rotate,licm,simple-loop-unswitch),loop(loop-idiom,indvars,loop-deletion,loop-unroll-full),jump-threading,gvn,correlated-propagation,bdce,memcpyopt,dse,loop-mssa(licm),simplifycfg<switch-range-to-icmp;hoist-common-insts;sink-common-insts>,lower-constant-intrinsics,loop-vectorize,instcombine<no-verify-fixpoint>,simplifycfg<forward-switch-cond;switch-range-to-icmp;switch-to-lookup;no-keep-loops;hoist-common-insts;sink-common-insts>,slp-vectorizer,vector-combine,loop-unroll<O2>,sroa<preserve-cfg>,instcombine<no-verify-fixpoint>,loop-mssa(licm),loop-sink,instsimplify,div-rem-pairs,tailcallelim,simplifycfg<switch-range-to-icmp>),globaldce,constmerge,rel-lookup-table-converter\0"
 
+  // `-O2` for LLVM 18 and what the two front ends give: LLVM's own pipeline without the passes that
+  // find nothing there, or nothing that a later one would not.
+  const SPEED: str = "inferattrs,function<eager-inv>(lower-expect,simplifycfg<bonus-inst-threshold=1;keep-loops;speculate-blocks;simplify-cond-branch>,sroa<modify-cfg>,early-cse<>),ipsccp,globalopt,function<eager-inv>(instcombine<no-verify-fixpoint>,simplifycfg<bonus-inst-threshold=1;switch-range-to-icmp;keep-loops;speculate-blocks;simplify-cond-branch>),always-inline,require<globals-aa>,function(invalidate<aa>),require<profile-summary>,cgscc(devirt<4>(inline,function-attrs<skip-non-recursive-function-attrs>,function<eager-inv;no-rerun>(sroa<modify-cfg>,early-cse<memssa>,jump-threading,correlated-propagation,simplifycfg<bonus-inst-threshold=1;switch-range-to-icmp;keep-loops;speculate-blocks;simplify-cond-branch>,instcombine<no-verify-fixpoint>,aggressive-instcombine,tailcallelim,simplifycfg<bonus-inst-threshold=1;switch-range-to-icmp;keep-loops;speculate-blocks;simplify-cond-branch>,reassociate,constraint-elimination,loop-mssa(licm<no-allowspeculation>,loop-rotate,licm<allowspeculation>,simple-loop-unswitch<no-nontrivial;trivial>),instcombine<no-verify-fixpoint>,loop(loop-idiom,indvars,loop-deletion,loop-unroll-full),sroa<modify-cfg>,vector-combine,mldst-motion<no-split-footer-bb>,gvn<>,sccp,jump-threading,adce,memcpyopt,dse,loop-mssa(licm<allowspeculation>),simplifycfg<bonus-inst-threshold=1;switch-range-to-icmp;keep-loops;hoist-common-insts;sink-common-insts;speculate-blocks;simplify-cond-branch>,instcombine<no-verify-fixpoint>),function-attrs)),deadargelim,globalopt,globaldce,elim-avail-extern,rpo-function-attrs,function<eager-inv>(float2int,lower-constant-intrinsics,loop(loop-rotate),loop-vectorize<no-interleave-forced-only;no-vectorize-forced-only;>,loop-load-elim,instcombine<no-verify-fixpoint>,simplifycfg<bonus-inst-threshold=1;forward-switch-cond;switch-range-to-icmp;switch-to-lookup;no-keep-loops;hoist-common-insts;sink-common-insts;speculate-blocks;simplify-cond-branch>,slp-vectorizer,vector-combine,loop-unroll<O2>,sroa<preserve-cfg>,instcombine<no-verify-fixpoint>,loop-mssa(licm<allowspeculation>),loop-sink,instsimplify,div-rem-pairs,simplifycfg<bonus-inst-threshold=1;switch-range-to-icmp;keep-loops;speculate-blocks;simplify-cond-branch>),globaldce,constmerge,rel-lookup-table-converter\0"
+
+  // Runs `SPEED`. False, before anything has changed, when it does not fit the module or this LLVM.
+  fn optimizeSpeed(api: &LlvmApiTable, module: *void, machine: *void) -> bool {
+    // The library's own pass for the bounds that the C front end states belongs to `default<O2>`.
+    if (!api.modules.ready || api.modules.namedFunction(module, cstrPtr("llvm.assume\0")) != nullptr) { return false }
+    return runPassText(api, module, cstrPtr(SPEED), machine)
+  }
+
   // Removes the list of functions that `bitcode.compileShareable` made. It only kept the optimizer from
   // changing how these are called. Tells whether there was one.
   fn dropList(calls: &ModuleCalls, module: *void) -> bool {
@@ -1122,7 +1133,7 @@ static if (Target.os == TargetOs.Linux || Target.os == TargetOs.Darwin) {
         detail := try ByteBuf.fromStr(a, "cannot join LLVM modules")
         return .Ok(.Failed { .detail = detail })
       }
-    } else if (optCode >= 1 && optCode <= 6) {
+    } else if (optCode >= 1 && optCode <= 6 && !(optCode == 2 && forX86 && optimizeSpeed(&api, modPtr, tm))) {
       pbo := unsafe { api.createPassBuilderOptions() }
       if (pbo == nullptr) {
         unsafe {
