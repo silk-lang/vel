@@ -1,0 +1,379 @@
+//! What the statements of one C function become: the checked tree in [`TypedBody`], and the
+//! [`BodyState`] that `c.stmt` keeps in the parser while it builds that tree.
+import c.diag { DiagCode }
+import c.pragma_state { StdcPragmaState }
+import c.scope { DeclKind }
+import c.type { TypeId }
+import c.typed_tree { Span, TypedUnit }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+pub const NO_STMT: u32 = ~0u32
+pub const NO_LABEL: u32 = ~0u32
+pub const NO_SWITCH: u32 = ~0u32
+
+/// Body-level semantic diagnostic category (maps cleanly onto M4 `DiagCode`s during integration).
+pub enum BodyDiagKind {
+  DuplicateLabel,
+  UndefinedLabel,
+  UnusedLabel,
+  GotoIntoVlaScope,
+  CaseOutsideSwitch,
+  DefaultOutsideSwitch,
+  DuplicateCaseValue,
+  DuplicateDefault,
+  CaseJumpIntoVlaScope,
+  SwitchExprNotInteger,
+  BreakOutsideLoopOrSwitch,
+  ContinueOutsideLoop,
+  EmptyReturnInNonVoidFunc,
+  ReturnTypeIncompatible,
+  ReturnInNoreturnFunc,
+  FallthroughInvalidPlacement,
+  FallthroughNotBeforeCase,
+  ForInitInvalidStorageClass,
+  MixedDeclAndStmtPreC99,
+  LabelBeforeDeclPreC23,
+  LabelAtBlockEndPreC23,
+  StaticLocalInitNotConst,
+  VlaWithInvalidStorageClass,
+  VlaInitializerNotEmpty,
+  InvalidBlockStorageClass,
+  ParserDiagnostic,
+}
+
+/// One diagnostic produced while checking a function body.
+pub struct BodyDiag {
+  pub kind: BodyDiagKind,
+  pub parserCode: DiagCode,
+  pub isError: bool,
+  pub span: Span,
+  /// As in `ParserDiag`.
+  pub detailIdx: u32,
+}
+
+/// Discriminant of a checked C statement in [`TypedBody.stmts`].
+pub enum StmtKind {
+  Compound,
+  Expr,
+  Null,
+  If,
+  Switch,
+  While,
+  DoWhile,
+  For,
+  Goto,
+  ComputedGoto,
+  Continue,
+  Break,
+  Return,
+  Label,
+  Case,
+  Default,
+  Decl,
+  StaticAssert,
+  Fallthrough,
+  Error,
+}
+
+/// One arena-allocated checked statement inside [`TypedBody.stmts`].
+pub struct TypedStmt {
+  pub kind: StmtKind,
+  /// Primary child statement (`If.then`, `Switch.body`, `While.body`, `DoWhile.body`, `For.body`,
+  /// `Label.sub`, `Case.sub`, `Default.sub`), or `NO_STMT`.
+  pub bodyStmt: u32,
+  /// Secondary child statement (`If.else`, `For.initStmt`), or `NO_STMT`.
+  pub auxStmt: u32,
+  /// Primary expression (`Expr.expr`, `If.cond`, `Switch.cond`, `While.cond`, `DoWhile.cond`,
+  /// `For.cond`, `Return.expr`), or `NO_EXPR`.
+  pub exprId: u32,
+  /// Secondary expression (`For.initExpr` when expression-init, or `NO_EXPR`).
+  pub expr2Id: u32,
+  /// Tertiary expression (`For.stepExpr`), or `NO_EXPR`.
+  pub expr3Id: u32,
+  /// Slice in `TypedBody.stmtChildren` for `Compound` (or `Decl` multi-declarator group).
+  pub childrenStart: u32,
+  pub childrenLen: u32,
+  /// Local declaration index into `TypedBody.localDecls` (for `StmtKind.Decl`).
+  pub localDeclIdx: u32,
+  /// Target label ID for `Goto` / `Label` / `Case` / `Default` (`NO_LABEL` if none).
+  pub labelId: u32,
+  /// Switch record index into `TypedBody.switches` (for `Switch`, `Case`, `Default`).
+  pub switchIdx: u32,
+  /// Evaluated case value (for `StmtKind.Case`).
+  pub caseValue: i64,
+  /// Number of enclosing VLA scopes active at this statement (for `goto` / `break` / `continue`
+  /// stack restoration).
+  pub vlaDepth: u32,
+  pub span: Span,
+}
+
+/// One parameter or local variable declaration inside a function body.
+pub struct LocalDecl {
+  pub localId: u32,
+  pub name: u32,
+  pub ty: TypeId,
+  pub storageClass: u32,
+  pub initId: u32,
+  pub constValIdx: u32,
+  pub alignasBytes: u32,
+  pub isParam: bool,
+  /// The name of an inferred local is unavailable inside its initializer.
+  pub inferred: bool,
+  pub paramIndex: u32,
+  pub isStaticLocal: bool,
+  pub staticLocalIdx: u32,
+  pub isExtern: bool,
+  pub isVla: bool,
+  /// Slice in `TypedBody.vlaDimExprs` holding runtime VLA dimension expressions.
+  pub vlaDimsStart: u32,
+  pub vlaDimsLen: u32,
+  pub vlaScopeId: u32,
+  /// The call `f(&v)` of `__attribute__((cleanup(f)))`, run when `v` goes out of scope, or
+  /// `NO_EXPR`.
+  pub cleanupExprId: u32,
+  pub span: Span,
+}
+
+/// One `static` or `_Thread_local` local object declared inside a function body.
+pub owned struct StaticLocalRecord {
+  pub localId: u32,
+  pub name: u32,
+  pub linkSymbol: ByteBuf,
+  pub ty: TypeId,
+  pub initId: u32,
+  pub constValIdx: u32,
+  pub alignasBytes: u32,
+  pub isThreadLocal: bool,
+  pub isConst: bool,
+  /// `true` when non-`const` (forbidden inside an external-linkage `inline` function, C23 6.7.5p3).
+  pub isModifiable: bool,
+  pub span: Span,
+}
+
+/// One block-scope `extern` declaration recorded without mutating file scope (§3.2).
+pub struct BlockExternRecord {
+  pub name: u32,
+  pub kind: DeclKind,
+  pub ty: TypeId,
+  pub span: Span,
+}
+
+/// One reference to a file-scope internal-linkage identifier inside a function body (§3.2).
+pub struct InternalRefRecord {
+  pub name: u32,
+  pub fileDeclId: u32,
+  pub span: Span,
+}
+
+/// One `case` entry belonging to a `switch` statement (including nested Duff's-device cases!).
+pub struct SwitchCaseEntry {
+  pub switchIdx: u32,
+  pub isDefault: bool,
+  pub isRange: bool,
+  pub value: i64,
+  pub valueEnd: i64,
+  pub labelId: u32,
+  pub vlaDepth: u32,
+  pub span: Span,
+}
+
+/// Metadata for one `switch` statement in [`TypedBody.switches`].
+pub struct SwitchRecord {
+  pub switchIdx: u32,
+  pub ctrlTy: TypeId,
+  pub hasDefault: bool,
+  pub defaultLabelId: u32,
+  pub vlaDepthAtSwitch: u32,
+}
+
+/// Metadata for one function-scoped label (user label or synthetic `case`/`default` label).
+pub struct BodyLabelRecord {
+  pub labelId: u32,
+  pub name: u32,
+  pub isSynthetic: bool,
+  /// Declared by `__label__` in a block, and hidden outside it.
+  pub isLocal: bool,
+  pub isDefined: bool,
+  pub isUsed: bool,
+  pub vlaDepthAtDef: u32,
+  pub vlaStackStart: u32,
+  pub vlaStackLen: u32,
+  pub span: Span,
+}
+
+pub struct VlaSnap {
+  pub start: u32,
+  pub len: u32,
+}
+
+pub struct PendingGoto {
+  pub stmtIdx: u32,
+  pub labelId: u32,
+  pub vlaStackStart: u32,
+  pub vlaStackLen: u32,
+  pub span: Span,
+}
+
+/// Whole-unit reconciliation facts returned by each function body (§3.2).
+pub struct BodyReconcileFacts {
+  pub declId: u32,
+  pub funcName: u32,
+  pub ordinal: u32,
+  pub definesModifiableStaticLocal: bool,
+  pub usesInternalLinkage: bool,
+  pub usesFuncName: bool,
+  pub hasReturnStmt: bool,
+  pub isMain: bool,
+  pub isVariadic: bool,
+  pub isNoreturn: bool,
+}
+
+/// Complete checked representation of one function body, ready for `c.LowerSsa`, `c.LowerData`,
+/// and `c.Reconcile`.
+pub owned struct TypedBody {
+  pub declId: u32,
+  pub funcName: u32,
+  pub funcTy: TypeId,
+  pub returnTy: TypeId,
+  pub ordinal: u32,
+  pub rootStmt: u32,
+  pub entryStdc: StdcPragmaState,
+  pub typed: TypedUnit,
+  pub stmts: Vec<TypedStmt>,
+  pub stmtChildren: Vec<u32>,
+  pub localDecls: Vec<LocalDecl>,
+  pub vlaDimExprs: Vec<u32>,
+  /// The array dimensions in the parameter list, and the `TypeNode.arrayLen` that names each.
+  pub paramVlaExprs: Vec<u32>,
+  pub paramVlaIds: Vec<u64>,
+  pub switches: Vec<SwitchRecord>,
+  pub switchCases: Vec<SwitchCaseEntry>,
+  pub labels: Vec<BodyLabelRecord>,
+  pub staticLocals: Vec<StaticLocalRecord>,
+  pub blockExterns: Vec<BlockExternRecord>,
+  pub internalRefs: Vec<InternalRefRecord>,
+  pub diags: Vec<BodyDiag>,
+  pub errorCount: u64,
+  pub reconcileFacts: BodyReconcileFacts,
+}
+
+/// The statements parsed so far. The parser owns it, so that a statement expression can add to the
+/// function around it.
+pub owned struct BodyState {
+  pub funcName: u32,
+  pub funcTy: TypeId,
+  pub returnTy: TypeId,
+  pub isNoreturn: bool,
+  pub isVariadic: bool,
+  pub stmts: Vec<TypedStmt>,
+  pub stmtChildren: Vec<u32>,
+  pub localDecls: Vec<LocalDecl>,
+  pub vlaDimExprs: Vec<u32>,
+  pub switches: Vec<SwitchRecord>,
+  pub switchCases: Vec<SwitchCaseEntry>,
+  pub labels: Vec<BodyLabelRecord>,
+  /// The labels that `__label__` declares in the open blocks, the innermost last.
+  pub localLabels: Vec<u32>,
+  pub labelVlaStacks: Vec<u32>,
+  pub pendingGotos: Vec<PendingGoto>,
+  pub staticLocals: Vec<StaticLocalRecord>,
+  pub blockExterns: Vec<BlockExternRecord>,
+  pub diags: Vec<BodyDiag>,
+  pub errorCount: u64,
+  pub parserDiagCursor: usize,
+  pub loopDepth: u32,
+  pub switchStack: Vec<u32>,
+  /// Stack of active VLA scope IDs (`vlaScopeId` per live VLA in enclosing blocks).
+  pub activeVlas: Vec<u32>,
+  pub nextVlaId: u32,
+  pub hasReturnStmt: bool,
+  pub definesModifiableStaticLocal: bool,
+  pub usesFuncName: bool,
+}
+
+impl BodyState {
+  pub fn make(a: AllocRef) -> BodyState {
+    return BodyState {
+      .funcName = NO_LABEL,
+      .funcTy = TypeId.invalid(),
+      .returnTy = TypeId.invalid(),
+      .isNoreturn = false,
+      .isVariadic = false,
+      .stmts = Vec<TypedStmt>.new(a),
+      .stmtChildren = Vec<u32>.new(a),
+      .localDecls = Vec<LocalDecl>.new(a),
+      .vlaDimExprs = Vec<u32>.new(a),
+      .switches = Vec<SwitchRecord>.new(a),
+      .switchCases = Vec<SwitchCaseEntry>.new(a),
+      .labels = Vec<BodyLabelRecord>.new(a),
+      .localLabels = Vec<u32>.new(a),
+      .labelVlaStacks = Vec<u32>.new(a),
+      .pendingGotos = Vec<PendingGoto>.new(a),
+      .staticLocals = Vec<StaticLocalRecord>.new(a),
+      .blockExterns = Vec<BlockExternRecord>.new(a),
+      .diags = Vec<BodyDiag>.new(a),
+      .errorCount = 0,
+      .parserDiagCursor = 0,
+      .loopDepth = 0,
+      .switchStack = Vec<u32>.new(a),
+      .activeVlas = Vec<u32>.new(a),
+      .nextVlaId = 1,
+      .hasReturnStmt = false,
+      .definesModifiableStaticLocal = false,
+      .usesFuncName = false,
+    }
+  }
+
+  /// The label that `name` stands for in the innermost open block, or `NO_LABEL`.
+  pub fn findLabel(self: &Self, name: u32) -> u32 {
+    const labels = self.labels.asSlice()
+    const locals = self.localLabels.asSlice()
+    for (var i = locals.len; i > 0; i--) {
+      if (labels[@cast<usize>(locals[i - 1])].name == name) { return locals[i - 1] }
+    }
+    for (var i = 0usize; i < labels.len; i++) {
+      if (!labels[i].isSynthetic && !labels[i].isLocal && labels[i].name == name) { return @cast<u32>(i) }
+    }
+    return NO_LABEL
+  }
+
+  pub fn addLabel(self: &mut Self, name: u32, isLocal: bool, span: Span) -> Result<u32, AllocError> {
+    const id = @cast<u32>(self.labels.len())
+    try self.labels.push(BodyLabelRecord {
+      .labelId = id,
+      .name = name,
+      .isSynthetic = false,
+      .isLocal = isLocal,
+      .isDefined = false,
+      .isUsed = false,
+      .vlaDepthAtDef = 0,
+      .vlaStackStart = 0,
+      .vlaStackLen = 0,
+      .span = span,
+    })
+    return .Ok(id)
+  }
+
+  /// The label that a jump or `&&` at `span` names. It may be defined later.
+  pub fn useLabel(self: &mut Self, name: u32, span: Span) -> Result<u32, AllocError> {
+    var id = self.findLabel(name)
+    if (id == NO_LABEL) { id = try self.addLabel(name, false, span) }
+    const label = &mut self.labels.asMutSlice()[@cast<usize>(id)]
+    if (!label.isUsed && !label.isDefined) { label.span = span }
+    label.isUsed = true
+    return .Ok(id)
+  }
+}
+
+/// The statement that gives the block `block` of a statement expression its value, under any
+/// labels, or `NO_STMT` where the last statement is not an expression.
+pub fn yieldingStmt(stmts: &[TypedStmt], children: &[u32], block: u32) -> u32 {
+  const st = &stmts[@cast<usize>(block)]
+  if (st.childrenLen == 0) { return NO_STMT }
+  var last = children[@cast<usize>(st.childrenStart + st.childrenLen - 1)]
+  while (last != NO_STMT && stmts[@cast<usize>(last)].kind == StmtKind.Label) { last = stmts[@cast<usize>(last)].bodyStmt }
+  return last != NO_STMT && stmts[@cast<usize>(last)].kind == StmtKind.Expr ? last : NO_STMT
+}

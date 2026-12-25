@@ -71,10 +71,12 @@ import c.stmt {
   TypedStmt,
   parseFunctionBody,
 }
+import c.body { yieldingStmt }
 import c.token as Tok
 import c.token { TokenFile, dialectFromMode }
 import c.type {
   ArrayKind,
+  VLA_PARAM_DIM,
   FieldSpec,
   QUAL_VOLATILE,
   ScalarKind,
@@ -97,7 +99,6 @@ import c.typed_tree {
   NO_INIT,
   SC_THREAD_LOCAL,
   Span,
-  StmtExprNodeKind,
   TypedDecl,
   TypedExpr,
   UnaryOpKind,
@@ -759,15 +760,6 @@ fn emitStore(
   return .Ok(true)
 }
 
-fn emitStackSave(f: &mut SsaFunction) -> Result<u64, AllocError> {
-  return .Ok(try f.stackSave())
-}
-
-fn emitStackRestore(f: &mut SsaFunction, savedSp: u64) -> Result<bool, AllocError> {
-  try f.stackRestore(savedSp)
-  return .Ok(true)
-}
-
 fn emitCallIndirect(
   f: &mut SsaFunction,
   callee: u64,
@@ -816,6 +808,13 @@ fn gotoCleanupBase(from: &CleanupPoint, to: &CleanupPoint, backward: bool) -> us
   return base
 }
 
+const STACK_MARK: u32 = 0x80000000
+
+struct VlaDim {
+  id: u64,
+  count: u64,
+}
+
 // ---------------------------------------------------------------------------
 // Lowering state for one function body
 // ---------------------------------------------------------------------------
@@ -823,23 +822,25 @@ owned struct SsaLowerer {
   _alloc: AllocRef,
   f: SsaFunction,
   localAddrs: Vec<u64>,
-  /// Runtime byte-size SSA values for VLA locals (`none()` for non-VLA locals).
-  vlaByteSizes: Vec<u64>,
+  /// The variable array dimensions evaluated so far: `TypeNode.arrayLen` and the element count.
+  vlaDims: Vec<VlaDim>,
   /// Pre-created SSA basic block index for each `BodyLabelRecord` (user + `case`/`default` labels!).
   labelBlocks: Vec<usize>,
   /// Break target stack (for loops & switches).
   breakTargets: Vec<usize>,
   /// Continue target stack (for loops only).
   continueTargets: Vec<usize>,
-  /// `__attribute__((cleanup))` calls of the objects in scope, innermost last.
+  /// What leaving the open scopes has to do, innermost last: `__attribute__((cleanup))` calls,
+  /// and `STACK_MARK` plus an index into `savedStacks` to give back an array of variable length.
   cleanupStack: Vec<u32>,
+  savedStacks: Vec<u64>,
   /// One entry for each open compound statement: its statement id, the length of
   /// `cleanupStack` when it opened, and the lengths of `breakTargets` and `continueTargets`.
   scopeIds: Vec<u32>,
   scopeMarks: Vec<usize>,
   scopeBreaks: Vec<usize>,
   scopeContinues: Vec<usize>,
-  /// For each label lowered so far while cleanups exist: the open scopes and the length of
+  /// For each label lowered so far: the open scopes and the length of
   /// `cleanupStack` at the label.
   labelSeen: Vec<CleanupPoint>,
   /// `goto`s to labels not lowered yet that leave objects with cleanups behind.
@@ -860,8 +861,9 @@ owned struct SsaLowerer {
   analyzable: bool,
   wrapSigned: bool,
   funcNameSym: ByteBuf,
-  stmtExprLocalIds: Vec<u32>,
-  stmtExprLocalAddrs: Vec<u64>,
+  /// The statement that gives the innermost open statement expression its value, and the value.
+  yieldStmt: u32,
+  yielded: u64,
   /// True when computed `goto` (`&&label` / `goto *p`) in this function lowers to native
   /// `Operation.BlockAddress` + `Exit.IndirectBranch` (disabled only when label-diff `&&L1 - &&L2`
   /// arithmetic is used).
@@ -1178,6 +1180,114 @@ impl SsaLowerer {
   }
 
   /// Returns `(size, alignment)` of `ty` (clamped to `>= 1`).
+  // Evaluates the array dimension `exprId`, which types name `id`.
+  fn evaluateDim(
+    self: &mut Self,
+    id: u64,
+    exprId: u32,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<u64, AllocError> {
+    const raw = try self.lowerExpr(exprId, body, unitDecls, session, embedPool, idents)
+    const wordTy = session.types.scalar(ptrUnsignedScalarForBits(self.ptrBits))
+    const count = try self.convertValue(raw, body.typed.exprRef(exprId).ty, wordTy, &session.types)
+    try self.vlaDims.push(VlaDim { .id = id, .count = count })
+    return .Ok(count)
+  }
+
+  // The size of `ty` in bytes, computed at run time where an array has a variable dimension.
+  fn sizeValue(
+    self: &mut Self,
+    ty: TypeId,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<u64, AllocError> {
+    var size = none()
+    var cur = session.types.lvalueConvert(ty)
+    while (session.types.isVariableLength(cur)) {
+      const node = session.types.node(cur)
+      var count = none()
+      if (node.arrayKind == ArrayKind.Constant) {
+        count = try self.f.word(node.arrayLen)
+      } else {
+        for (var i = self.vlaDims.len(); i > 0 && count == none(); i--) {
+          const dim = self.vlaDims.asSlice()[i - 1]
+          if (dim.id == node.arrayLen) { count = dim.count }
+        }
+        if (count == none()) {
+          // A type name, as in `sizeof(int[n])`, is evaluated where it is used and for that use only.
+          const isExpr = node.arrayLen != 0 && node.arrayLen < VLA_PARAM_DIM
+          count = isExpr
+            ? try self.evaluateDim(node.arrayLen, @cast<u32>(node.arrayLen - 1), body, unitDecls, session, embedPool, idents)
+          : try self.f.word(0)
+          if (isExpr) { _ = self.vlaDims.pop() }
+        }
+      }
+      size = size == none() ? count : try self.f.binary(Binary.Mul, size, count)
+      cur = session.types.lvalueConvert(node.inner)
+    }
+    const fixed = (try self.layoutOf(&session.types, cur)).size
+    if (size == none()) { return self.f.word(fixed) }
+    if (fixed == 1) { return .Ok(size) }
+    const element = try self.f.word(fixed)
+    return self.f.binary(Binary.Mul, size, element)
+  }
+
+  fn fixedSlot(self: &mut Self, ty: TypeId, align: u32, types: &TypeArena) -> Result<u64, AllocError> {
+    const lay = try self.layoutOf(types, ty)
+    return self.f.slotOf(lay.size, maxU64(lay.align, @cast<u64>(align)))
+  }
+
+  // Makes room on the stack for an array of variable length.
+  fn dynamicArray(
+    self: &mut Self,
+    ty: TypeId,
+    align: u32,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<u64, AllocError> {
+    var elem = ty
+    while (session.types.isVariableLength(elem)) { elem = session.types.valueNode(elem).inner }
+    const elemAlign = (try self.layoutOf(&session.types, elem)).align
+    const size = try self.sizeValue(ty, body, unitDecls, session, embedPool, idents)
+    if (self.scopeIds.len() > 0) {
+      const saved = try self.f.stackSave()
+      try self.cleanupStack.push(STACK_MARK | @cast<u32>(self.savedStacks.len()))
+      try self.savedStacks.push(saved)
+    }
+    return self.f.dynamicSlot(size, maxU64(elemAlign, @cast<u64>(align)))
+  }
+
+  // The distance in bytes from an element of type `elem` to the one `index` places after it.
+  fn scaledIndex(
+    self: &mut Self,
+    index: u64,
+    elem: TypeId,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<u64, AllocError> {
+    if (!session.types.isVariableLength(elem)) {
+      const stride = (try self.layoutOf(&session.types, elem)).size
+      if (stride == 1) { return .Ok(index) }
+      const bytes = try self.f.word(stride)
+      return self.f.binary(Binary.Mul, index, bytes)
+    }
+    const stride = try self.sizeValue(elem, body, unitDecls, session, embedPool, idents)
+    return self.f.binary(Binary.Mul, index, stride)
+  }
+
   fn layoutOf(self: &Self, types: &TypeArena, ty: TypeId) -> Result<SizeAlign, AllocError> {
     return .Ok(try targetSizeAlign(self._alloc, types, ty, &self.target))
   }
@@ -1914,18 +2024,6 @@ impl SsaLowerer {
     match ex.kind {
       ExprKind.DeclRef => {
         if (ex.declScopeDepth > 0 && ex.declId != NO_DECL) {
-          // Local declared inside a GNU statement expression `({ ... })` (`0x80000000` tag bit).
-          if ((ex.declId & 0x80000000u32) != 0) {
-            const seIds = self.stmtExprLocalIds.asSlice()
-            const seAddrs = self.stmtExprLocalAddrs.asSlice()
-            var k = seIds.len
-            while (k > 0usize) {
-              k = k - 1usize
-              if (seIds[k] == ex.declId) {
-                return .Ok(plainLValue(seAddrs[k], ex.ty, isVol))
-              }
-            }
-          }
           const lid = @cast<usize>(ex.declId)
           if (lid < body.localDecls.len()) {
             const ld = body.localDecls.asSlice()[lid]
@@ -1994,14 +2092,7 @@ impl SsaLowerer {
         const idxEx2 = body.typed.exprRef(intExprId)
         const pwTy = session.types.scalar(ptrSignedScalarForBits(self.ptrBits))
         const idxWord = try self.convertValue(idxVal, idxEx2.ty, pwTy, &session.types)
-        const elemSz = (try self.layoutOf(&session.types, ex.ty)).size
-        var byteOff: u64 = 0
-        if (elemSz == 1) {
-          byteOff = idxWord
-        } else {
-          const strideC = try self.f.word(elemSz)
-          byteOff = try self.f.binary(Binary.Mul, idxWord, strideC)
-        }
+        const byteOff = try self.scaledIndex(idxWord, ex.ty, body, unitDecls, session, embedPool, idents)
         const extent = try self.memberArraySize(ptrExprId, body, &session.types, idents)
         const addr = try self.f.element(ptrVal, byteOff, extent)
         return .Ok(plainLValue(addr, ex.ty, isVol))
@@ -2346,6 +2437,10 @@ impl SsaLowerer {
       },
       ExprKind.SizeofType | ExprKind.AlignofType => {
         const k = cTypeToSsaKind(&session.types, uqTy, &self.target)
+        if (ex.constValIdx == NO_CONST && ex.kind == ExprKind.SizeofType) {
+          const size = try self.sizeValue(TypeId { .index = ex.extra }, body, unitDecls, session, embedPool, idents)
+          return self.convertValue(size, session.types.scalar(ptrUnsignedScalarForBits(self.ptrBits)), uqTy, &session.types)
+        }
         if (ex.constValIdx != NO_CONST) {
           const cv = session.getConstVal(ex.constValIdx)
           if (Type.isVariant(cv, .Int)) {
@@ -2357,19 +2452,11 @@ impl SsaLowerer {
       },
       ExprKind.SizeofExpr => {
         const k = cTypeToSsaKind(&session.types, uqTy, &self.target)
-        // Runtime VLA `sizeof(vla)` (`TY-17`)!
-        if (ex.lhs != NO_EXPR) {
-          const inner = body.typed.exprRef(ex.lhs)
-          if (inner.kind == ExprKind.DeclRef && inner.declScopeDepth > 0 && inner.declId != NO_DECL) {
-            const lid = @cast<usize>(inner.declId)
-            if (lid < self.vlaByteSizes.len()) {
-              const vsz = self.vlaByteSizes.asSlice()[lid]
-              if (vsz != none()) {
-                const pwuTy = session.types.scalar(ptrUnsignedScalarForBits(self.ptrBits))
-                return .Ok(try self.convertValue(vsz, pwuTy, uqTy, &session.types))
-              }
-            }
-          }
+        if (ex.constValIdx == NO_CONST && ex.lhs != NO_EXPR) {
+          // The operand is evaluated when its size is not constant (6.5.3.4p2).
+          _ = try self.lowerLValue(ex.lhs, body, unitDecls, session, embedPool, idents)
+          const size = try self.sizeValue(body.typed.exprRef(ex.lhs).ty, body, unitDecls, session, embedPool, idents)
+          return self.convertValue(size, session.types.scalar(ptrUnsignedScalarForBits(self.ptrBits)), uqTy, &session.types)
         }
         if (ex.constValIdx != NO_CONST) {
           const cv = session.getConstVal(ex.constValIdx)
@@ -2488,18 +2575,10 @@ impl SsaLowerer {
       },
       ExprKind.LabelAddr => {
         if (self.useRealIndirectBr) {
-          const lbls = body.labels.asSlice()
-          var li = 0usize
-          while (li < lbls.len) {
-            if (lbls[li].isDefined && lbls[li].name == ex.symIdent) {
-              const targetBlk = self.labelBlocks.asSlice()[li]
-              return .Ok(try self.f.blockAddress(targetBlk))
-            }
-            li = li + 1usize
-          }
+          return self.f.blockAddress(self.labelBlocks.asSlice()[@cast<usize>(ex.declId)])
         }
         const pk = Kind.address(self.ptrBits)
-        return .Ok(try self.f.constant(pk, @cast<u64>(ex.symIdent) + 1))
+        return .Ok(try self.f.constant(pk, @cast<u64>(ex.declId) + 1))
       },
       ExprKind.Error => {
         const k = cTypeToSsaKind(&session.types, uqTy, &self.target)
@@ -3245,9 +3324,14 @@ impl SsaLowerer {
         var newVal: u64 = 0
         if (session.types.isPointer(lv.ty)) {
           const pNode = session.types.node(session.types.unqualified(lv.ty))
-          const stride = (try self.layoutOf(&session.types, pNode.inner)).size
-          const delta = (isInc) ? (stride) : ((0 - stride))
-          newVal = try self.f.offset(oldVal, delta)
+          if (session.types.isVariableLength(pNode.inner)) {
+            const one = try self.f.word(isInc ? 1 : ~0u64)
+            const distance = try self.scaledIndex(one, pNode.inner, body, unitDecls, session, embedPool, idents)
+            newVal = try self.f.indexed(oldVal, distance)
+          } else {
+            const stride = (try self.layoutOf(&session.types, pNode.inner)).size
+            newVal = try self.f.offset(oldVal, isInc ? stride : 0 - stride)
+          }
         } else if (isX87LongDoubleCType(&session.types, lv.ty, &self.target)) {
           const oneX87 = try self.f.wideConstant(0x8000000000000000u64, 0x3fff)
           newVal = try self.lowerX87BinOp((isInc) ? (BinaryOpKind.Add) : (BinaryOpKind.Sub), oldVal, oneX87)
@@ -3719,16 +3803,9 @@ impl SsaLowerer {
       if (session.types.isPointer(lv.ty)
         && (ex.binaryOp == BinaryOpKind.AddAssign || ex.binaryOp == BinaryOpKind.SubAssign)) {
         const pNode = session.types.node(session.types.unqualified(lv.ty))
-        const stride = (try self.layoutOf(&session.types, pNode.inner)).size
         const pwTy = session.types.scalar(ptrSignedScalarForBits(self.ptrBits))
         const idxW = try self.convertValue(rhsV, rhsEx.ty, pwTy, &session.types)
-        const strideC = try self.f.word(stride)
-        var scaled: u64 = 0
-        if (stride == 1) {
-          scaled = idxW
-        } else {
-          scaled = try self.f.binary(Binary.Mul, idxW, strideC)
-        }
+        const scaled = try self.scaledIndex(idxW, pNode.inner, body, unitDecls, session, embedPool, idents)
         const zeroW = try self.f.word(0)
         var delta: u64 = 0
         if (ex.binaryOp == BinaryOpKind.AddAssign) {
@@ -3831,44 +3908,31 @@ impl SsaLowerer {
       const iVal = (lhsIsPtr) ? (rhsV) : (lhsV)
       const iTy = (lhsIsPtr) ? (rhsEx.ty) : (lhsEx.ty)
       const pNode = session.types.node(session.types.unqualified(pTy))
-      const stride = (try self.layoutOf(&session.types, pNode.inner)).size
       const pwTy = session.types.scalar(ptrSignedScalarForBits(self.ptrBits))
       const idxW = try self.convertValue(iVal, iTy, pwTy, &session.types)
-      const strideC = try self.f.word(stride)
-      var byteOff: u64 = 0
-      if (stride == 1) {
-        byteOff = idxW
-      } else {
-        byteOff = try self.f.binary(Binary.Mul, idxW, strideC)
-      }
+      const byteOff = try self.scaledIndex(idxW, pNode.inner, body, unitDecls, session, embedPool, idents)
       return .Ok(try self.f.indexed(pVal, byteOff))
     }
     if (ex.binaryOp == BinaryOpKind.Sub && lhsIsPtr && !rhsIsPtr) {
       const pNode = session.types.node(session.types.unqualified(lhsEx.ty))
-      const stride = (try self.layoutOf(&session.types, pNode.inner)).size
       const pwTy = session.types.scalar(ptrSignedScalarForBits(self.ptrBits))
       const idxW = try self.convertValue(rhsV, rhsEx.ty, pwTy, &session.types)
-      const strideC = try self.f.word(stride)
-      var byteOff: u64 = 0
-      if (stride == 1) {
-        byteOff = idxW
-      } else {
-        byteOff = try self.f.binary(Binary.Mul, idxW, strideC)
-      }
+      const byteOff = try self.scaledIndex(idxW, pNode.inner, body, unitDecls, session, embedPool, idents)
       const zeroW = try self.f.word(0)
       const negOff = try self.f.binary(Binary.Sub, zeroW, byteOff)
       return .Ok(try self.f.indexed(lhsV, negOff))
     }
     if (ex.binaryOp == BinaryOpKind.Sub && lhsIsPtr && rhsIsPtr) {
       const pNode = session.types.node(session.types.unqualified(lhsEx.ty))
+      const isVlaStride = session.types.isVariableLength(pNode.inner)
       const stride = (try self.layoutOf(&session.types, pNode.inner)).size
       const wKind = Kind.integer(self.ptrBits)
       const lInt = try self.f.cast(Cast.PtrToInt, lhsV, wKind)
       const rInt = try self.f.cast(Cast.PtrToInt, rhsV, wKind)
       const diff = try self.f.binary(Binary.Sub, lInt, rInt)
-      const strideC = try self.f.word(stride)
+      const strideC = isVlaStride ? try self.sizeValue(pNode.inner, body, unitDecls, session, embedPool, idents) : try self.f.word(stride)
       var elemDiff: u64 = 0
-      if (stride <= 1) {
+      if (stride <= 1 && !isVlaStride) {
         elemDiff = diff
       } else {
         elemDiff = try self.f.binary(Binary.SDiv, diff, strideC)
@@ -7126,181 +7190,6 @@ impl SsaLowerer {
     }
   }
 
-  /// Lowers one nested statement node inside a GNU statement expression `({ ... })` (`EXT-1`).
-  fn lowerStmtExprNode(
-    self: &mut Self,
-    nodeId: u32,
-    yieldResult: bool,
-    body: &TypedBody,
-    unitDecls: &[TypedDecl],
-    session: &DeclSession,
-    embedPool: &EmbedPool,
-    idents: &IdentTable,
-  ) -> Result<u64, AllocError> {
-    if (nodeId == ~0u32) { return .Ok(none()) }
-    const nd = body.typed.getStmtExprNode(nodeId)
-    match nd.kind {
-      StmtExprNodeKind.Null => { return .Ok(none()) },
-      StmtExprNodeKind.Expr => {
-        if (self.f.isOpen() && nd.exprId != NO_EXPR) {
-          const v = try self.lowerExpr(nd.exprId, body, unitDecls, session, embedPool, idents)
-          if (yieldResult) { return .Ok(v) }
-        }
-        return .Ok(none())
-      },
-      StmtExprNodeKind.LocalDecl => {
-        const lay = try self.layoutOf(&session.types, nd.localTy)
-        const slot = try self.f.slotOf(lay.size, maxU64(lay.align, @cast<u64>(nd.localAlign)))
-        try self.stmtExprLocalIds.push(nd.localDeclId)
-        try self.stmtExprLocalAddrs.push(slot)
-        if (nd.exprId != NO_EXPR && self.scopeIds.len() > 0usize) {
-          try self.cleanupStack.push(nd.exprId)
-        }
-        if (self.f.isOpen() && nd.localInitId != NO_INIT) {
-          try self.emitRuntimeInit(slot, nd.localTy, nd.localInitId, body, unitDecls, session, embedPool, idents)
-        }
-        return .Ok(none())
-      },
-      StmtExprNodeKind.Block => {
-        const children = body.typed.stmtExprChildren.asSlice()
-        const st = @cast<usize>(nd.childrenStart)
-        const len = @cast<usize>(nd.childrenLen)
-        var lastVal = none()
-        // Statement-expression blocks share the scope lists with compound statements; the high
-        // bit keeps their ids apart.
-        const cleanupMark = self.cleanupStack.len()
-        try self.scopeIds.push(0x80000000 | nodeId)
-        try self.scopeMarks.push(cleanupMark)
-        try self.scopeBreaks.push(self.breakTargets.len())
-        try self.scopeContinues.push(self.continueTargets.len())
-        var i = 0usize
-        while (i < len && st + i < children.len) {
-          const isLast = yieldResult && (i + 1usize == len)
-          const r = try self.lowerStmtExprNode(children[st + i], isLast, body, unitDecls, session, embedPool, idents)
-          if (isLast) { lastVal = r }
-          i = i + 1usize
-        }
-        try self.emitCleanupsFrom(cleanupMark, body, unitDecls, session, embedPool, idents)
-        self.cleanupStack.truncate(cleanupMark)
-        _ = self.scopeIds.pop()
-        _ = self.scopeMarks.pop()
-        _ = self.scopeBreaks.pop()
-        _ = self.scopeContinues.pop()
-        return .Ok(lastVal)
-      },
-      StmtExprNodeKind.If => {
-        if (!self.f.isOpen()) { return .Ok(none()) }
-        const thenBlk = try self.f.newBlock()
-        const mergeBlk = try self.f.newBlock()
-        var elseBlk: usize = 0usize
-        if (nd.auxNode != ~0u32) {
-          elseBlk = try self.f.newBlock()
-        } else {
-          elseBlk = mergeBlk
-        }
-        _ = try self.lowerBranch(nd.exprId, thenBlk, elseBlk, expectNone, body, unitDecls, session, embedPool, idents)
-        self.f.startBlock(thenBlk)
-        _ = try self.lowerStmtExprNode(nd.bodyNode, false, body, unitDecls, session, embedPool, idents)
-        if (self.f.isOpen()) { try self.f.jump(mergeBlk) }
-        if (nd.auxNode != ~0u32) {
-          self.f.startBlock(elseBlk)
-          _ = try self.lowerStmtExprNode(nd.auxNode, false, body, unitDecls, session, embedPool, idents)
-          if (self.f.isOpen()) { try self.f.jump(mergeBlk) }
-        }
-        self.f.startBlock(mergeBlk)
-        return .Ok(none())
-      },
-      StmtExprNodeKind.While => {
-        const condBlk = try self.f.newBlock()
-        const bodyBlk = try self.f.newBlock()
-        const afterBlk = try self.f.newBlock()
-        if (self.f.isOpen()) { try self.f.jump(condBlk) }
-        self.f.startBlock(condBlk)
-        _ = try self.lowerBranch(nd.exprId, bodyBlk, afterBlk, expectNone, body, unitDecls, session, embedPool, idents)
-        self.f.startBlock(bodyBlk)
-        try self.breakTargets.push(afterBlk)
-        try self.continueTargets.push(condBlk)
-        _ = try self.lowerStmtExprNode(nd.bodyNode, false, body, unitDecls, session, embedPool, idents)
-        _ = self.continueTargets.pop()
-        _ = self.breakTargets.pop()
-        if (self.f.isOpen()) { try self.f.jump(condBlk) }
-        self.f.startBlock(afterBlk)
-        return .Ok(none())
-      },
-      StmtExprNodeKind.DoWhile => {
-        const bodyBlk = try self.f.newBlock()
-        const condBlk = try self.f.newBlock()
-        const afterBlk = try self.f.newBlock()
-        if (self.f.isOpen()) { try self.f.jump(bodyBlk) }
-        self.f.startBlock(bodyBlk)
-        try self.breakTargets.push(afterBlk)
-        try self.continueTargets.push(condBlk)
-        _ = try self.lowerStmtExprNode(nd.bodyNode, false, body, unitDecls, session, embedPool, idents)
-        _ = self.continueTargets.pop()
-        _ = self.breakTargets.pop()
-        if (self.f.isOpen()) { try self.f.jump(condBlk) }
-        self.f.startBlock(condBlk)
-        _ = try self.lowerBranch(nd.exprId, bodyBlk, afterBlk, expectNone, body, unitDecls, session, embedPool, idents)
-        self.f.startBlock(afterBlk)
-        return .Ok(none())
-      },
-      StmtExprNodeKind.For => {
-        if (nd.auxNode != ~0u32) {
-          _ = try self.lowerStmtExprNode(nd.auxNode, false, body, unitDecls, session, embedPool, idents)
-        } else if (nd.expr2Id != NO_EXPR && self.f.isOpen()) {
-          _ = try self.lowerExpr(nd.expr2Id, body, unitDecls, session, embedPool, idents)
-        }
-        const condBlk = try self.f.newBlock()
-        const bodyBlk = try self.f.newBlock()
-        const stepBlk = try self.f.newBlock()
-        const afterBlk = try self.f.newBlock()
-        if (self.f.isOpen()) { try self.f.jump(condBlk) }
-        self.f.startBlock(condBlk)
-        if (nd.exprId != NO_EXPR) {
-          _ = try self.lowerBranch(nd.exprId, bodyBlk, afterBlk, expectNone, body, unitDecls, session, embedPool, idents)
-        } else {
-          try self.f.jump(bodyBlk)
-        }
-        self.f.startBlock(bodyBlk)
-        try self.breakTargets.push(afterBlk)
-        try self.continueTargets.push(stepBlk)
-        _ = try self.lowerStmtExprNode(nd.bodyNode, false, body, unitDecls, session, embedPool, idents)
-        _ = self.continueTargets.pop()
-        _ = self.breakTargets.pop()
-        if (self.f.isOpen()) { try self.f.jump(stepBlk) }
-        self.f.startBlock(stepBlk)
-        if (nd.expr3Id != NO_EXPR) {
-          _ = try self.lowerExpr(nd.expr3Id, body, unitDecls, session, embedPool, idents)
-        }
-        if (self.f.isOpen()) { try self.f.jump(condBlk) }
-        self.f.startBlock(afterBlk)
-        return .Ok(none())
-      },
-      StmtExprNodeKind.Break => {
-        if (self.f.isOpen() && self.breakTargets.len() > 0usize) {
-          const dst = self.breakTargets.asSlice()[self.breakTargets.len() - 1usize]
-          const cleanupBase = self.jumpCleanupBase(true)
-          try self.emitCleanupsFrom(cleanupBase, body, unitDecls, session, embedPool, idents)
-          if (self.f.isOpen()) { try self.f.jump(dst) }
-        }
-        return .Ok(none())
-      },
-      StmtExprNodeKind.Continue => {
-        if (self.f.isOpen() && self.continueTargets.len() > 0usize) {
-          const dst = self.continueTargets.asSlice()[self.continueTargets.len() - 1usize]
-          const cleanupBase = self.jumpCleanupBase(false)
-          try self.emitCleanupsFrom(cleanupBase, body, unitDecls, session, embedPool, idents)
-          if (self.f.isOpen()) { try self.f.jump(dst) }
-        }
-        return .Ok(none())
-      },
-      StmtExprNodeKind.Return => {
-        _ = try self.lowerReturn(nd.exprId, body, unitDecls, session, embedPool, idents)
-        return .Ok(none())
-      },
-    }
-  }
-
   /// Lowers a GNU statement expression `({ ... })` (`EXT-1`).
   fn lowerStmtExpr(
     self: &mut Self,
@@ -7311,7 +7200,23 @@ impl SsaLowerer {
     embedPool: &EmbedPool,
     idents: &IdentTable,
   ) -> Result<u64, AllocError> {
-    return .Ok(try self.lowerStmtExprNode(ex.lhs, !session.types.isVoid(ex.ty), body, unitDecls, session, embedPool, idents))
+    const outerStmt = self.yieldStmt
+    const outerValue = self.yielded
+    self.yieldStmt = session.types.isVoid(ex.ty) ? NO_STMT : yieldingStmt(body.stmts.asSlice(), body.stmtChildren.asSlice(), ex.lhs)
+    self.yielded = none()
+    try self.lowerStmt(ex.lhs, body, unitDecls, session, embedPool, idents)
+    const value = self.yielded
+    self.yieldStmt = outerStmt
+    self.yielded = outerValue
+    if (self.f.isOpen()) { return .Ok(value) }
+    // The block never ends normally. What the expression around it does with the value is dead.
+    const dead = try self.f.newBlock()
+    self.f.startBlock(dead)
+    if (session.types.isVoid(ex.ty)) { return .Ok(none()) }
+    const lay = try self.layoutOf(&session.types, ex.ty)
+    const slot = try self.f.slotOf(maxU64(lay.size, 1), maxU64(lay.align, 1))
+    if (isAggregateType(&session.types, ex.ty)) { return .Ok(slot) }
+    return self.loadLValue(plainLValue(slot, ex.ty, false), &session.types)
   }
 
   /// Runs the cleanups in `cleanups[from..]`, innermost first, and leaves the list as it is.
@@ -7328,6 +7233,11 @@ impl SsaLowerer {
     var at = cleanups.len
     while (at > from && self.f.isOpen()) {
       at = at - 1usize
+      if ((cleanups[at] & STACK_MARK) != 0) {
+        const saved = self.savedStacks.asSlice()[@cast<usize>(cleanups[at] & ~STACK_MARK)]
+        try self.f.stackRestore(saved)
+        continue
+      }
       _ = try self.lowerExpr(cleanups[at], body, unitDecls, session, embedPool, idents)
     }
     return .Ok(true)
@@ -7349,6 +7259,17 @@ impl SsaLowerer {
       try pending.push(self.cleanupStack.asSlice()[i])
     }
     return self.emitCleanupCalls(pending.asSlice(), from, body, unitDecls, session, embedPool, idents)
+  }
+
+  /// Runs the cleanup calls in scope for a `return`, which gives back the stack by itself. The
+  /// result may still be in an array of variable length.
+  fn emitReturnCleanups(self: &mut Self, body: &TypedBody, unitDecls: &[TypedDecl], session: &DeclSession, embedPool: &EmbedPool, idents: &IdentTable) -> Result<bool, AllocError> {
+    var calls = Vec<u32>.new(self._alloc)
+    for (var i: usize = 0; i < self.cleanupStack.len(); i++) {
+      const entry = self.cleanupStack.asSlice()[i]
+      if ((entry & STACK_MARK) == 0) { try calls.push(entry) }
+    }
+    return self.emitCleanupCalls(calls.asSlice(), 0usize, body, unitDecls, session, embedPool, idents)
   }
 
   /// First cleanup that a `break` (`forBreak`) or `continue` leaves behind: the mark of the
@@ -7404,7 +7325,7 @@ impl SsaLowerer {
         const dst = self.sretPtr
         rv = try self.lowerCall(dst, rEx, body, unitDecls, session, embedPool, idents)
         if (rv == dst) {
-          try self.emitCleanupsFrom(0usize, body, unitDecls, session, embedPool, idents)
+          try self.emitReturnCleanups(body, unitDecls, session, embedPool, idents)
           if (self.f.isOpen()) {
             try self.f.ret(none())
           }
@@ -7414,10 +7335,10 @@ impl SsaLowerer {
         rv = try self.lowerExpr(exprId, body, unitDecls, session, embedPool, idents)
       }
       // The result is computed before the cleanups of the objects in scope run.
-      try self.emitCleanupsFrom(0usize, body, unitDecls, session, embedPool, idents)
+      try self.emitReturnCleanups(body, unitDecls, session, embedPool, idents)
       if (self.f.isOpen()) { try self.emitReturn(rv, rEx.ty, &session.types) }
     } else {
-      try self.emitCleanupsFrom(0usize, body, unitDecls, session, embedPool, idents)
+      try self.emitReturnCleanups(body, unitDecls, session, embedPool, idents)
       const retTy = self.returnTy
       if (self.f.isOpen()) { try self.emitReturn(none(), retTy, &session.types) }
     }
@@ -7446,7 +7367,18 @@ impl SsaLowerer {
       },
       StmtKind.Expr => {
         if (self.f.isOpen() && st.exprId != NO_EXPR) {
-          _ = try self.lowerExpr(st.exprId, body, unitDecls, session, embedPool, idents)
+          const value = try self.lowerExpr(st.exprId, body, unitDecls, session, embedPool, idents)
+          if (stmtId == self.yieldStmt) {
+            self.yielded = value
+            // The value of a struct is its address. The cleanups at the end of the block can
+            // change the struct or free it.
+            const ty = body.typed.exprRef(st.exprId).ty
+            if (self.cleanupStack.len() > 0 && session.types.isRecord(ty)) {
+              const lay = try self.layoutOf(&session.types, ty)
+              self.yielded = try self.f.slotOf(lay.size, lay.align)
+              try self.f.copyBytes(self.yielded, value, lay.size)
+            }
+          }
         }
         return .Ok(true)
       },
@@ -7454,39 +7386,27 @@ impl SsaLowerer {
         if (!self.f.isOpen() || st.localDeclIdx == NO_DECL) { return .Ok(true) }
         const lid = @cast<usize>(st.localDeclIdx)
         const ld = body.localDecls.asSlice()[lid]
+        for (var i = 0u32; i < ld.vlaDimsLen; i++) {
+          const dimId = body.vlaDimExprs.asSlice()[@cast<usize>(ld.vlaDimsStart + i)]
+          _ = try self.evaluateDim(@cast<u64>(dimId) + 1, dimId, body, unitDecls, session, embedPool, idents)
+        }
         if (ld.isStaticLocal || ld.isExtern) {
+          return .Ok(true)
+        }
+        if (ld.isVla) {
+          const vlaPtr = try self.dynamicArray(ld.ty, ld.alignasBytes, body, unitDecls, session, embedPool, idents)
+          self.localAddrs.asMutSlice()[lid] = vlaPtr
+          // `IN-5`: empty `{}` initializer on a VLA zero-fills all `totalBytes`!
+          if (ld.initId != NO_INIT) {
+            const zero8 = try self.f.integer(8, 0)
+            const totalBytes = try self.sizeValue(ld.ty, body, unitDecls, session, embedPool, idents)
+            try self.f.fillCounted(vlaPtr, zero8, totalBytes)
+          }
+          if (ld.cleanupExprId != NO_EXPR) { try self.cleanupStack.push(ld.cleanupExprId) }
           return .Ok(true)
         }
         if (ld.cleanupExprId != NO_EXPR && self.scopeIds.len() > 0usize) {
           try self.cleanupStack.push(ld.cleanupExprId)
-        }
-        if (ld.isVla) {
-          // Compute runtime VLA total byte size (`CON-4`, `TY-17`) and allocate via `dynamicSlot`!
-          const elemTy = SsaLowerer.vlaElementType(&session.types, ld.ty)
-          const eLay = try self.layoutOf(&session.types, elemTy)
-          const elemSz = eLay.size
-          const elemAl = eLay.align
-          var totalBytes = try self.f.word(elemSz)
-          const vDims = body.vlaDimExprs.asSlice()
-          var di: u32 = 0
-          while (di < ld.vlaDimsLen) {
-            const dimExprId = vDims[@cast<usize>(ld.vlaDimsStart + di)]
-            const dimVal = try self.lowerExpr(dimExprId, body, unitDecls, session, embedPool, idents)
-            const pwuTy = session.types.scalar(ptrUnsignedScalarForBits(self.ptrBits))
-            const dimW = try self.convertValue(dimVal, body.typed.exprRef(dimExprId).ty, pwuTy, &session.types)
-            totalBytes = try self.f.binary(Binary.Mul, totalBytes, dimW)
-            di = di + 1
-          }
-          const align = maxU64(elemAl, @cast<u64>(ld.alignasBytes))
-          const vlaPtr = try self.f.dynamicSlot(totalBytes, align)
-          self.localAddrs.asMutSlice()[lid] = vlaPtr
-          self.vlaByteSizes.asMutSlice()[lid] = totalBytes
-          // `IN-5`: empty `{}` initializer on a VLA zero-fills all `totalBytes`!
-          if (ld.initId != NO_INIT) {
-            const zero8 = try self.f.integer(8, 0)
-            try self.f.fillCounted(vlaPtr, zero8, totalBytes)
-          }
-          return .Ok(true)
         }
         const slotAddr = self.localAddrs.asSlice()[lid]
         // An uninitialized automatic enters a fresh lifetime each time
@@ -7522,12 +7442,6 @@ impl SsaLowerer {
         return .Ok(true)
       },
       StmtKind.Compound => {
-        var savedSp: u64 = 0
-        if (st.hasVla && self.f.isOpen()) {
-          savedSp = try emitStackSave(&mut self.f)
-        } else {
-          savedSp = none()
-        }
         const children = body.stmtChildren.asSlice()
         const start = @cast<usize>(st.childrenStart)
         const len = @cast<usize>(st.childrenLen)
@@ -7547,9 +7461,6 @@ impl SsaLowerer {
         _ = self.scopeMarks.pop()
         _ = self.scopeBreaks.pop()
         _ = self.scopeContinues.pop()
-        if (st.hasVla && self.f.isOpen() && savedSp != none()) {
-          try emitStackRestore(&mut self.f, savedSp)
-        }
         return .Ok(true)
       },
       StmtKind.Label | StmtKind.Case | StmtKind.Default => {
@@ -7558,7 +7469,7 @@ impl SsaLowerer {
           if (self.f.isOpen()) {
             try self.f.jump(targetBlk)
           }
-          if (st.kind == StmtKind.Label && (self.pendingGotos.len() > 0usize || self.cleanupStack.len() > 0usize)) {
+          if (st.kind == StmtKind.Label) {
             var here = try self.cleanupPoint(st.labelId, targetBlk)
             var pi = 0usize
             while (pi < self.pendingGotos.len()) {
@@ -7649,11 +7560,11 @@ impl SsaLowerer {
           var li = 0usize
           while (li < lbls.len) {
             const lRec = lbls[li]
-            if (lRec.isDefined && lRec.name != ~0u32) {
+            if (lRec.isDefined && !lRec.isSynthetic) {
               var used = false
               var ei = 0usize
               while (ei < exprs.len) {
-                if (exprs[ei].kind == ExprKind.LabelAddr && exprs[ei].symIdent == lRec.name) {
+                if (exprs[ei].kind == ExprKind.LabelAddr && exprs[ei].declId == lRec.labelId) {
                   used = true
                   break
                 }
@@ -7661,7 +7572,7 @@ impl SsaLowerer {
               }
               if (used) {
                 const targetBlk = self.labelBlocks.asSlice()[li]
-                try pairs.push(@cast<u64>(lRec.name) + 1)
+                try pairs.push(@cast<u64>(lRec.labelId) + 1)
                 try pairs.push(@cast<u64>(targetBlk))
               }
             }
@@ -7887,14 +7798,6 @@ impl SsaLowerer {
     }
     return .Ok(true)
   }
-
-  fn vlaElementType(types: &TypeArena, ty: TypeId) -> TypeId {
-    var cur = types.unqualified(ty)
-    while (cur.isValid() && types.node(cur).kind == TypeKind.Array && types.node(cur).arrayKind == ArrayKind.Variable) {
-      cur = types.unqualified(types.node(cur).inner)
-    }
-    return cur
-  }
 }
 
 /// Empty storage for the first function in a unit.
@@ -8116,38 +8019,38 @@ pub fn lowerFunctionBodyInto(
   const lblsSlice = body.labels.asSlice()
   var labelBlocks = try Vec<usize>.withCapacity(a, lblsSlice.len)
   const exprsSlice = body.typed.exprs.asSlice()
-  var takenNames = Vec<u32>.new(a)
+  var takenLabels = Vec<u32>.new(a)
   var strictFloat = session.features.fenvAccess || body.entryStdc.fenvAccess == StdcSwitch.On
   var ei: usize = 0
   while (ei < exprsSlice.len) {
     if (exprsSlice[ei].fenvAccess) { strictFloat = true }
     if (exprsSlice[ei].kind == ExprKind.LabelAddr) {
-      try takenNames.push(exprsSlice[ei].symIdent)
+      try takenLabels.push(exprsSlice[ei].declId)
     }
     ei += 1
   }
   // Label subtraction requires a label address. Ordinary bodies need
   // only the scan above, preserving first-use order for computed gotos.
-  const useRealIndirectBr = takenNames.isEmpty() || !bodyHasLabelDiff(body)
-  if (!useRealIndirectBr) { takenNames.clear() }
+  const useRealIndirectBr = takenLabels.isEmpty() || !bodyHasLabelDiff(body)
+  if (!useRealIndirectBr) { takenLabels.clear() }
   var indirectDests = Vec<usize>.new(a)
   {
-    const takenSlice = takenNames.asSlice()
+    const takenSlice = takenLabels.asSlice()
     var lbi: usize = 0
     while (lbi < lblsSlice.len) {
       const lblBlk = try f.newBlock()
-      if (useRealIndirectBr && lblsSlice[lbi].isDefined && lblsSlice[lbi].name != ~0u32) {
+      if (useRealIndirectBr && lblsSlice[lbi].isDefined && !lblsSlice[lbi].isSynthetic) {
         var taken = false
         var ti: usize = 0
         while (ti < takenSlice.len) {
-          if (takenSlice[ti] == lblsSlice[lbi].name) {
+          if (takenSlice[ti] == lblsSlice[lbi].labelId) {
             taken = true
             break
           }
           ti = ti + 1usize
         }
         if (taken) {
-          f.setBlockAddressTag(lblBlk, lblsSlice[lbi].name + 1)
+          f.setBlockAddressTag(lblBlk, lblsSlice[lbi].labelId + 1)
         }
       }
       try labelBlocks.push(lblBlk)
@@ -8172,7 +8075,7 @@ pub fn lowerFunctionBodyInto(
       if (!seen) {
         var lj: usize = 0
         while (lj < lblsSlice.len) {
-          if (lblsSlice[lj].isDefined && lblsSlice[lj].name == taken) {
+          if (lblsSlice[lj].isDefined && lblsSlice[lj].labelId == taken) {
             try indirectDests.push(labelBlocks.asSlice()[lj])
             break
           }
@@ -8201,8 +8104,6 @@ pub fn lowerFunctionBodyInto(
   }
 
   var localAddrs = try Vec<u64>.withCapacity(a, ldSlice.len)
-  var vlaByteSizes = Vec<u64>.new(a)
-  try vlaByteSizes.pushRepeated(noValue, ldSlice.len)
   li = 0usize
   while (li < ldSlice.len) {
     const ld = &ldSlice[li]
@@ -8305,11 +8206,12 @@ pub fn lowerFunctionBodyInto(
     ._alloc = a,
     .f = replace<SsaFunction>(f, try SsaFunction.make(a, "", ptrBits)),
     .localAddrs = localAddrs,
-    .vlaByteSizes = vlaByteSizes,
+    .vlaDims = Vec<VlaDim>.new(a),
     .labelBlocks = labelBlocks,
     .breakTargets = Vec<usize>.new(a),
     .continueTargets = Vec<usize>.new(a),
     .cleanupStack = Vec<u32>.new(a),
+    .savedStacks = Vec<u64>.new(a),
     .scopeIds = Vec<u32>.new(a),
     .scopeMarks = Vec<usize>.new(a),
     .scopeBreaks = Vec<usize>.new(a),
@@ -8330,8 +8232,8 @@ pub fn lowerFunctionBodyInto(
     .analyzable = session.features.analyzable,
     .wrapSigned = session.features.wrapSigned,
     .funcNameSym = ByteBuf.new(a),
-    .stmtExprLocalIds = Vec<u32>.new(a),
-    .stmtExprLocalAddrs = Vec<u64>.new(a),
+    .yieldStmt = NO_STMT,
+    .yielded = none(),
     .useRealIndirectBr = useRealIndirectBr,
     .indirectDests = indirectDests,
     .dispatchBlock = ~0usize,
@@ -8348,7 +8250,7 @@ pub fn lowerFunctionBodyInto(
     const pVlaExprs = body.paramVlaExprs.asSlice()
     var pvi: usize = 0
     while (pvi < pVlaExprs.len) {
-      _ = try lowerer.lowerExpr(pVlaExprs[pvi], body, unitDecls, session, embedPool, idents)
+      _ = try lowerer.evaluateDim(body.paramVlaIds.asSlice()[pvi], pVlaExprs[pvi], body, unitDecls, session, embedPool, idents)
       pvi = pvi + 1usize
     }
   }

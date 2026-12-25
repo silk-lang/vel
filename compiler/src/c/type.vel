@@ -809,6 +809,9 @@ pub enum TypeKind {
   Atomic,
 }
 
+/// Marks a variable array dimension that belongs to a parameter list.
+pub const VLA_PARAM_DIM: u64 = 0x8000000000000000u64
+
 /// One node in the [`TypeArena`].
 pub owned struct TypeNode {
   pub kind: TypeKind,
@@ -819,6 +822,9 @@ pub owned struct TypeNode {
   pub inner: TypeId,
   pub quals: Quals,
   pub arrayKind: ArrayKind,
+  /// The element count of a `Constant` array. For a `Variable` one, names the expression that gives
+  /// the count: its id in the function body plus one, or for a dimension written in a parameter
+  /// list, which each body parses again, `VLA_PARAM_DIM` and the token the expression starts at.
   pub arrayLen: u64,
   pub params: Vec<TypeId>,
   pub isVariadic: bool,
@@ -2236,6 +2242,17 @@ impl TypeArena {
     }
   }
 
+  /// Returns `true` if the size of `ty` is only known at run time: an array with a dimension that is
+  /// not constant, at any depth. A pointer to one is variably modified but has a fixed size.
+  pub fn isVariableLength(self: &Self, ty: TypeId) -> bool {
+    var n = self.valueNode(ty)
+    while (n.kind == TypeKind.Array) {
+      if (n.arrayKind == ArrayKind.Variable || n.arrayKind == ArrayKind.Star) { return true }
+      n = self.valueNode(n.inner)
+    }
+    return false
+  }
+
   /// Returns `true` if `ty` is a variably modified (VM) type (`TY-17`).
   pub fn isVariablyModified(self: &Self, ty: TypeId) -> bool {
     const u = self.lvalueConvert(ty)
@@ -2895,7 +2912,7 @@ impl TypeArena {
         return .Ok(.Some(res))
       }
       if (akA == ArrayKind.Variable || akB == ArrayKind.Variable) {
-        const res = try self.arrayOf(compElem, ArrayKind.Variable, 0)
+        const res = try self.arrayOf(compElem, ArrayKind.Variable, akA == ArrayKind.Variable ? lenA : lenB)
         return .Ok(.Some(res))
       }
       if (akA == ArrayKind.Star || akB == ArrayKind.Star) {

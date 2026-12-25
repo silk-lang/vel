@@ -28,6 +28,7 @@ import c.decl_cache as DC {
   OuterNoteKind,
   ResolvedDeclDiag,
 }
+import c.body { BodyState, NO_STMT, yieldingStmt }
 import c.diag { DiagCode, Severity }
 import c.embed { EmbedPool }
 import c.ident as Ident { IdentTable }
@@ -71,6 +72,7 @@ import c.type as Ty {
   FuncAttrs,
   QUAL_ATOMIC,
   QUAL_CONST,
+  VLA_PARAM_DIM,
   QUAL_RESTRICT,
   QUAL_VOLATILE,
   Quals,
@@ -108,8 +110,6 @@ import c.typed_tree as TT {
   SC_THREAD_LOCAL,
   SC_TYPEDEF,
   Span,
-  StmtExprNode,
-  StmtExprNodeKind,
   TypedExpr,
   TypedDecl,
   TypedInit,
@@ -349,6 +349,10 @@ pub owned struct Parser {
   pub stream: TokenStream,
   pub typed: TypedUnit,
   pub scope: ScopeTable,
+  /// The statements of the function whose body is parsed.
+  pub body: BodyState,
+  /// Parses the block of a statement expression and returns its statement, or `NO_STMT`.
+  parseBlock: *fn(&mut Parser, &mut DeclSession, &ChunkPool, &EmbedPool, &IdentTable) -> Result<u32, AllocError>,
   pub pragmaState: PragmaState,
   pub diags: Vec<ParserDiag>,
   pub errorCount: u64,
@@ -544,7 +548,7 @@ fn hashTypeInto(stream: &mut HashStream, arena: &TypeArena, ty: TypeId, depth: u
     },
     TypeKind.Array => {
       ContentHash.appendByte(&mut *stream, 5)
-      ContentHash.appendWord(&mut *stream, n.arrayLen, 8)
+      ContentHash.appendWord(&mut *stream, n.arrayKind == ArrayKind.Constant ? n.arrayLen : 0, 8)
       hashTypeInto(&mut *stream, arena, n.inner, depth + 1)
     },
     TypeKind.Function => {
@@ -1092,7 +1096,8 @@ impl Parser {
     bodyScope: &mut BodyScope,
     mode: LanguageMode,
     target: &CTarget,
-    hosted: bool
+    hosted: bool,
+    parseBlock: *fn(&mut Parser, &mut DeclSession, &ChunkPool, &EmbedPool, &IdentTable) -> Result<u32, AllocError>
   ) -> Result<Parser, AllocError> {
     const stream = try TokenStream.makeForRange(a, unitChunks, body.bodyRange, mode)
     const scope = try bodyScope.take(fileScope, body.ordinal)
@@ -1105,6 +1110,8 @@ impl Parser {
       .stream = stream,
       .typed = TypedUnit.make(a),
       .scope = scope,
+      .body = BodyState.make(a),
+      .parseBlock = parseBlock,
       .pragmaState = ps,
       .diags = Vec<ParserDiag>.new(a),
       .errorCount = 0,
@@ -2592,9 +2599,10 @@ impl Parser {
         const voidPtrTy = try session.types.pointerTo(voidTy)
         var ex = TT.makeExpr(ExprKind.LabelAddr, voidPtrTy, Span.merge(Span.fromToken(opTok), Span.fromToken(lblTok)))
         ex.symIdent = lblTok.ident
+        ex.declId = try self.body.useLabel(lblTok.ident, Span.fromToken(lblTok))
         ex.isConstExpr = true
         ex.isAddressConst = true
-        const tagVal = U128.fromU64(@cast<u64>(lblTok.ident) + 1)
+        const tagVal = U128.fromU64(@cast<u64>(ex.declId) + 1)
         ex.constValIdx = try session.addConstVal(ConstVal.fromUnsigned(tagVal, voidPtrTy))
         return .Ok(try self.typed.addExpr(ex))
       }
@@ -2705,7 +2713,7 @@ impl Parser {
       )
       ex.lhs = subExprId
       ex.extra = targetTy.index
-      ex.isConstExpr = !session.types.isVariablyModified(targetTy)
+      ex.isConstExpr = !session.types.isVariableLength(targetTy)
       ex.isIntConstExpr = ex.isConstExpr
       if (ex.isConstExpr) {
         ex.constValIdx = try session.addConstVal(ConstVal.fromUnsigned(U128.fromU64(sz), sizeTy))
@@ -3372,437 +3380,6 @@ impl Parser {
     return .Ok(try self.typed.addExpr(ex))
   }
 
-  /// Parses one nested statement inside a GNU statement expression `({ ... })` (`EXT-1`).
-  fn parseStmtExprItem(
-    self: &mut Self,
-    session: &mut DeclSession,
-    chunkPool: &ChunkPool,
-    embedPool: &EmbedPool,
-    idents: &IdentTable
-  ) -> Result<u32, AllocError> {
-    const tok = try Parser.peek(&mut *self, chunkPool, embedPool, idents)
-    const startSp = Span.fromToken(tok)
-    if (isPunct(tok, Tok.TK_SEMI)) {
-      try Parser.discardToken(&mut *self, chunkPool, embedPool, idents)
-      return .Ok(try self.typed.addStmtExprNode(StmtExprNode {
-        .kind = StmtExprNodeKind.Null,
-        .exprId = NO_EXPR,
-        .expr2Id = NO_EXPR,
-        .expr3Id = NO_EXPR,
-        .bodyNode = ~0u32,
-        .auxNode = ~0u32,
-        .childrenStart = 0,
-        .childrenLen = 0,
-        .localDeclId = NO_DECL,
-        .localTy = TypeId.invalid(),
-        .localInitId = NO_INIT,
-        .span = startSp,
-      }))
-    }
-    if (isPunct(tok, Tok.TK_LBRACE)) {
-      return .Ok(try Parser.parseStmtExprBlock(&mut *self, &mut *session, chunkPool, embedPool, idents))
-    }
-    if (isKw(tok, Keyword.If)) {
-      try Parser.discardToken(&mut *self, chunkPool, embedPool, idents)
-      try Parser.requirePunct(&mut *self, Tok.TK_LPAREN, chunkPool, embedPool, idents)
-      const condId = try Parser.parseCondition(&mut *self, &mut *session, chunkPool, embedPool, idents)
-      try Parser.requirePunct(&mut *self, Tok.TK_RPAREN, chunkPool, embedPool, idents)
-      const thenNode = try Parser.parseStmtExprItem(&mut *self, &mut *session, chunkPool, embedPool, idents)
-      var elseNode = ~0u32
-      if (isKw(try Parser.peek(&mut *self, chunkPool, embedPool, idents), Keyword.Else)) {
-        try Parser.discardToken(&mut *self, chunkPool, embedPool, idents)
-        elseNode = try Parser.parseStmtExprItem(&mut *self, &mut *session, chunkPool, embedPool, idents)
-      }
-      return .Ok(try self.typed.addStmtExprNode(StmtExprNode {
-        .kind = StmtExprNodeKind.If,
-        .exprId = condId,
-        .expr2Id = NO_EXPR,
-        .expr3Id = NO_EXPR,
-        .bodyNode = thenNode,
-        .auxNode = elseNode,
-        .childrenStart = 0,
-        .childrenLen = 0,
-        .localDeclId = NO_DECL,
-        .localTy = TypeId.invalid(),
-        .localInitId = NO_INIT,
-        .span = startSp,
-      }))
-    }
-    if (isKw(tok, Keyword.While)) {
-      try Parser.discardToken(&mut *self, chunkPool, embedPool, idents)
-      try Parser.requirePunct(&mut *self, Tok.TK_LPAREN, chunkPool, embedPool, idents)
-      const condId = try Parser.parseCondition(&mut *self, &mut *session, chunkPool, embedPool, idents)
-      try Parser.requirePunct(&mut *self, Tok.TK_RPAREN, chunkPool, embedPool, idents)
-      const bodyNode = try Parser.parseStmtExprItem(&mut *self, &mut *session, chunkPool, embedPool, idents)
-      return .Ok(try self.typed.addStmtExprNode(StmtExprNode {
-        .kind = StmtExprNodeKind.While,
-        .exprId = condId,
-        .expr2Id = NO_EXPR,
-        .expr3Id = NO_EXPR,
-        .bodyNode = bodyNode,
-        .auxNode = ~0u32,
-        .childrenStart = 0,
-        .childrenLen = 0,
-        .localDeclId = NO_DECL,
-        .localTy = TypeId.invalid(),
-        .localInitId = NO_INIT,
-        .span = startSp,
-      }))
-    }
-    if (isKw(tok, Keyword.Do)) {
-      try Parser.discardToken(&mut *self, chunkPool, embedPool, idents)
-      const bodyNode = try Parser.parseStmtExprItem(&mut *self, &mut *session, chunkPool, embedPool, idents)
-      if (isKw(try Parser.peek(&mut *self, chunkPool, embedPool, idents), Keyword.While)) {
-        try Parser.discardToken(&mut *self, chunkPool, embedPool, idents)
-      }
-      try Parser.requirePunct(&mut *self, Tok.TK_LPAREN, chunkPool, embedPool, idents)
-      const condId = try Parser.parseCondition(&mut *self, &mut *session, chunkPool, embedPool, idents)
-      try Parser.requirePunct(&mut *self, Tok.TK_RPAREN, chunkPool, embedPool, idents)
-      try Parser.requirePunct(&mut *self, Tok.TK_SEMI, chunkPool, embedPool, idents)
-      return .Ok(try self.typed.addStmtExprNode(StmtExprNode {
-        .kind = StmtExprNodeKind.DoWhile,
-        .exprId = condId,
-        .expr2Id = NO_EXPR,
-        .expr3Id = NO_EXPR,
-        .bodyNode = bodyNode,
-        .auxNode = ~0u32,
-        .childrenStart = 0,
-        .childrenLen = 0,
-        .localDeclId = NO_DECL,
-        .localTy = TypeId.invalid(),
-        .localInitId = NO_INIT,
-        .span = startSp,
-      }))
-    }
-    if (isKw(tok, Keyword.For)) {
-      try Parser.discardToken(&mut *self, chunkPool, embedPool, idents)
-      try Parser.requirePunct(&mut *self, Tok.TK_LPAREN, chunkPool, embedPool, idents)
-      try ScopeTable.pushScope(&mut self.scope, ScopeKind.Block)
-      var initNode = ~0u32
-      var initExpr = NO_EXPR
-      const tInit = try Parser.peek(&mut *self, chunkPool, embedPool, idents)
-      if (isPunct(tInit, Tok.TK_SEMI)) {
-        try Parser.discardToken(&mut *self, chunkPool, embedPool, idents)
-      } else if (try Parser.canStartDeclSpec(&mut *self, tInit, chunkPool, idents)) {
-        initNode = try Parser.parseStmtExprDecl(&mut *self, &mut *session, chunkPool, embedPool, idents)
-      } else {
-        initExpr = try Parser.parseExpr(&mut *self, &mut *session, chunkPool, embedPool, idents)
-        try Parser.requirePunct(&mut *self, Tok.TK_SEMI, chunkPool, embedPool, idents)
-      }
-      var condExpr = NO_EXPR
-      if (!(try Parser.peekPunct(&mut *self, Tok.TK_SEMI, chunkPool, embedPool, idents))) {
-        condExpr = try Parser.parseCondition(&mut *self, &mut *session, chunkPool, embedPool, idents)
-      }
-      try Parser.requirePunct(&mut *self, Tok.TK_SEMI, chunkPool, embedPool, idents)
-      var stepExpr = NO_EXPR
-      if (!(try Parser.peekPunct(&mut *self, Tok.TK_RPAREN, chunkPool, embedPool, idents))) {
-        stepExpr = try Parser.parseExpr(&mut *self, &mut *session, chunkPool, embedPool, idents)
-      }
-      try Parser.requirePunct(&mut *self, Tok.TK_RPAREN, chunkPool, embedPool, idents)
-      const bodyNode = try Parser.parseStmtExprItem(&mut *self, &mut *session, chunkPool, embedPool, idents)
-      ScopeTable.popScope(&mut self.scope)
-      return .Ok(try self.typed.addStmtExprNode(StmtExprNode {
-        .kind = StmtExprNodeKind.For,
-        .exprId = condExpr,
-        .expr2Id = initExpr,
-        .expr3Id = stepExpr,
-        .bodyNode = bodyNode,
-        .auxNode = initNode,
-        .childrenStart = 0,
-        .childrenLen = 0,
-        .localDeclId = NO_DECL,
-        .localTy = TypeId.invalid(),
-        .localInitId = NO_INIT,
-        .span = startSp,
-      }))
-    }
-    if (isKw(tok, Keyword.Break)) {
-      try Parser.discardToken(&mut *self, chunkPool, embedPool, idents)
-      try Parser.requirePunct(&mut *self, Tok.TK_SEMI, chunkPool, embedPool, idents)
-      return .Ok(try self.typed.addStmtExprNode(StmtExprNode {
-        .kind = StmtExprNodeKind.Break,
-        .exprId = NO_EXPR,
-        .expr2Id = NO_EXPR,
-        .expr3Id = NO_EXPR,
-        .bodyNode = ~0u32,
-        .auxNode = ~0u32,
-        .childrenStart = 0,
-        .childrenLen = 0,
-        .localDeclId = NO_DECL,
-        .localTy = TypeId.invalid(),
-        .localInitId = NO_INIT,
-        .span = startSp,
-      }))
-    }
-    if (isKw(tok, Keyword.Return)) {
-      // `return` inside a statement expression leaves the enclosing function.
-      try Parser.discardToken(&mut *self, chunkPool, embedPool, idents)
-      var retId = NO_EXPR
-      if (!(try Parser.peekPunct(&mut *self, Tok.TK_SEMI, chunkPool, embedPool, idents))) {
-        retId = try Parser.parseExpr(&mut *self, &mut *session, chunkPool, embedPool, idents)
-        try Parser.checkReturnValue(&mut *self, retId, Span.merge(startSp, self.typed.getExpr(retId).span), &mut *session, idents)
-      }
-      try Parser.requirePunct(&mut *self, Tok.TK_SEMI, chunkPool, embedPool, idents)
-      return .Ok(try self.typed.addStmtExprNode(StmtExprNode {
-        .kind = StmtExprNodeKind.Return,
-        .exprId = retId,
-        .expr2Id = NO_EXPR,
-        .expr3Id = NO_EXPR,
-        .bodyNode = ~0u32,
-        .auxNode = ~0u32,
-        .childrenStart = 0,
-        .childrenLen = 0,
-        .localDeclId = NO_DECL,
-        .localTy = TypeId.invalid(),
-        .localInitId = NO_INIT,
-        .span = startSp,
-      }))
-    }
-    if (isKw(tok, Keyword.Continue)) {
-      try Parser.discardToken(&mut *self, chunkPool, embedPool, idents)
-      try Parser.requirePunct(&mut *self, Tok.TK_SEMI, chunkPool, embedPool, idents)
-      return .Ok(try self.typed.addStmtExprNode(StmtExprNode {
-        .kind = StmtExprNodeKind.Continue,
-        .exprId = NO_EXPR,
-        .expr2Id = NO_EXPR,
-        .expr3Id = NO_EXPR,
-        .bodyNode = ~0u32,
-        .auxNode = ~0u32,
-        .childrenStart = 0,
-        .childrenLen = 0,
-        .localDeclId = NO_DECL,
-        .localTy = TypeId.invalid(),
-        .localInitId = NO_INIT,
-        .span = startSp,
-      }))
-    }
-    if (isKw(tok, Keyword.StaticAssert) || isKw(tok, Keyword.UnderscoreStaticAssert)) {
-      try Parser.parseStaticAssert(&mut *self, &mut *session, chunkPool, embedPool, idents)
-      return .Ok(try self.typed.addStmtExprNode(StmtExprNode {
-        .kind = StmtExprNodeKind.Null,
-        .exprId = NO_EXPR,
-        .expr2Id = NO_EXPR,
-        .expr3Id = NO_EXPR,
-        .bodyNode = ~0u32,
-        .auxNode = ~0u32,
-        .childrenStart = 0,
-        .childrenLen = 0,
-        .localDeclId = NO_DECL,
-        .localTy = TypeId.invalid(),
-        .localInitId = NO_INIT,
-        .span = startSp,
-      }))
-    }
-    if (try Parser.canStartDeclSpec(&mut *self, tok, chunkPool, idents)) {
-      return .Ok(try Parser.parseStmtExprDecl(&mut *self, &mut *session, chunkPool, embedPool, idents))
-    }
-    const eId = try Parser.parseExpr(&mut *self, &mut *session, chunkPool, embedPool, idents)
-    try Parser.requirePunct(&mut *self, Tok.TK_SEMI, chunkPool, embedPool, idents)
-    return .Ok(try self.typed.addStmtExprNode(StmtExprNode {
-      .kind = StmtExprNodeKind.Expr,
-      .exprId = eId,
-      .expr2Id = NO_EXPR,
-      .expr3Id = NO_EXPR,
-      .bodyNode = ~0u32,
-      .auxNode = ~0u32,
-      .childrenStart = 0,
-      .childrenLen = 0,
-      .localDeclId = NO_DECL,
-      .localTy = TypeId.invalid(),
-      .localInitId = NO_INIT,
-      .span = startSp,
-    }))
-  }
-
-  fn parseStmtExprDecl(
-    self: &mut Self,
-    session: &mut DeclSession,
-    chunkPool: &ChunkPool,
-    embedPool: &EmbedPool,
-    idents: &IdentTable
-  ) -> Result<u32, AllocError> {
-    const specs = try Parser.parseDeclSpecs(&mut *self, false, &mut *session, chunkPool, embedPool, idents)
-    if (try Parser.peekPunct(&mut *self, Tok.TK_SEMI, chunkPool, embedPool, idents)) {
-      try Parser.discardToken(&mut *self, chunkPool, embedPool, idents)
-      return .Ok(try self.typed.addStmtExprNode(StmtExprNode {
-        .kind = StmtExprNodeKind.Null,
-        .exprId = NO_EXPR,
-        .expr2Id = NO_EXPR,
-        .expr3Id = NO_EXPR,
-        .bodyNode = ~0u32,
-        .auxNode = ~0u32,
-        .childrenStart = 0,
-        .childrenLen = 0,
-        .localDeclId = NO_DECL,
-        .localTy = TypeId.invalid(),
-        .localInitId = NO_INIT,
-        .span = specs.span,
-      }))
-    }
-    const isTypedef = (specs.storageClass & SC_TYPEDEF) != 0
-    const isAuto = (specs.storageClass & SC_AUTO) != 0
-    const isAutoInf = (self.mode.isC23() || (specs.storageClass & SC_AUTO_TYPE) != 0) && isAuto && !specs.hasExplicitType
-    var nodes = Vec<u32>.new(self.alloc)
-    while (true) {
-      const decl = try Parser.parseDeclarator(&mut *self, specs.ty, false, &mut *session, chunkPool, embedPool, idents)
-      var finalTy = try Parser.reshaped(&mut *self, decl.ty, &decl.attrs, decl.nameSpan, &mut *session)
-      var initId = NO_INIT
-      if (try Parser.consumePunct(&mut *self, Tok.TK_EQ, chunkPool, embedPool, idents)) {
-        if (isAutoInf) {
-          const eId = try Parser.parseAssignExpr(&mut *self, &mut *session, chunkPool, embedPool, idents)
-          const ex = self.typed.getExpr(eId)
-          if (ex.kind != ExprKind.Error) {
-            const decTy = try session.types.decay(ex.ty)
-            finalTy = session.types.lvalueConvert(decTy)
-            const checked = try Parser.checkScalarInitExpr(&mut *self, finalTy, eId, false, false, &mut *session, idents)
-            initId = try self.typed.addInit(checked)
-          }
-        } else {
-          initId = try Parser.parseInitializer(&mut *self, finalTy, false, false, &mut *session, chunkPool, embedPool, idents)
-          finalTy = self.typed.getInit(initId).ty
-        }
-      }
-      const localAlign = specs.objectAlign(&decl)
-      if (isTypedef) {
-        finalTy = try specs.typedefType(&decl, finalTy, &mut session.types)
-      }
-      if (decl.name != Ident.NONE) {
-        const nodeIdx = @cast<u32>(self.typed.stmtExprNodes.len())
-        const localTagId = (0x80000000 | nodeIdx)
-        const dKind = ((isTypedef) ? (DeclKind.Typedef) : (DeclKind.Object))
-        const dig = Scope.computeDeclDigest(dKind, Linkage.None, typeDigest(&session.types, finalTy), false, initId != NO_INIT, 0)
-        _ = try ScopeTable.declareOrdinary(
-          &mut self.scope,
-          decl.name,
-          dKind,
-          Linkage.None,
-          finalTy.index,
-          localTagId,
-          dig,
-          decl.nameSpan.toLoc(),
-          false,
-          initId != NO_INIT
-        )
-        if (!isTypedef) {
-          ScopeTable.setAlignment(&mut self.scope, decl.name, localAlign)
-          // `exprId` holds the `__attribute__((cleanup(f)))` call, run when the block ends.
-          const cleanupAttr = (decl.attrs.cleanup != 0) ? decl.attrs.cleanup : specs.attrs.cleanup
-          var cleanupCall = NO_EXPR
-          if (cleanupAttr != 0) {
-            cleanupCall = try Parser.makeCleanupCall(&mut *self, cleanupAttr - 1, decl.name, decl.nameSpan, &mut *session)
-          }
-          const nId = try self.typed.addStmtExprNode(StmtExprNode {
-            .kind = StmtExprNodeKind.LocalDecl,
-            .exprId = cleanupCall,
-            .expr2Id = NO_EXPR,
-            .expr3Id = NO_EXPR,
-            .bodyNode = ~0u32,
-            .auxNode = ~0u32,
-            .childrenStart = 0,
-            .childrenLen = 0,
-            .localDeclId = localTagId,
-            .localTy = finalTy,
-            .localAlign = localAlign,
-            .localInitId = initId,
-            .span = decl.nameSpan,
-          })
-          try nodes.push(nId)
-        }
-      }
-      if (!(try Parser.consumePunct(&mut *self, Tok.TK_COMMA, chunkPool, embedPool, idents))) {
-        break
-      }
-    }
-    try Parser.requirePunct(&mut *self, Tok.TK_SEMI, chunkPool, embedPool, idents)
-    const nSlice = nodes.asSlice()
-    if (nSlice.len == 0usize) {
-      return .Ok(try self.typed.addStmtExprNode(StmtExprNode {
-        .kind = StmtExprNodeKind.Null,
-        .exprId = NO_EXPR,
-        .expr2Id = NO_EXPR,
-        .expr3Id = NO_EXPR,
-        .bodyNode = ~0u32,
-        .auxNode = ~0u32,
-        .childrenStart = 0,
-        .childrenLen = 0,
-        .localDeclId = NO_DECL,
-        .localTy = TypeId.invalid(),
-        .localInitId = NO_INIT,
-        .span = specs.span,
-      }))
-    }
-    if (nSlice.len == 1usize) {
-      return .Ok(nSlice[0])
-    }
-    const cStart = @cast<u32>(self.typed.stmtExprChildren.len())
-    var k = 0usize
-    while (k < nSlice.len) {
-      try self.typed.stmtExprChildren.push(nSlice[k])
-      k = k + 1usize
-    }
-    return .Ok(try self.typed.addStmtExprNode(StmtExprNode {
-      .kind = StmtExprNodeKind.Block,
-      .exprId = NO_EXPR,
-      .expr2Id = NO_EXPR,
-      .expr3Id = NO_EXPR,
-      .bodyNode = ~0u32,
-      .auxNode = ~0u32,
-      .childrenStart = cStart,
-      .childrenLen = @cast<u32>(nSlice.len),
-      .localDeclId = NO_DECL,
-      .localTy = TypeId.invalid(),
-      .localInitId = NO_INIT,
-      .span = specs.span,
-    }))
-  }
-
-  fn parseStmtExprBlock(
-    self: &mut Self,
-    session: &mut DeclSession,
-    chunkPool: &ChunkPool,
-    embedPool: &EmbedPool,
-    idents: &IdentTable
-  ) -> Result<u32, AllocError> {
-    const lb = try Parser.expectPunct(&mut *self, Tok.TK_LBRACE, chunkPool, embedPool, idents)
-    try ScopeTable.pushScope(&mut self.scope, ScopeKind.Block)
-    var items = Vec<u32>.new(self.alloc)
-    while (true) {
-      const t = try Parser.peek(&mut *self, chunkPool, embedPool, idents)
-      if (t.kind == CTokenKind.Eof || isPunct(t, Tok.TK_RBRACE)) {
-        break
-      }
-      const cpItem = TokenStream.position(&self.stream)
-      const itemId = try Parser.parseStmtExprItem(&mut *self, &mut *session, chunkPool, embedPool, idents)
-      try items.push(itemId)
-      if (StreamPosition.samePosition(cpItem, TokenStream.position(&self.stream))) {
-        try Parser.discardToken(&mut *self, chunkPool, embedPool, idents)
-      }
-    }
-    const rb = try Parser.expectPunct(&mut *self, Tok.TK_RBRACE, chunkPool, embedPool, idents)
-    ScopeTable.popScope(&mut self.scope)
-    const cStart = @cast<u32>(self.typed.stmtExprChildren.len())
-    const itSlice = items.asSlice()
-    var k = 0usize
-    while (k < itSlice.len) {
-      try self.typed.stmtExprChildren.push(itSlice[k])
-      k = k + 1usize
-    }
-    return .Ok(try self.typed.addStmtExprNode(StmtExprNode {
-      .kind = StmtExprNodeKind.Block,
-      .exprId = NO_EXPR,
-      .expr2Id = NO_EXPR,
-      .expr3Id = NO_EXPR,
-      .bodyNode = ~0u32,
-      .auxNode = ~0u32,
-      .childrenStart = cStart,
-      .childrenLen = @cast<u32>(itSlice.len),
-      .localDeclId = NO_DECL,
-      .localTy = TypeId.invalid(),
-      .localInitId = NO_INIT,
-      .span = Span.merge(Span.fromToken(lb), Span.fromToken(rb)),
-    }))
-  }
-
   /// Parses a GNU statement expression `({ ... })` after `(` has been consumed (`EXT-1`).
   fn parseStmtExpr(
     self: &mut Self,
@@ -3812,27 +3389,27 @@ impl Parser {
     embedPool: &EmbedPool,
     idents: &IdentTable
   ) -> Result<u32, AllocError> {
-    const blockNodeId = try Parser.parseStmtExprBlock(&mut *self, &mut *session, chunkPool, embedPool, idents)
+    const outerInit = self.initDepth
+    self.initDepth = 0
+    const parseBlock = self.parseBlock
+    const block = try parseBlock(&mut *self, &mut *session, chunkPool, embedPool, idents)
+    self.initDepth = outerInit
     const rp = try Parser.expectPunct(&mut *self, Tok.TK_RPAREN, chunkPool, embedPool, idents)
-    const fullSp = Span.merge(Span.fromToken(lp), Span.fromToken(rp))
-    const blk = self.typed.getStmtExprNode(blockNodeId)
-    var resTy = session.types.voidType()
-    var resExpr = NO_EXPR
-    if (blk.childrenLen > 0) {
-      const lastIdx = @cast<usize>(blk.childrenStart + blk.childrenLen - 1)
-      const lastNodeId = self.typed.stmtExprChildren.asSlice()[lastIdx]
-      const lastNode = self.typed.getStmtExprNode(lastNodeId)
-      if (lastNode.kind == StmtExprNodeKind.Expr && lastNode.exprId != NO_EXPR) {
-        resExpr = lastNode.exprId
-        const lastEx = self.typed.getExpr(resExpr)
-        const decTy = try session.types.decay(lastEx.ty)
-        resTy = session.types.lvalueConvert(decTy)
-      }
+    const span = Span.merge(Span.fromToken(lp), Span.fromToken(rp))
+    if (block == NO_STMT) {
+      return self.typed.addExpr(TT.makeExpr(ExprKind.Error, session.types.intType(), span))
     }
-    var ex = TT.makeExpr(ExprKind.StmtExpr, resTy, fullSp)
-    ex.lhs = blockNodeId
-    ex.rhs = resExpr
-    return .Ok(try self.typed.addExpr(ex))
+    const last = yieldingStmt(self.body.stmts.asSlice(), self.body.stmtChildren.asSlice(), block)
+    const result = last == NO_STMT ? NO_EXPR : self.body.stmts.asSlice()[@cast<usize>(last)].exprId
+    var ty = session.types.voidType()
+    if (result != NO_EXPR) {
+      const decayed = try session.types.decay(self.typed.getExpr(result).ty)
+      ty = session.types.lvalueConvert(decayed)
+    }
+    var ex = TT.makeExpr(ExprKind.StmtExpr, ty, span)
+    ex.lhs = block
+    ex.rhs = result
+    return self.typed.addExpr(ex)
   }
 
   /// Helper parsing comma-separated argument expressions inside `builtin(...)` (after `(`).
@@ -6610,9 +6187,12 @@ impl Parser {
           } else if (szEx.kind != ExprKind.Error) {
             // Runtime-sized VLA (`TY-17`): forbidden at file scope!
             ak = ArrayKind.Variable
+            aLen = inProto ? VLA_PARAM_DIM | @cast<u64>(dimStartLoc.tokenIndex) : @cast<u64>(szId) + 1
             isRuntimeVlaDim = true
             try vlaDimExprs.push(szId)
-            if (ScopeTable.isFileScope(&self.scope)) {
+            if (!session.types.isInteger(szEx.ty)) {
+              try Parser.emitDiag(&mut *self, DiagCode.ArraySizeInvalid, szEx.span)
+            } else if (ScopeTable.isFileScope(&self.scope)) {
               const fullArrSpan = Span.merge(nameSpan, Span.fromToken(try Parser.peek(&mut *self, chunkPool, embedPool, idents)))
               try Parser.emitDiag(&mut *self, DiagCode.FileScopeVariablyModified, fullArrSpan)
             }
@@ -6873,6 +6453,17 @@ impl Parser {
       var inParamNames = replace<Vec<u32>>(&mut inner.paramNames, Vec<u32>.new(self.alloc))
       var inParamTypes = replace<Vec<TypeId>>(&mut inner.paramTypes, Vec<TypeId>.new(self.alloc))
       var inParamVlaRanges = replace<Vec<BodyRange>>(&mut inner.paramVlaRanges, Vec<BodyRange>.new(self.alloc))
+      // `(f)(int x) { ... }`: the parentheses only surround the name, so the parameters are outside.
+      if (hasFuncDecl && !inner.hasFuncDecl && inner.ty.equals(curTy)) {
+        inParamNames = outermostParamNames
+        inParamTypes = outermostParamTypes
+        inParamVlaRanges = outermostParamVlaRanges
+      }
+      // The inner declarator's dimensions come first: `(*a[n])[m]` has `n` of the rest.
+      var allDimExprs = replace<Vec<u32>>(&mut inner.vlaDimExprs, Vec<u32>.new(self.alloc))
+      for (var i = 0usize; i < vlaDimExprs.len(); i++) { try allDimExprs.push(vlaDimExprs.asSlice()[i]) }
+      var allDimRanges = replace<Vec<BodyRange>>(&mut inner.vlaDimRanges, Vec<BodyRange>.new(self.alloc))
+      for (var i = 0usize; i < vlaDimRanges.len(); i++) { try allDimRanges.push(vlaDimRanges.asSlice()[i]) }
       var inAttrs = replace<AttrSet>(&mut inner.attrs, AttrSet.make(self.alloc))
       try inAttrs.absorb(&groupAttrs)
       try inAttrs.absorb(&innerRes.attrs)
@@ -6882,8 +6473,8 @@ impl Parser {
         .ty = inner.ty,
         .paramNames = inParamNames,
         .paramTypes = inParamTypes,
-        .vlaDimExprs = vlaDimExprs,
-        .vlaDimRanges = vlaDimRanges,
+        .vlaDimExprs = allDimExprs,
+        .vlaDimRanges = allDimRanges,
         .paramVlaRanges = inParamVlaRanges,
         .isKrDef = inner.isKrDef,
         .hasKrIdentParams = inner.hasKrIdentParams || fnKrIdent,
@@ -8528,6 +8119,27 @@ fn remapChunkIdx(id: u32, origBase: u32, origEnd: u32, newBase: u32, sentinel: u
   return id
 }
 
+// A statement expression outside a function has no statements to belong to.
+fn rejectBlock(
+  parser: &mut Parser,
+  session: &mut DeclSession,
+  chunkPool: &ChunkPool,
+  embedPool: &EmbedPool,
+  idents: &IdentTable
+) -> Result<u32, AllocError> {
+  const open = try Parser.next(&mut *parser, chunkPool, embedPool, idents)
+  try Parser.emitDiag(&mut *parser, DiagCode.UnexpectedToken, Span.fromToken(open))
+  var depth = 1usize
+  while (depth > 0) {
+    const tok = try Parser.peek(&mut *parser, chunkPool, embedPool, idents)
+    if (tok.kind == CTokenKind.Eof) { break }
+    if (isPunct(tok, Tok.TK_LBRACE)) { depth = depth + 1 }
+    if (isPunct(tok, Tok.TK_RBRACE)) { depth = depth - 1 }
+    try Parser.discardToken(&mut *parser, chunkPool, embedPool, idents)
+  }
+  return .Ok(NO_STMT)
+}
+
 /// Parses and checks one preprocessed translation unit (`unitChunks`) using `session` (live §4.3
 /// `DeclCache` + shared `TypeArena`).
 pub fn parseTranslationUnit(
@@ -8549,6 +8161,8 @@ pub fn parseTranslationUnit(
     .stream = stream,
     .typed = TypedUnit.make(a),
     .scope = scope,
+    .body = BodyState.make(a),
+    .parseBlock = &rejectBlock,
     .pragmaState = PragmaState.make(a),
     .diags = Vec<ParserDiag>.new(a),
     .errorCount = 0,
