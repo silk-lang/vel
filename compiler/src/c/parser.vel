@@ -11,11 +11,11 @@
 //! and incremental `--replay` steps without re-parsing, while mid-declaration chunks cleanly
 //! bypass caching.
 import semantic.field_index as FieldIndex
-import std.num { clz64, ctz64, f64FromBits, popcount64 }
+import std.num { clz64, ctz64, popcount64 }
 import c.attr as Attr { AttrDiag, AttrDiagKind, AttrSet }
 import c.charset { CharPrefix }
 import c.const_eval as CE { ConstEvalOutcome }
-import c.const_val as CV { ConstAddress, ConstVal, RoundMode }
+import c.const_val as CV { ConstAddress, ConstVal }
 import c.decl_cache as DC {
   CacheLookupResult,
   CachedBodyRange,
@@ -39,6 +39,7 @@ import c.loc as Loc { Loc as SourceLoc }
 import c.macro_table { ChunkPool, PpToken }
 import c.pragma_state { PragmaDiagKind, PragmaPlacement, PragmaState, StdcDecRoundMode, StdcSwitch, Visibility }
 import c.predefs { PpFeatureFlags }
+import c.real { Real, RoundMode }
 import c.scope as Scope {
   BodyScope,
   DeclKind,
@@ -3989,7 +3990,7 @@ impl Parser {
       const ty = isF ? session.types.floatType() : (isL ? session.types.longDoubleType() : session.types.doubleType())
       var ex = TT.makeExpr(ExprKind.FloatLit, ty, Span.merge(sp, Span.fromToken(rp)))
       ex.isConstExpr = true
-      ex.constValIdx = try session.addConstVal(ConstVal.fromFloat(f64FromBits(0x7ff0000000000000u64), isF, ty))
+      ex.constValIdx = try session.addConstVal(ConstVal.fromFloat(Real.infinity(false), ty))
       return .Ok(.Some(try self.typed.addExpr(ex)))
     }
     if (sameBytes(idBytes, "__builtin_nanf") || sameBytes(idBytes, "__builtin_nan") || sameBytes(idBytes, "__builtin_nanl")) {
@@ -4001,7 +4002,7 @@ impl Parser {
       const ty = isF ? session.types.floatType() : (isL ? session.types.longDoubleType() : session.types.doubleType())
       var ex = TT.makeExpr(ExprKind.FloatLit, ty, Span.merge(sp, Span.fromToken(rp)))
       ex.isConstExpr = true
-      ex.constValIdx = try session.addConstVal(ConstVal.fromFloat(f64FromBits(0x7ff8000000000000u64), isF, ty))
+      ex.constValIdx = try session.addConstVal(ConstVal.fromFloat(Real.nan(true), ty))
       return .Ok(.Some(try self.typed.addExpr(ex)))
     }
 
@@ -4262,7 +4263,10 @@ impl Parser {
     } else if (sameBytes(idBytes, "__builtin_fmaf")) {
       bKind = BuiltinKind.Fma
       retTy = session.types.floatType()
-    } else if (sameBytes(idBytes, "__builtin_nans") || sameBytes(idBytes, "__builtin_nansl")) {
+    } else if (sameBytes(idBytes, "__builtin_nansl")) {
+      bKind = BuiltinKind.NanS
+      retTy = session.types.longDoubleType()
+    } else if (sameBytes(idBytes, "__builtin_nans")) {
       bKind = BuiltinKind.NanS
       retTy = session.types.doubleType()
     } else if (sameBytes(idBytes, "__builtin_nansf")) {
@@ -4449,17 +4453,9 @@ impl Parser {
 
     // Constant-fold signaling NaN & decimal NaN/Inf builtins (`AN-D`, `AN-F`).
     if (bKind == BuiltinKind.NanS) {
-      const isF32 = session.types.node(retTy).scalar == ScalarKind.Float
-      // IEEE 754 signaling NaN: exponent all 1s, quiet bit 0, non-zero payload (`0x7ff0000000000001`).
-      const snan = f64FromBits(0x7ff0000000000001u64)
       var ex = TT.makeExpr(ExprKind.FloatLit, retTy, fullSp)
       ex.isConstExpr = true
-      ex.constValIdx = try session.addConstVal(ConstVal.Float {
-        .value = snan,
-        .bits = 0x7ff0000000000001u64,
-        .isFloat32 = isF32,
-        .ty = retTy,
-      })
+      ex.constValIdx = try session.addConstVal(ConstVal.fromFloat(Real.nan(false), retTy))
       return .Ok(.Some(try self.typed.addExpr(ex)))
     }
     if (bKind == BuiltinKind.DecNan || bKind == BuiltinKind.DecNanS || bKind == BuiltinKind.DecInf) {
@@ -4485,6 +4481,39 @@ impl Parser {
     }
 
     const callId = try Parser.makeBuiltinCallExpr(&mut *self, bKind, retTy, &args, fullSp)
+    if (bKind == BuiltinKind.Complex) {
+      if (args.len() != 2usize) {
+        try Parser.emitDiag(&mut *self, DiagCode.ArgumentCountMismatch, fullSp)
+        return .Ok(.Some(try self.typed.addExpr(TT.makeExpr(ExprKind.Error, retTy, fullSp))))
+      }
+      const re = self.typed.getExpr(args.asSlice()[0])
+      const im = self.typed.getExpr(args.asSlice()[1])
+      const partTy = session.types.lvalueConvert(re.ty)
+      if (re.kind == ExprKind.Error || im.kind == ExprKind.Error) {
+        return .Ok(.Some(try self.typed.addExpr(TT.makeExpr(ExprKind.Error, retTy, fullSp))))
+      }
+      const otherTy = session.types.lvalueConvert(im.ty)
+      if (!session.types.isBinaryRealFloating(partTy)) {
+        try Parser.emitTypeDiag(&mut *self, DiagCode.IncompatibleArithmeticOperands, re.span, "not a floating type:", try session.types.decay(partTy), "", TypeId.invalid(), &mut *session, idents)
+        return .Ok(.Some(try self.typed.addExpr(TT.makeExpr(ExprKind.Error, retTy, fullSp))))
+      }
+      if (!session.types.isCompatible(partTy, otherTy, &self.target, self.mode)) {
+        try Parser.emitTypeDiag(&mut *self, DiagCode.IncompatibleArithmeticOperands, im.span, "combining", partTy, "with", try session.types.decay(otherTy), &mut *session, idents)
+        return .Ok(.Some(try self.typed.addExpr(TT.makeExpr(ExprKind.Error, retTy, fullSp))))
+      }
+      // `CMPLX` of constants is a constant (C11 7.3.9.3p3).
+      if (re.isConstExpr && im.isConstExpr && re.constValIdx != NO_CONST && im.constValIdx != NO_CONST) {
+        const reVal = session.getConstVal(re.constValIdx)
+        const imVal = session.getConstVal(im.constValIdx)
+        if (Type.isVariant(reVal, .Float) && Type.isVariant(imVal, .Float)) {
+          const folded = ConstVal.fromComplex((&Type.payload(reVal, .Float)).value, (&Type.payload(imVal, .Float)).value, retTy)
+          var ex = self.typed.getExpr(callId)
+          ex.isConstExpr = true
+          ex.constValIdx = try session.addConstVal(folded)
+          return .Ok(.Some(try self.typed.addExpr(ex)))
+        }
+      }
+    }
     return .Ok(.Some(callId))
   }
 
@@ -4673,18 +4702,16 @@ impl Parser {
         }
         return .Ok(try self.typed.addExpr(ex))
       }
-      const isF32 = floatInfo.suffix == FloatSuffix.Float
-        || floatInfo.suffix == FloatSuffix.Binary32
-        || floatInfo.suffix == FloatSuffix.ImaginaryFloat
-      const val = CE.parseFloatSpelling(spBytes, floatInfo, Parser.currentRoundMode(&*self))
+      const format = session.types.realFormat(ty, &self.target)
+      const val = CE.parseFloatSpelling(spBytes, floatInfo, format, Parser.currentRoundMode(&*self))
       var ex = TT.makeExpr(ExprKind.FloatLit, ty, fSpan)
       ex.isConstExpr = true
       ex.fpContract = activeFpContract(&self.pragmaState, &session.features)
       ex.fenvAccess = activeFenvAccess(&self.pragmaState, &session.features)
       if (isImaginarySuffix(floatInfo.suffix)) {
-        ex.constValIdx = try session.addConstVal(ConstVal.fromImaginary(val, isF32, ty))
+        ex.constValIdx = try session.addConstVal(ConstVal.fromImaginary(val, ty))
       } else {
-        ex.constValIdx = try session.addConstVal(ConstVal.fromFloat(val, isF32, ty))
+        ex.constValIdx = try session.addConstVal(ConstVal.fromFloat(val, ty))
       }
       return .Ok(try self.typed.addExpr(ex))
     }

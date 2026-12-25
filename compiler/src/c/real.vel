@@ -1,0 +1,662 @@
+//! The values of C's binary floating constants. A `Real` holds the bits of an IEEE 754 binary128
+//! number, which every format of a C floating type can be converted to exactly, whatever the
+//! machine that compiles offers. Results are rounded to the format of the type.
+import c.int128 { U128 }
+import std.num { f64FromBits, f64ToBits }
+test import std.testing { expectEqual }
+
+/// Translation-time IEEE 754 rounding direction (`#pragma STDC FENV_ROUND`, `CE-2`, `PP-15`).
+pub enum RoundMode {
+  /// Round to nearest, ties to even (`FE_TONEAREST`).
+  Tonearest,
+  /// Round toward zero / truncate (`FE_TOWARDZERO`).
+  TowardZero,
+  /// Round toward +infinity (`FE_UPWARD`).
+  Upward,
+  /// Round toward -infinity (`FE_DOWNWARD`).
+  Downward,
+  /// Round to nearest, ties away from zero (`FE_TONEARESTFROMZERO`).
+  TonearestFromZero,
+  /// Dynamic execution-time rounding (`FE_DYNAMIC`; defaults to `FE_TONEAREST` for constant folding).
+  Dynamic,
+}
+
+/// Binary floating-point operations supported by constant evaluation (`CE-2`).
+pub enum FloatBinOp {
+  Add,
+  Sub,
+  Mul,
+  Div,
+}
+
+/// How a floating type stores its values.
+pub enum RealFormat {
+  Binary16,
+  Binary32,
+  Binary64,
+  /// The 80 bits of the x87, whose leading bit is stored.
+  Extended80,
+  Binary128,
+}
+
+/// A floating value: the bits of a binary128 number.
+pub struct Real {
+  pub high: u64,
+  pub low: u64,
+}
+
+enum RealKind { Zero, Finite, Infinite, NaN }
+
+// A finite value is `significand * 2^exponent`, with the leading bit of `significand` at bit 112.
+struct Parts {
+  kind: RealKind,
+  isNegative: bool,
+  significand: U128,
+  exponent: i32,
+}
+
+/// No point halfway between two binary128 values has more significant digits than this, so further
+/// digits of a constant decide its value only by not all being zero.
+pub const MAX_DECIMAL_DIGITS: usize = 11600
+
+/// Room for what [`Real.writeDecimal`] writes.
+pub const MAX_DECIMAL_TEXT: usize = 11600
+
+const SIGN: u64 = 0x8000000000000000u64
+const FRACTION: u64 = 0x0000ffffffffffffu64
+const ONE: u64 = 0x3fff000000000000
+const INFINITE: u64 = 0x7fff000000000000u64
+const QUIET: u64 = 0x0000800000000000u64
+
+fn precision(format: RealFormat) -> i32 {
+  return match format {
+    RealFormat.Binary16 => 11,
+    RealFormat.Binary32 => 24,
+    RealFormat.Binary64 => 53,
+    RealFormat.Extended80 => 64,
+    RealFormat.Binary128 => 113,
+  }
+}
+
+// The exponent of the greatest power of two. The least one of a normal number is one minus it.
+fn maxExponent(format: RealFormat) -> i32 {
+  return match format {
+    RealFormat.Binary16 => 15,
+    RealFormat.Binary32 => 127,
+    RealFormat.Binary64 => 1023,
+    RealFormat.Extended80 | RealFormat.Binary128 => 16383,
+  }
+}
+
+// The value `significand * 2^exponent`, which binary128 can represent.
+fn exact(isNegative: bool, significand: U128, exponent: i32) -> Real {
+  const sign = isNegative ? SIGN : 0u64
+  if (significand.isZero()) { return Real { .high = sign, .low = 0 } }
+  const length = @cast<i32>(significand.bitLength())
+  const top = exponent + length - 1
+  if (top < -16382) {
+    const bits = significand.shl(@cast<u32>(exponent + 16494))
+    return Real { .high = sign | bits.hi, .low = bits.lo }
+  }
+  const bits = length > 113 ? significand.shr(@cast<u32>(length - 113)) : significand.shl(@cast<u32>(113 - length))
+  return Real {
+    .high = sign | (@cast<u64>(top + 16383) << 48) | (bits.hi & FRACTION), .low = bits.lo
+  }
+}
+
+/// Rounds `significand * 2^exponent` to `format`. `isMore` says that the exact value is a little
+/// further from zero, by less than the lowest bit of `significand`.
+pub fn rounded(
+  isNegative: bool,
+  significand: U128,
+  exponent: i32,
+  isMore: bool,
+  format: RealFormat,
+  mode: RoundMode,
+) -> Real {
+  if (significand.isZero() && !isMore) { return Real.zero(isNegative) }
+  const bits = precision(format)
+  const greatest = maxExponent(format)
+  const least = 2 - greatest - bits
+  var lowest = exponent + @cast<i32>(significand.bitLength()) - bits
+  if (lowest < least) { lowest = least }
+  const drop = lowest - exponent
+  var kept = significand
+  var isHalf = false
+  var isRest = isMore
+  if (drop <= 0) {
+    kept = significand.shl(@cast<u32>(-drop))
+  } else {
+    const at = @cast<u32>(drop - 1)
+    kept = significand.shr(@cast<u32>(drop))
+    isHalf = significand.getBit(at)
+    isRest = isMore || !significand.maskWidth(at).isZero()
+  }
+  const isUp = match mode {
+    RoundMode.Tonearest | RoundMode.Dynamic => isHalf && (isRest || kept.getBit(0)),
+    RoundMode.TonearestFromZero => isHalf,
+    RoundMode.TowardZero => false,
+    RoundMode.Upward => !isNegative && (isHalf || isRest),
+    RoundMode.Downward => isNegative && (isHalf || isRest),
+  }
+  if (isUp) { kept = kept.add(U128.one()) }
+  if (lowest + @cast<i32>(kept.bitLength()) - 1 > greatest) {
+    const isCut = match mode {
+      RoundMode.TowardZero => true,
+      RoundMode.Upward => isNegative,
+      RoundMode.Downward => !isNegative,
+      _ => false,
+    }
+    if (!isCut) { return Real.infinity(isNegative) }
+    return exact(isNegative, U128.max().maskWidth(@cast<u32>(bits)), greatest - bits + 1)
+  }
+  return exact(isNegative, kept, lowest)
+}
+
+// Enough for 5^16570, the divisor of the least constant with the most digits, and for as many digits.
+const BIG_WORDS: usize = 1216
+
+// A large natural number, in words from the lowest one. The highest word is not zero.
+struct Big {
+  words: [BIG_WORDS]u32,
+  len: usize,
+}
+
+impl Big {
+  fn zero() -> Big { return Big { .words = {}, .len = 0 } }
+
+  fn trim(self: &mut Self) {
+    while (self.len > 0 && self.words[self.len - 1] == 0) { self.len = self.len - 1 }
+  }
+
+  fn bitLength(self: &Self) -> usize {
+    if (self.len == 0) { return 0 }
+    return self.len * 32 - 32 + @cast<usize>(U128.fromU64(@cast<u64>(self.words[self.len - 1])).bitLength())
+  }
+
+  fn multiplyAdd(self: &mut Self, factor: u32, addend: u32) {
+    var carry = @cast<u64>(addend)
+    for (var i = 0usize; i < self.len; i++) {
+      carry = carry + @cast<u64>(self.words[i]) * @cast<u64>(factor)
+      self.words[i] = @cast<u32>(carry & 0xffffffff)
+      carry = carry >> 32
+    }
+    if (carry != 0) {
+      self.words[self.len] = @cast<u32>(carry)
+      self.len = self.len + 1
+    }
+  }
+
+  // Divides by ten and returns the remainder.
+  fn divideBy10(self: &mut Self) -> u32 {
+    var rest = 0u64
+    for (var i = self.len; i > 0; i--) {
+      const at = (rest << 32) | @cast<u64>(self.words[i - 1])
+      self.words[i - 1] = @cast<u32>(at / 10)
+      rest = at % 10
+    }
+    self.trim()
+    return @cast<u32>(rest)
+  }
+
+  fn shiftLeft(self: &mut Self, count: usize) {
+    if (self.len == 0 || count == 0) { return }
+    const words = count / 32
+    const bits = @cast<u32>(count % 32)
+    const len = self.len
+    self.words[len + words] = 0
+    for (var i = len; i > 0; i--) {
+      const at = @cast<u64>(self.words[i - 1]) << bits
+      if (bits != 0) { self.words[i + words] = self.words[i + words] | @cast<u32>(at >> 32) }
+      self.words[i - 1 + words] = @cast<u32>(at & 0xffffffff)
+    }
+    for (var i = 0usize; i < words; i++) { self.words[i] = 0 }
+    self.len = len + words + 1
+    self.trim()
+  }
+
+  fn compare(self: &Self, other: &Big) -> i32 {
+    if (self.len != other.len) { return self.len < other.len ? -1 : 1 }
+    for (var i = self.len; i > 0; i--) {
+      if (self.words[i - 1] != other.words[i - 1]) { return self.words[i - 1] < other.words[i - 1] ? -1 : 1 }
+    }
+    return 0
+  }
+
+  // Subtracts a number that is not greater.
+  fn subtract(self: &mut Self, other: &Big) {
+    var borrow = 0u64
+    for (var i = 0usize; i < self.len; i++) {
+      const taken = borrow + (i < other.len ? @cast<u64>(other.words[i]) : 0u64)
+      const at = @cast<u64>(self.words[i])
+      borrow = at < taken ? 1u64 : 0u64
+      self.words[i] = @cast<u32>((at + (borrow << 32) - taken) & 0xffffffff)
+    }
+    self.trim()
+  }
+}
+
+fn add(a: Real, b: Real, format: RealFormat, mode: RoundMode) -> Real
+fn multiply(a: Parts, b: Parts, format: RealFormat, mode: RoundMode) -> Real
+fn divide(a: Parts, b: Parts, format: RealFormat, mode: RoundMode) -> Real
+
+impl Real {
+  pub fn zero(isNegative: bool) -> Real { return Real { .high = isNegative ? SIGN : 0u64, .low = 0 } }
+
+  pub fn infinity(isNegative: bool) -> Real {
+    return Real { .high = isNegative ? SIGN | INFINITE : INFINITE, .low = 0 }
+  }
+
+  pub fn nan(isQuiet: bool) -> Real { return Real { .high = INFINITE | (isQuiet ? QUIET : QUIET >> 1), .low = 0 } }
+
+  fn parts(self: &Self) -> Parts {
+    const field = @cast<i32>((self.high >> 48) & 0x7fff)
+    const fraction = U128.fromParts(self.high & FRACTION, self.low)
+    var parts = Parts {
+      .kind = RealKind.Finite,
+      .isNegative = (self.high & SIGN) != 0,
+      .significand = fraction,
+      .exponent = -16494,
+    }
+    if (field == 0x7fff) {
+      parts.kind = fraction.isZero() ? RealKind.Infinite : RealKind.NaN
+    } else if (field != 0) {
+      parts.significand = U128.fromParts(fraction.hi | (FRACTION + 1), fraction.lo)
+      parts.exponent = field - 16383 - 112
+    } else if (fraction.isZero()) {
+      parts.kind = RealKind.Zero
+    } else {
+      const shift = 113 - fraction.bitLength()
+      parts.significand = fraction.shl(shift)
+      parts.exponent = -16494 - @cast<i32>(shift)
+    }
+    return parts
+  }
+
+  pub fn isNaN(self: &Self) -> bool { return self.parts().kind == RealKind.NaN }
+
+  pub fn isFinite(self: &Self) -> bool { return (self.high & INFINITE) != INFINITE }
+
+  pub fn isZero(self: &Self) -> bool { return (self.high & ~SIGN) == 0 && self.low == 0 }
+
+  pub fn negate(self: &Self) -> Real { return Real { .high = self.high ^ SIGN, .low = self.low } }
+
+  /// Whether both have the same bits, which tells zeros apart.
+  pub fn isSame(self: &Self, other: Real) -> bool { return self.high == other.high && self.low == other.low }
+
+  /// Rounds the value to one that `format` has.
+  pub fn round(self: &Self, format: RealFormat, mode: RoundMode) -> Real {
+    const at = self.parts()
+    if (at.kind != RealKind.Finite) { return *self }
+    return rounded(at.isNegative, at.significand, at.exponent, false, format, mode)
+  }
+
+  /// The bits with which `format` stores the value.
+  pub fn encode(self: &Self, format: RealFormat) -> U128 {
+    const near = self.round(format, RoundMode.Tonearest)
+    if (format == RealFormat.Binary128) { return U128.fromParts(near.high, near.low) }
+    const at = near.parts()
+    const fractionBits = @cast<u32>(precision(format) - 1)
+    const greatest = maxExponent(format)
+    var field = 0u64
+    var fraction = U128.zero()
+    match at.kind {
+      RealKind.Zero => {},
+      RealKind.Infinite | RealKind.NaN => {
+        field = @cast<u64>(2 * greatest + 1)
+        fraction = at.significand.shr(112 - fractionBits)
+        if (at.kind == RealKind.NaN && fraction.isZero()) { fraction = U128.one() }
+      },
+      RealKind.Finite => {
+        const top = at.exponent + 112
+        var drop = 112 - fractionBits
+        if (top > -greatest) {
+          field = @cast<u64>(top + greatest)
+        } else {
+          drop = drop + @cast<u32>(1 - greatest - top)
+        }
+        fraction = at.significand.shr(drop).maskWidth(fractionBits)
+      },
+    }
+    const sign: u32 = match format {
+      RealFormat.Binary16 => 15,
+      RealFormat.Binary32 => 31,
+      RealFormat.Binary64 => 63,
+      _ => 79,
+    }
+    if (format == RealFormat.Extended80) {
+      return U128.fromParts(field | (at.isNegative ? 0x8000u64 : 0u64), fraction.lo | (field != 0 ? SIGN : 0u64))
+    }
+    return U128.fromU64(fraction.lo | (field << fractionBits) | (at.isNegative ? 1u64 << sign : 0u64))
+  }
+
+  pub fn fromF64(value: f64) -> Real {
+    const bits = f64ToBits(value)
+    const isNegative = (bits >> 63) != 0
+    const field = @cast<i32>((bits >> 52) & 0x7ff)
+    const fraction = bits & 0x000fffffffffffffu64
+    if (field == 0x7ff) {
+      const sign = isNegative ? SIGN : 0u64
+      return Real { .high = sign | INFINITE | (fraction >> 4), .low = fraction << 60 }
+    }
+    if (field == 0) { return exact(isNegative, U128.fromU64(fraction), -1074) }
+    return exact(isNegative, U128.fromU64(fraction | (1u64 << 52)), field - 1075)
+  }
+
+  pub fn toF64(self: &Self) -> f64 { return f64FromBits(self.encode(RealFormat.Binary64).lo) }
+
+  /// The integer part, without its sign. `.None` for infinities, NaNs and more than 128 bits.
+  pub fn integerPart(self: &Self) -> Option<U128> {
+    const at = self.parts()
+    if (at.kind == RealKind.Zero) { return .Some(U128.zero()) }
+    if (at.kind != RealKind.Finite || at.exponent > 15) { return .None }
+    if (at.exponent >= 0) { return .Some(at.significand.shl(@cast<u32>(at.exponent))) }
+    return .Some(at.significand.shr(@cast<u32>(-at.exponent)))
+  }
+
+  pub fn isNegative(self: &Self) -> bool { return (self.high & SIGN) != 0 }
+
+  /// Less than, equal to or greater than zero, as the first value is to the second one. `.None` if
+  /// one of them is a NaN.
+  pub fn compare(a: Real, b: Real) -> Option<i32> {
+    if (a.isNaN() || b.isNaN()) { return .None }
+    if (a.isZero() && b.isZero()) { return .Some(0) }
+    if (a.isNegative() != b.isNegative()) { return .Some(a.isNegative() ? -1 : 1) }
+    const order = U128.fromParts(a.high & ~SIGN, a.low).compare(U128.fromParts(b.high & ~SIGN, b.low))
+    return .Some(a.isNegative() ? -order : order)
+  }
+
+  /// `a op b`, rounded once.
+  pub fn compute(op: FloatBinOp, a: Real, b: Real, format: RealFormat, mode: RoundMode) -> Real {
+    if (a.isNaN() || b.isNaN()) { return Real.nan(true) }
+    return match op {
+      FloatBinOp.Add => add(a, b, format, mode),
+      FloatBinOp.Sub => add(a, b.negate(), format, mode),
+      FloatBinOp.Mul => multiply(a.parts(), b.parts(), format, mode),
+      FloatBinOp.Div => divide(a.parts(), b.parts(), format, mode),
+    }
+  }
+
+  /// `digits * 10^exponent` for the integer that the decimal digits in `digits` spell.
+  pub fn fromDecimal(digits: &[u8], exponent: i64, format: RealFormat, mode: RoundMode) -> Real {
+    if (digits.len == 0) { return Real.zero(false) }
+    // These round like every other value beyond the range of all formats.
+    const size = @cast<i64>(digits.len) + exponent
+    if (size > 4940) { return rounded(false, U128.one(), 20000, false, format, mode) }
+    if (size < -4970) { return rounded(false, U128.one(), -20000, false, format, mode) }
+    var value = Big.zero()
+    for (var i = 0usize; i < digits.len; i++) { value.multiplyAdd(10, @cast<u32>(digits[i] - '0')) }
+    if (value.len == 0) { return Real.zero(false) }
+    var divisor = Big.zero()
+    divisor.multiplyAdd(1, 1)
+    // 10^exponent is 5^exponent * 2^exponent.
+    var fives = exponent < 0 ? -exponent : exponent
+    while (fives > 0) {
+      const factor: u32 = fives >= 13 ? 1220703125 : 5
+      if (exponent < 0) { divisor.multiplyAdd(factor, 0) } else { value.multiplyAdd(factor, 0) }
+      fives = fives - (fives >= 13 ? 13 : 1)
+    }
+    const shift = @cast<i64>(divisor.bitLength()) - @cast<i64>(value.bitLength())
+    if (shift > 0) { value.shiftLeft(@cast<usize>(shift)) } else { divisor.shiftLeft(@cast<usize>(-shift)) }
+    var quotient = U128.zero()
+    for (var i = 0; i < 118; i++) {
+      quotient = quotient.shl(1)
+      if (value.compare(&divisor) >= 0) {
+        value.subtract(&divisor)
+        quotient = quotient.bitOr(U128.one())
+      }
+      value.shiftLeft(1)
+    }
+    return rounded(false, quotient, @cast<i32>(exponent - shift - 117), value.len != 0, format, mode)
+  }
+
+  /// Writes the exact value of a finite number as `digits` and an exponent of ten, such as
+  /// `-25e-2`. Returns the length.
+  pub fn writeDecimal(self: &Self, out: &mut [u8]) -> usize {
+    const at = self.parts()
+    var n = 0usize
+    if (at.isNegative) {
+      out[n] = '-'
+      n = n + 1
+    }
+    var value = Big.zero()
+    var tens = 0
+    if (at.kind == RealKind.Finite) {
+      var significand = at.significand
+      var exponent = at.exponent
+      while (!significand.getBit(0)) {
+        significand = significand.shr(1)
+        exponent = exponent + 1
+      }
+      value.words[0] = @cast<u32>(significand.lo)
+      value.words[1] = @cast<u32>(significand.lo >> 32)
+      value.words[2] = @cast<u32>(significand.hi)
+      value.words[3] = @cast<u32>(significand.hi >> 32)
+      value.len = 4
+      value.trim()
+      if (exponent > 0) { value.shiftLeft(@cast<usize>(exponent)) }
+      // 2^-n is 5^n * 10^-n.
+      for (; exponent < 0; exponent++) {
+        value.multiplyAdd(5, 0)
+        tens = tens + 1
+      }
+    }
+    const start = n
+    while (value.len != 0 || n == start) {
+      out[n] = @cast<u8>(48 + value.divideBy10())
+      n = n + 1
+    }
+    for (var i = 0usize; i < (n - start) / 2; i++) {
+      const digit = out[start + i]
+      out[start + i] = out[n - 1 - i]
+      out[n - 1 - i] = digit
+    }
+    out[n] = 'e'
+    out[n + 1] = '-'
+    n = n + 2
+    for (var scale = 10000; scale > 0; scale = scale / 10) {
+      out[n] = @cast<u8>(48 + tens / scale % 10)
+      n = n + 1
+    }
+    return n
+  }
+}
+
+fn add(a: Real, b: Real, format: RealFormat, mode: RoundMode) -> Real {
+  var high = a.parts()
+  var low = b.parts()
+  if (high.kind == RealKind.Infinite || low.kind == RealKind.Infinite) {
+    if (high.kind == low.kind && high.isNegative != low.isNegative) { return Real.nan(true) }
+    return high.kind == RealKind.Infinite ? a : b
+  }
+  // A sum that is exactly zero is positive, except between two negative zeros or rounding down.
+  const zeroSign = mode == RoundMode.Downward
+  if (high.kind == RealKind.Zero && low.kind == RealKind.Zero) {
+    return Real.zero(high.isNegative == low.isNegative ? high.isNegative : zeroSign)
+  }
+  if (high.kind == RealKind.Zero) { return b.round(format, mode) }
+  if (low.kind == RealKind.Zero) { return a.round(format, mode) }
+  if (low.exponent > high.exponent || (low.exponent == high.exponent && low.significand.gt(high.significand))) {
+    const other = high
+    high = low
+    low = other
+  }
+  // 14 more bits keep every sum exact enough to round: a difference that loses more than one
+  // leading bit has exponents that differ by at most one, and no bits beyond these.
+  const shift = @cast<u32>(high.exponent - low.exponent)
+  const large = high.significand.shl(14)
+  const whole = low.significand.shl(14)
+  const small = whole.shr(shift)
+  const isMore = shift >= 128 || !whole.maskWidth(shift).isZero()
+  const exponent = high.exponent - 14
+  if (high.isNegative == low.isNegative) {
+    return rounded(high.isNegative, large.add(small), exponent, isMore, format, mode)
+  }
+  var difference = large.sub(small)
+  if (isMore) { difference = difference.sub(U128.one()) }
+  if (difference.isZero() && !isMore) { return Real.zero(zeroSign) }
+  return rounded(high.isNegative, difference, exponent, isMore, format, mode)
+}
+
+fn multiply(a: Parts, b: Parts, format: RealFormat, mode: RoundMode) -> Real {
+  const isNegative = a.isNegative != b.isNegative
+  if (a.kind == RealKind.Infinite || b.kind == RealKind.Infinite) {
+    if (a.kind == RealKind.Zero || b.kind == RealKind.Zero) { return Real.nan(true) }
+    return Real.infinity(isNegative)
+  }
+  if (a.kind == RealKind.Zero || b.kind == RealKind.Zero) { return Real.zero(isNegative) }
+  const aHigh = U128.fromU64(a.significand.hi)
+  const aLow = U128.fromU64(a.significand.lo)
+  const bHigh = U128.fromU64(b.significand.hi)
+  const bLow = U128.fromU64(b.significand.lo)
+  const lowest = aLow.mul(bLow)
+  const middle = aLow.mul(bHigh).add(aHigh.mul(bLow)).add(U128.fromU64(lowest.hi))
+  const high = aHigh.mul(bHigh).add(U128.fromU64(middle.hi))
+  const low = U128.fromParts(middle.lo, lowest.lo)
+  // The product has 226 bits at most: the upper 128 of them are enough.
+  const upper = high.shl(30).bitOr(low.shr(98))
+  return rounded(isNegative, upper, a.exponent + b.exponent + 98, !low.maskWidth(98).isZero(), format, mode)
+}
+
+fn divide(a: Parts, b: Parts, format: RealFormat, mode: RoundMode) -> Real {
+  const isNegative = a.isNegative != b.isNegative
+  if (a.kind == b.kind && a.kind != RealKind.Finite) { return Real.nan(true) }
+  if (a.kind == RealKind.Infinite || b.kind == RealKind.Zero) { return Real.infinity(isNegative) }
+  if (a.kind == RealKind.Zero || b.kind == RealKind.Infinite) { return Real.zero(isNegative) }
+  var rest = a.significand
+  var quotient = U128.zero()
+  for (var i = 0; i < 116; i++) {
+    quotient = quotient.shl(1)
+    if (rest.ge(b.significand)) {
+      rest = rest.sub(b.significand)
+      quotient = quotient.bitOr(U128.one())
+    }
+    rest = rest.shl(1)
+  }
+  return rounded(isNegative, quotient, a.exponent - b.exponent - 115, !rest.isZero(), format, mode)
+}
+
+// A complex value.
+pub struct RealPair {
+  pub real: Real,
+  pub imag: Real,
+}
+
+// One or zero, whichever tells an infinite part from the others, with the sign of `value`.
+fn boxed(value: Real) -> Real {
+  const isInfinite = !value.isFinite() && !value.isNaN()
+  return Real { .high = (value.high & SIGN) | (isInfinite ? ONE : 0u64), .low = 0 }
+}
+
+fn zeroForNaN(value: Real) -> Real { return value.isNaN() ? Real.zero(value.isNegative()) : value }
+
+impl RealPair {
+  // `a * b` with a sum rounded once, before the result is rounded to `format`.
+  fn products(a: RealPair, b: RealPair, mode: RoundMode) -> RealPair {
+    const wide = RealFormat.Binary128
+    const re = Real.compute(FloatBinOp.Mul, a.imag, b.imag, wide, mode)
+    const im = Real.compute(FloatBinOp.Mul, a.imag, b.real, wide, mode)
+    return RealPair {
+      .real = Real.compute(FloatBinOp.Sub, Real.compute(FloatBinOp.Mul, a.real, b.real, wide, mode), re, wide, mode),
+      .imag = Real.compute(FloatBinOp.Add, Real.compute(FloatBinOp.Mul, a.real, b.imag, wide, mode), im, wide, mode),
+    }
+  }
+
+  // Multiplies both parts by a real value.
+  pub fn scaled(self: &Self, by: Real, format: RealFormat, mode: RoundMode) -> RealPair {
+    return RealPair {
+      .real = Real.compute(FloatBinOp.Mul, self.real, by, format, mode),
+      .imag = Real.compute(FloatBinOp.Mul, self.imag, by, format, mode),
+    }
+  }
+
+  fn hasInfinity(self: &Self) -> bool {
+    return (!self.real.isFinite() && !self.real.isNaN()) || (!self.imag.isFinite() && !self.imag.isNaN())
+  }
+
+  fn isFinite(self: &Self) -> bool { return self.real.isFinite() && self.imag.isFinite() }
+
+  // C23 G.5.2: the product of an infinite value and one that is not zero is infinite.
+  pub fn multiply(a: RealPair, b: RealPair, format: RealFormat, mode: RoundMode) -> RealPair {
+    const product = RealPair.products(a, b, mode)
+    if (product.real.isNaN() && product.imag.isNaN() && (a.hasInfinity() || b.hasInfinity())) {
+      const x = a.hasInfinity() ? RealPair { .real = boxed(a.real), .imag = boxed(a.imag) } : a
+      const y = b.hasInfinity() ? RealPair { .real = boxed(b.real), .imag = boxed(b.imag) } : b
+      const direction = RealPair.products(
+        RealPair { .real = zeroForNaN(x.real), .imag = zeroForNaN(x.imag) },
+        RealPair { .real = zeroForNaN(y.real), .imag = zeroForNaN(y.imag) },
+        mode
+      )
+      return direction.scaled(Real.infinity(false), format, mode)
+    }
+    return RealPair {
+      .real = product.real.round(format, mode), .imag = product.imag.round(format, mode)
+    }
+  }
+
+  // C23 G.5.2: a value that is not zero divided by zero is infinite, and a finite value divided by an
+  // infinite one is zero.
+  pub fn divide(a: RealPair, b: RealPair, format: RealFormat, mode: RoundMode) -> RealPair {
+    const wide = RealFormat.Binary128
+    // Scaled by a power of two, the divisor's square neither overflows nor vanishes.
+    const re = (b.real.high & ~SIGN) >> 48
+    const im = (b.imag.high & ~SIGN) >> 48
+    const larger = re > im ? re : im
+    const power = Real { .high = (larger < 32766 ? 32766 - larger : 1u64) << 48, .low = 0 }
+    const by = b.scaled(b.isFinite() ? power : Real { .high = ONE, .low = 0 }, wide, mode)
+    const conjugate = RealPair { .real = by.real, .imag = by.imag.negate() }
+    const above = RealPair.products(a, conjugate, mode)
+    const square = RealPair.products(by, conjugate, mode).real
+    var result = RealPair {
+      .real = Real.compute(FloatBinOp.Div, above.real, square, wide, mode),
+      .imag = Real.compute(FloatBinOp.Div, above.imag, square, wide, mode),
+    }
+    if (b.isFinite()) { result = result.scaled(power, wide, mode) }
+    if (result.real.isNaN() && result.imag.isNaN()) {
+      if (b.real.isZero() && b.imag.isZero()) {
+        return a.scaled(Real.infinity(b.real.isNegative()), format, mode)
+      }
+      if (a.hasInfinity() && b.isFinite()) {
+        const x = RealPair { .real = boxed(a.real), .imag = boxed(a.imag) }
+        return RealPair.products(x, conjugate, mode).scaled(Real.infinity(false), format, mode)
+      }
+      if (b.hasInfinity() && a.isFinite()) {
+        const y = RealPair { .real = boxed(b.real), .imag = boxed(b.imag).negate() }
+        return RealPair.products(a, y, mode).scaled(Real.zero(false), format, mode)
+      }
+    }
+    return RealPair {
+      .real = result.real.round(format, mode), .imag = result.imag.round(format, mode)
+    }
+  }
+}
+
+static if (Build.isTest) {
+  fn expectEncoded(digits: &[u8], exponent: i64, format: RealFormat, mode: RoundMode, high: u64, low: u64) {
+    const got = Real.fromDecimal(digits, exponent, format, mode).encode(format)
+    expectEqual(got.hi, high)
+    expectEqual(got.lo, low)
+  }
+}
+
+// Programs cannot show every format of every target, nor the directions of rounding.
+test "c.real constants are rounded once to each format" {
+  // One tenth, the smallest and the largest numbers, and what lies beyond them.
+  expectEncoded("1", -1, RealFormat.Binary16, RoundMode.Tonearest, 0, 0x2e66)
+  expectEncoded("1", -1, RealFormat.Extended80, RoundMode.Tonearest, 0x3ffb, 0xcccccccccccccccd)
+  expectEncoded("1", -1, RealFormat.Extended80, RoundMode.TowardZero, 0x3ffb, 0xcccccccccccccccc)
+  expectEncoded("1", -1, RealFormat.Binary128, RoundMode.Tonearest, 0x3ffb999999999999, 0x999999999999999a)
+  expectEncoded("1", -1, RealFormat.Binary128, RoundMode.Downward, 0x3ffb999999999999, 0x9999999999999999)
+  expectEncoded("36", -4952, RealFormat.Extended80, RoundMode.Tonearest, 0, 1)
+  expectEncoded("18", -4952, RealFormat.Extended80, RoundMode.Tonearest, 0, 0)
+  expectEncoded("18", -4952, RealFormat.Extended80, RoundMode.Upward, 0, 1)
+  expectEncoded("65", -4967, RealFormat.Binary128, RoundMode.Tonearest, 0, 1)
+  expectEncoded("118973149535723176505", 4912, RealFormat.Extended80, RoundMode.Tonearest, 0x7ffe, 0xffffffffffffffff)
+  expectEncoded("119", 4930, RealFormat.Extended80, RoundMode.Tonearest, 0x7fff, 0x8000000000000000)
+  expectEncoded("119", 4930, RealFormat.Binary128, RoundMode.TowardZero, 0x7ffeffffffffffff, 0xffffffffffffffff)
+  // Halfway between two numbers of 64 bits, and just above.
+  expectEncoded("184467440737095516155", -1, RealFormat.Extended80, RoundMode.Tonearest, 0x403f, 0x8000000000000000)
+  expectEncoded("9223372036854775808500", -3, RealFormat.Extended80, RoundMode.Tonearest, 0x403e, 0x8000000000000000)
+  expectEncoded("9223372036854775808500", -3, RealFormat.Extended80, RoundMode.TonearestFromZero, 0x403e, 0x8000000000000001)
+  expectEncoded("9223372036854775808500000000000000000000000000000000000000001", -42, RealFormat.Extended80, RoundMode.Tonearest, 0x403e, 0x8000000000000001)
+}

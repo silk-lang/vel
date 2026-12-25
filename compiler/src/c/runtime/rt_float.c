@@ -49,10 +49,15 @@ typedef struct {
 } silk_xf80;
 #endif
 
+/* On x86-64 a function returns `_Complex long double` in two registers, unlike a structure. */
+#if defined(__LDBL_MANT_DIG__) && __LDBL_MANT_DIG__ == 64 && !defined(__STDC_NO_COMPLEX__)
+typedef _Complex long double silk_cxdouble;
+#else
 typedef struct {
   silk_xf80 re;
   silk_xf80 im;
 } silk_cxdouble;
+#endif
 
 typedef struct {
   silk_f128 re;
@@ -1346,61 +1351,154 @@ double SILK_RT_PREFIX(__truncxfdf2)(silk_xf80 a_in) {
   return u64_to_f64(sign | ((uint64_t)(uint32_t)d_exp << 52) | (sig & 0x000FFFFFFFFFFFFFULL));
 }
 
-static silk_xf80 u64_to_xf80_signed(uint64_t mag, uint32_t sign) {
-  if (mag == 0ULL) { return raw_to_xf80(xf80_make_zero(0u)); }
-  int lz = u64_clz(mag);
-  int32_t exp = 16383 + (63 - lz);
-  xf80_raw out = { mag << lz, (uint16_t)((sign << 15) | (uint32_t)exp) };
-  return raw_to_xf80(out);
+static silk_xf80 u128_to_xf80_signed(silk_u128 mag, uint32_t sign) {
+  u128_p bits = { (uint64_t)mag, (uint64_t)(mag >> 64) };
+  if (u128_is_zero(bits)) { return raw_to_xf80(xf80_make_zero(0u)); }
+  int msb = 127 - u128_clz(bits);
+  u128_p sig = msb <= 66 ? u128_shl(bits, 66 - msb) : u128_shr_sticky(bits, msb - 66);
+  return raw_to_xf80(xf80_round_pack(sign, 16383 + msb, sig));
 }
 
-silk_xf80 SILK_RT_PREFIX(__floatunsixf)(uint32_t a) { return u64_to_xf80_signed((uint64_t)a, 0u); }
+silk_xf80 SILK_RT_PREFIX(__floatunsixf)(uint32_t a) { return u128_to_xf80_signed((uint64_t)a, 0u); }
 silk_xf80 SILK_RT_PREFIX(__floatsixf)(int32_t a) {
   uint32_t sign = a < 0 ? 1u : 0u;
-  return u64_to_xf80_signed(sign ? (0ULL - (uint64_t)(int64_t)a) : (uint64_t)a, sign);
+  return u128_to_xf80_signed(sign ? (0ULL - (uint64_t)(int64_t)a) : (uint64_t)a, sign);
 }
-silk_xf80 SILK_RT_PREFIX(__floatundixf)(uint64_t a) { return u64_to_xf80_signed(a, 0u); }
+silk_xf80 SILK_RT_PREFIX(__floatundixf)(uint64_t a) { return u128_to_xf80_signed(a, 0u); }
 silk_xf80 SILK_RT_PREFIX(__floatdixf)(int64_t a) {
   uint32_t sign = a < 0 ? 1u : 0u;
-  return u64_to_xf80_signed(sign ? (0ULL - (uint64_t)a) : (uint64_t)a, sign);
+  return u128_to_xf80_signed(sign ? (0ULL - (uint64_t)a) : (uint64_t)a, sign);
 }
 
-static uint64_t xf80_to_u64_trunc(silk_xf80 a_in, uint32_t *out_sign, bool *out_ov, int max_bits) {
+static silk_u128 xf80_to_u128_trunc(silk_xf80 a_in, uint32_t *out_sign, bool *out_ov, int max_bits) {
   xf80_raw a = xf80_to_raw(a_in);
   *out_sign = (uint32_t)(a.se >> 15);
   *out_ov = false;
-  if (xf80_is_nan_r(a) || xf80_is_inf_r(a)) { *out_ov = true; return 0ULL; }
-  if (xf80_is_zero_r(a)) { return 0ULL; }
+  if (xf80_is_nan_r(a) || xf80_is_inf_r(a)) { *out_ov = true; return 0; }
+  if (xf80_is_zero_r(a)) { return 0; }
   uint32_t su; int32_t ea; uint64_t ma;
   xf80_unpack_norm64(a, &su, &ea, &ma);
   int32_t unbiased = ea - 16383;
-  if (unbiased < 0) { return 0ULL; }
-  if (unbiased >= max_bits) { *out_ov = true; return 0ULL; }
-  return ma >> (63 - unbiased);
+  if (unbiased < 0) { return 0; }
+  if (unbiased >= max_bits) { *out_ov = true; return 0; }
+  return unbiased <= 63 ? (silk_u128)(ma >> (63 - unbiased)) : (silk_u128)ma << (unbiased - 63);
 }
 
 uint32_t SILK_RT_PREFIX(__fixunsxfsi)(silk_xf80 a) {
-  uint32_t s; bool ov; uint64_t v = xf80_to_u64_trunc(a, &s, &ov, 32);
+  uint32_t s; bool ov; uint64_t v = (uint64_t)xf80_to_u128_trunc(a, &s, &ov, 32);
   if (s) { return 0u; }
   return ov ? 0xFFFFFFFFu : (uint32_t)v;
 }
 
 int32_t SILK_RT_PREFIX(__fixxfsi)(silk_xf80 a) {
-  uint32_t s; bool ov; uint64_t v = xf80_to_u64_trunc(a, &s, &ov, 31);
+  uint32_t s; bool ov; uint64_t v = (uint64_t)xf80_to_u128_trunc(a, &s, &ov, 31);
   if (ov) { return s ? (int32_t)0x80000000u : (int32_t)0x7FFFFFFFu; }
   return s ? -(int32_t)v : (int32_t)v;
 }
 
 uint64_t SILK_RT_PREFIX(__fixunsxfdi)(silk_xf80 a) {
-  uint32_t s; bool ov; uint64_t v = xf80_to_u64_trunc(a, &s, &ov, 64);
+  uint32_t s; bool ov; uint64_t v = (uint64_t)xf80_to_u128_trunc(a, &s, &ov, 64);
   if (s) { return 0ULL; }
   return ov ? 0xFFFFFFFFFFFFFFFFULL : v;
 }
 
 int64_t SILK_RT_PREFIX(__fixxfdi)(silk_xf80 a) {
-  uint32_t s; bool ov; uint64_t v = xf80_to_u64_trunc(a, &s, &ov, 63);
+  uint32_t s; bool ov; uint64_t v = (uint64_t)xf80_to_u128_trunc(a, &s, &ov, 63);
   if (ov) { return s ? (int64_t)0x8000000000000000ULL : (int64_t)0x7FFFFFFFFFFFFFFFULL; }
   return s ? -(int64_t)v : (int64_t)v;
+}
+
+silk_xf80 SILK_RT_PREFIX(__floatuntixf)(silk_u128 a) {
+  return u128_to_xf80_signed(a, 0u);
+}
+
+silk_xf80 SILK_RT_PREFIX(__floattixf)(silk_i128 a) {
+  return u128_to_xf80_signed(a < 0 ? 0 - (silk_u128)a : (silk_u128)a, a < 0 ? 1u : 0u);
+}
+
+silk_u128 SILK_RT_PREFIX(__fixunsxfti)(silk_xf80 a) {
+  uint32_t s; bool ov; silk_u128 v = xf80_to_u128_trunc(a, &s, &ov, 128);
+  if (s) { return 0; }
+  return ov ? ~(silk_u128)0 : v;
+}
+
+silk_i128 SILK_RT_PREFIX(__fixxfti)(silk_xf80 a) {
+  uint32_t s; bool ov; silk_u128 v = xf80_to_u128_trunc(a, &s, &ov, 127);
+  if (ov) { v = ((silk_u128)1 << 127) - (s ? 0 : 1); }
+  return (silk_i128)(s ? 0 - v : v);
+}
+
+/* Between the formats, and to binary16. */
+
+silk_f128 SILK_RT_PREFIX(__extendxftf2)(silk_xf80 a_in) {
+  xf80_raw a = xf80_to_raw(a_in);
+  uint32_t sign = (uint32_t)(a.se >> 15);
+  if (xf80_is_inf_r(a)) { return bits_to_f128(f128_make_inf(sign)); }
+  if (xf80_is_zero_r(a)) { return bits_to_f128(f128_make_zero(sign)); }
+  if (xf80_is_nan_r(a)) {
+    u128_p r = u128_shl((u128_p){ a.sig & 0x7FFFFFFFFFFFFFFFULL, 0ULL }, 49);
+    r.hi |= ((uint64_t)sign << 63) | F128_QNAN_HI;
+    return bits_to_f128(r);
+  }
+  int32_t exp; uint64_t sig;
+  xf80_unpack_norm64(a, &sign, &exp, &sig);
+  return bits_to_f128(f128_round_pack(sign, exp, u128_shl((u128_p){ sig, 0ULL }, 52)));
+}
+
+silk_xf80 SILK_RT_PREFIX(__trunctfxf2)(silk_f128 a_in) {
+  u128_p a = f128_to_bits(a_in);
+  uint32_t sign = (uint32_t)(a.hi >> 63);
+  if (f128_is_inf_b(a)) { return raw_to_xf80(xf80_make_inf(sign)); }
+  if (f128_is_zero_b(a)) { return raw_to_xf80(xf80_make_zero(sign)); }
+  if (f128_is_nan_b(a)) {
+    a.hi &= F128_FRAC_HI;
+    xf80_raw r = { u128_shr(a, 49).lo | 0xC000000000000000ULL, (uint16_t)((sign << 15) | 0x7FFFu) };
+    return raw_to_xf80(r);
+  }
+  int32_t exp; u128_p sig;
+  f128_unpack_norm112(a, &sign, &exp, &sig);
+  return raw_to_xf80(xf80_round_pack(sign, exp, u128_shr_sticky(sig, 46)));
+}
+
+/* The binary16 number nearest to `sig * 2^(exp - 63)`, where the top bit of `sig` is set and its last
+   bit stands for all that follow. */
+static silk_f16 half_round_pack(uint32_t sign, int32_t exp, uint64_t sig) {
+  uint32_t bits = 0x7C00u;
+  if (exp <= 15) {
+    int32_t biased = exp + 15;
+    u128_p kept = u128_shr_sticky((u128_p){ sig, 0ULL }, 50 + (biased <= 0 ? 1 - biased : 0));
+    bits = (uint32_t)(kept.lo >> 3);
+    if (biased > 0) { bits += (uint32_t)(biased - 1) << 10; }
+    uint32_t grs = (uint32_t)(kept.lo & 7ULL);
+    if (grs > 4u || (grs == 4u && (bits & 1u) != 0u)) { bits++; }
+  }
+  return bits_to_f16((uint16_t)((sign << 15) | bits));
+}
+
+double SILK_RT_PREFIX(__extendhfdf2)(silk_f16 a) { return half_bits_to_f32(f16_to_bits(a)); }
+silk_xf80 SILK_RT_PREFIX(__extendhfxf2)(silk_f16 a) { return SILK_RT_PREFIX(__extendsfxf2)(half_bits_to_f32(f16_to_bits(a))); }
+silk_f128 SILK_RT_PREFIX(__extendhftf2)(silk_f16 a) { return SILK_RT_PREFIX(__extendsftf2)(half_bits_to_f32(f16_to_bits(a))); }
+
+silk_f16 SILK_RT_PREFIX(__truncxfhf2)(silk_xf80 a_in) {
+  xf80_raw a = xf80_to_raw(a_in);
+  uint32_t sign = (uint32_t)(a.se >> 15);
+  if (xf80_is_inf_r(a)) { return bits_to_f16((uint16_t)((sign << 15) | 0x7C00u)); }
+  if (xf80_is_zero_r(a)) { return bits_to_f16((uint16_t)(sign << 15)); }
+  if (xf80_is_nan_r(a)) { return bits_to_f16((uint16_t)((sign << 15) | 0x7E00u | ((a.sig >> 53) & 0x3FFu))); }
+  int32_t exp; uint64_t sig;
+  xf80_unpack_norm64(a, &sign, &exp, &sig);
+  return half_round_pack(sign, exp - 16383, sig);
+}
+
+silk_f16 SILK_RT_PREFIX(__trunctfhf2)(silk_f128 a_in) {
+  u128_p a = f128_to_bits(a_in);
+  uint32_t sign = (uint32_t)(a.hi >> 63);
+  if (f128_is_inf_b(a)) { return bits_to_f16((uint16_t)((sign << 15) | 0x7C00u)); }
+  if (f128_is_zero_b(a)) { return bits_to_f16((uint16_t)(sign << 15)); }
+  if (f128_is_nan_b(a)) { return bits_to_f16((uint16_t)((sign << 15) | 0x7E00u | ((a.hi >> 38) & 0x3FFu))); }
+  int32_t exp; u128_p sig;
+  f128_unpack_norm112(a, &sign, &exp, &sig);
+  return half_round_pack(sign, exp - 16383, u128_shr_sticky(sig, 49).lo);
 }
 
 /* ============================================================================
@@ -1689,7 +1787,9 @@ silk_cxdouble SILK_RT_PREFIX(__mulxc3)(silk_xf80 a, silk_xf80 b, silk_xf80 c, si
       y = SILK_RT_PREFIX(__mulxf3)(inf, SILK_RT_PREFIX(__addxf3)(SILK_RT_PREFIX(__mulxf3)(a, d), SILK_RT_PREFIX(__mulxf3)(b, c)));
     }
   }
-  silk_cxdouble z = { x, y };
+  silk_xf80 parts[2] = { x, y };
+  silk_cxdouble z;
+  silk_rt_memcpy(&z, parts, sizeof(z));
   return z;
 }
 
@@ -1744,7 +1844,9 @@ silk_cxdouble SILK_RT_PREFIX(__divxc3)(silk_xf80 a, silk_xf80 b, silk_xf80 c, si
       y = SILK_RT_PREFIX(__mulxf3)(zero, SILK_RT_PREFIX(__subxf3)(SILK_RT_PREFIX(__mulxf3)(b, c), SILK_RT_PREFIX(__mulxf3)(a, d)));
     }
   }
-  silk_cxdouble z = { x, y };
+  silk_xf80 parts[2] = { x, y };
+  silk_cxdouble z;
+  silk_rt_memcpy(&z, parts, sizeof(z));
   return z;
 }
 

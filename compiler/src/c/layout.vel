@@ -1020,9 +1020,7 @@ fn scalarAbiField(
       LongDoubleFormat.X87Extended80 => Field {
         .offset = off, .size = 16, .class = FieldClass.ExtendedFloat, .bits = 80, .lanes = 0, .floating = true
       },
-      LongDoubleFormat.Binary128 => Field {
-        .offset = off, .size = 16, .class = FieldClass.Float, .bits = 128, .lanes = 0, .floating = true
-      },
+      LongDoubleFormat.Binary128 => keptAsInteger(off, 16, target),
     },
     ScalarKind.ImaginaryLongDouble => match target.longDoubleFormat() {
       LongDoubleFormat.Binary64 => Field {
@@ -1031,9 +1029,7 @@ fn scalarAbiField(
       LongDoubleFormat.X87Extended80 => Field {
         .offset = off, .size = 16, .class = FieldClass.ExtendedFloat, .bits = 80, .lanes = 0, .floating = true
       },
-      LongDoubleFormat.Binary128 => Field {
-        .offset = off, .size = 16, .class = FieldClass.Float, .bits = 128, .lanes = 0, .floating = true
-      },
+      LongDoubleFormat.Binary128 => keptAsInteger(off, 16, target),
     },
     ScalarKind.Float16 => keptAsInteger(off, 2, target),
     ScalarKind.ImaginaryFloat16 => keptAsInteger(off, 2, target),
@@ -1228,6 +1224,18 @@ fn keptAsIntegerShape(a: AllocRef, size: usize, target: &CTarget) -> Result<Opti
   return .Ok(.Some(Shape.composite(a, size, size, fields, false, false)))
 }
 
+// The shape of a complex number with parts of `size` bytes, which C ABIs pass like a structure of the two.
+fn keptAsIntegerComplexShape(a: AllocRef, size: usize, target: &CTarget) -> Result<Option<Shape>, AllocError> {
+  const real = keptAsInteger(0, size, target)
+  if (!real.floating) {
+    return .Ok(.Some(Shape.complex(a, 2 * size, size, FieldClass.Integer, size * 8)))
+  }
+  var fields = Vec<Field>.new(a)
+  try fields.push(real)
+  try fields.push(keptAsInteger(size, size, target))
+  return .Ok(.Some(Shape.composite(a, 2 * size, size, fields, false, false)))
+}
+
 /// Converts a C type in `arena` into a target-neutral [`backend.cabi_classifier.Shape`] for C
 /// calling-convention classification (M4 lowering readiness).
 pub fn toAbiShape(
@@ -1289,7 +1297,7 @@ pub fn toAbiShape(
             return .Ok(.Some(Shape.extendedFloat(a, 16, 16)))
           },
           LongDoubleFormat.Binary128 => {
-            return .Ok(.Some(Shape.floating(a, 16, 16, 128)))
+            return keptAsIntegerShape(a, 16, target)
           },
         }
       },
@@ -1302,7 +1310,7 @@ pub fn toAbiShape(
             return .Ok(.Some(Shape.extendedFloat(a, 16, 16)))
           },
           LongDoubleFormat.Binary128 => {
-            return .Ok(.Some(Shape.floating(a, 16, 16, 128)))
+            return keptAsIntegerShape(a, 16, target)
           },
         }
       },
@@ -1346,21 +1354,21 @@ pub fn toAbiShape(
             return .Ok(.Some(Shape.complex(a, 32, 16, FieldClass.ExtendedFloat, 80)))
           },
           LongDoubleFormat.Binary128 => {
-            return .Ok(.Some(Shape.complex(a, 32, 16, FieldClass.Float, 128)))
+            return keptAsIntegerComplexShape(a, 16, target)
           },
         }
       },
       ScalarKind.ComplexFloat16 => {
-        return .Ok(.Some(Shape.complex(a, 4, 2, FieldClass.Integer, 16)))
+        return keptAsIntegerComplexShape(a, 2, target)
       },
       ScalarKind.ComplexFloat128 => {
-        return .Ok(.Some(Shape.complex(a, 32, 16, FieldClass.Integer, 128)))
+        return keptAsIntegerComplexShape(a, 16, target)
       },
       ScalarKind.ComplexFloat64x => {
-        return .Ok(.Some(Shape.complex(a, 32, 16, FieldClass.Integer, 128)))
+        return keptAsIntegerComplexShape(a, 16, target)
       },
       ScalarKind.ComplexFloat128x => {
-        return .Ok(.Some(Shape.complex(a, 32, 16, FieldClass.Integer, 128)))
+        return keptAsIntegerComplexShape(a, 16, target)
       },
       _ => {
         return .Ok(.Some(Shape.integer(

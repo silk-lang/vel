@@ -984,7 +984,8 @@ fn parseFloatSuffix(suffix: &[u8]) -> Option<FloatSuffix> {
   if (sameBytes(suffix, "f16") || sameBytes(suffix, "F16")) { return .Some(FloatSuffix.Binary16) }
   if (sameBytes(suffix, "f32") || sameBytes(suffix, "F32")) { return .Some(FloatSuffix.Binary32) }
   if (sameBytes(suffix, "f64") || sameBytes(suffix, "F64")) { return .Some(FloatSuffix.Binary64) }
-  if (sameBytes(suffix, "f128") || sameBytes(suffix, "F128")) { return .Some(FloatSuffix.Binary128) }
+  // GNU C writes `__float128` constants with `q`.
+  if (sameBytes(suffix, "f128") || sameBytes(suffix, "F128") || sameBytes(suffix, "q") || sameBytes(suffix, "Q")) { return .Some(FloatSuffix.Binary128) }
   if (sameBytes(suffix, "f32x") || sameBytes(suffix, "F32X")) { return .Some(FloatSuffix.Binary32x) }
   if (sameBytes(suffix, "f64x") || sameBytes(suffix, "F64X")) { return .Some(FloatSuffix.Binary64x) }
   if (sameBytes(suffix, "f128x") || sameBytes(suffix, "F128X")) { return .Some(FloatSuffix.Binary128x) }

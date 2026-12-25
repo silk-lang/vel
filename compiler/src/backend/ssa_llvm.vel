@@ -1151,6 +1151,11 @@ fn renumberAsm(a: AllocRef, template: &[u8], operands: &[AsmOperand], numbers: &
   return .Ok(out)
 }
 
+// The class of result `at` of several: `st(0)` and `st(1)` hold a complex number.
+fn classOfResult(at: usize, primaryClass: AbiValueClass) -> AbiValueClass {
+  return at == 0 || (at == 1 && primaryClass == AbiValueClass.X87) ? primaryClass : AbiValueClass.Default
+}
+
 fn emitResultType(
   module: &mut Module,
   kinds: &[Kind],
@@ -1166,7 +1171,7 @@ fn emitResultType(
   var fields = Vec<u64>.new(module.alloc())
   var at: usize = 0
   while (at < count) {
-    const cls = at == 0 ? primaryClass : AbiValueClass.Default
+    const cls = classOfResult(at, primaryClass)
     const fTy = try emitAbiKind(module, kinds[at], cls)
     _ = try mapAllocBool(fields.push(fTy))
     at = at + 1
@@ -2238,10 +2243,7 @@ impl Emitter {
       var idx: usize = 0
       while (idx < resCount) {
         const extracted = try mapAllocU64(module.extractValue(res, idx))
-        var unboxed = extracted
-        if (idx == 0) {
-          unboxed = try mapAllocU64(unboxAbiValue(module, extracted, inst.kind, resultClass))
-        }
+        const unboxed = try mapAllocU64(unboxAbiValue(module, extracted, retKinds[idx], classOfResult(idx, resultClass)))
         self.defineValue(module, inst.result + @cast<u64>(idx), unboxed)
         idx = idx + 1
       }
@@ -3142,10 +3144,8 @@ impl Emitter {
           var at: usize = 0
           while (at < self.resultCount) {
             const elem = try self.getValue(module, f, retVals[at], renames)
-            var boxed = elem
-            if (at == 0) {
-              boxed = try mapAllocU64(boxAbiValue(module, elem, f.result, f.resultClass))
-            }
+            const kind = at == 0 ? f.result : f.secondResultKind
+            const boxed = at > 1 ? elem : try mapAllocU64(boxAbiValue(module, elem, kind, classOfResult(at, f.resultClass)))
             agg = try mapAllocU64(module.insertValue(agg, boxed, at))
             at = at + 1
           }

@@ -4,6 +4,7 @@
 //! (`CV-1`–`CV-4`, `CV-7`–`CV-11`, `EX-10`, `EX-16`, `EX-17`).
 import semantic.field_index as FieldIndex { FieldLinks }
 import c.int128 { I128, U128 }
+import c.real { RealFormat }
 import c.standard { CStandard, LanguageMode }
 import semantic.content_hash { ContentHash }
 import semantic.ctarget { CTarget, DataModel, IntKind, LongDoubleFormat, VaListShape }
@@ -2078,6 +2079,21 @@ impl TypeArena {
     const u = self.lvalueConvert(ty)
     const n = self.node(u)
     return n.kind == TypeKind.BitInt && n.bitIntWidth > 128
+  }
+
+  /// The format of a binary floating type, or of the parts of a complex or imaginary one.
+  pub fn realFormat(self: &Self, ty: TypeId, target: &CTarget) -> RealFormat {
+    return match self.node(self.realTypeOf(ty)).scalar {
+      ScalarKind.Float16 => RealFormat.Binary16,
+      ScalarKind.Float | ScalarKind.Float32 => RealFormat.Binary32,
+      ScalarKind.Float128 | ScalarKind.Float64x | ScalarKind.Float128x => RealFormat.Binary128,
+      ScalarKind.LongDouble => match target.longDoubleFormat() {
+        LongDoubleFormat.Binary64 => RealFormat.Binary64,
+        LongDoubleFormat.X87Extended80 => RealFormat.Extended80,
+        LongDoubleFormat.Binary128 => RealFormat.Binary128,
+      },
+      _ => RealFormat.Binary64,
+    }
   }
 
   /// Strips `_Complex` or `_Imaginary` to obtain the corresponding real floating type.

@@ -39,6 +39,7 @@ pub import c.pragma_state
 pub import c.predefs
 pub import c.preprocessor
 pub import c.project_session
+pub import c.real
 pub import c.reconcile
 pub import c.replay_script
 pub import c.scope

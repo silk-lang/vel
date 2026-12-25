@@ -1104,6 +1104,27 @@ static bid_unpacked_t unpack_f128_to_bid(bid_spec_t spec, silk_f128 x, int mode)
   return bid_from_binfloat(spec, neg, m, be, false, false, mode);
 }
 
+/* The C ABIs below pass a binary16 number in a register for floating-point numbers. */
+#if defined(__x86_64__) && !defined(_WIN32) || defined(__aarch64__)
+typedef _Float16 silk_f16;
+#else
+typedef uint16_t silk_f16;
+#endif
+
+static silk_f16 bid_to_f16(const bid_unpacked_t *u) {
+  bool neg, is_inf, is_nan;
+  silk_u128 mant;
+  int be;
+  bid_to_binfloat_core(u, 11, 0x1F, 15, &neg, &mant, &be, &is_inf, &is_nan);
+  uint16_t bits = (uint16_t)(neg ? 0x8000u : 0u);
+  if (is_nan) bits = 0x7E00u;
+  else if (is_inf) bits |= 0x7C00u;
+  else bits |= (uint16_t)(((uint32_t)be << 10) | ((uint32_t)mant & 0x3FFu));
+  silk_f16 res;
+  bid_memcpy(&res, &bits, 2u);
+  return res;
+}
+
 static float bid_to_f32(const bid_unpacked_t *u) {
   bool neg, is_inf, is_nan;
   silk_u128 mant;
@@ -1397,16 +1418,19 @@ silk_bid128 SILK_RT_PREFIX(__bid_extenddftd)(double x) { bid_unpacked_t u = unpa
 silk_bid128 SILK_RT_PREFIX(__bid_extendxftd)(silk_xf80 x) { bid_unpacked_t u = unpack_xf80_to_bid(SPEC128, x, silk_bid_round_mode); return pack_td(&u); }
 silk_bid128 SILK_RT_PREFIX(__bid_extendtftd)(silk_f128 x) { bid_unpacked_t u = unpack_f128_to_bid(SPEC128, x, silk_bid_round_mode); return pack_td(&u); }
 
+silk_f16 SILK_RT_PREFIX(__bid_truncsdhf)(silk_bid32 a) { bid_unpacked_t u = unpack_sd(a); return bid_to_f16(&u); }
 float SILK_RT_PREFIX(__bid_truncsdsf)(silk_bid32 a) { bid_unpacked_t u = unpack_sd(a); return bid_to_f32(&u); }
 double SILK_RT_PREFIX(__bid_extendsddf)(silk_bid32 a) { bid_unpacked_t u = unpack_sd(a); return bid_to_f64(&u); }
 silk_xf80 SILK_RT_PREFIX(__bid_extendsdxf)(silk_bid32 a) { bid_unpacked_t u = unpack_sd(a); return bid_to_xf80(&u); }
 silk_f128 SILK_RT_PREFIX(__bid_extendsdtf)(silk_bid32 a) { bid_unpacked_t u = unpack_sd(a); return bid_to_f128(&u); }
 
+silk_f16 SILK_RT_PREFIX(__bid_truncddhf)(silk_bid64 a) { bid_unpacked_t u = unpack_dd(a); return bid_to_f16(&u); }
 float SILK_RT_PREFIX(__bid_truncddsf)(silk_bid64 a) { bid_unpacked_t u = unpack_dd(a); return bid_to_f32(&u); }
 double SILK_RT_PREFIX(__bid_truncdddf)(silk_bid64 a) { bid_unpacked_t u = unpack_dd(a); return bid_to_f64(&u); }
 silk_xf80 SILK_RT_PREFIX(__bid_extendddxf)(silk_bid64 a) { bid_unpacked_t u = unpack_dd(a); return bid_to_xf80(&u); }
 silk_f128 SILK_RT_PREFIX(__bid_extendddtf)(silk_bid64 a) { bid_unpacked_t u = unpack_dd(a); return bid_to_f128(&u); }
 
+silk_f16 SILK_RT_PREFIX(__bid_trunctdhf)(silk_bid128 a) { bid_unpacked_t u = unpack_td(a); return bid_to_f16(&u); }
 float SILK_RT_PREFIX(__bid_trunctdsf)(silk_bid128 a) { bid_unpacked_t u = unpack_td(a); return bid_to_f32(&u); }
 double SILK_RT_PREFIX(__bid_trunctddf)(silk_bid128 a) { bid_unpacked_t u = unpack_td(a); return bid_to_f64(&u); }
 silk_xf80 SILK_RT_PREFIX(__bid_trunctdxf)(silk_bid128 a) { bid_unpacked_t u = unpack_td(a); return bid_to_xf80(&u); }
