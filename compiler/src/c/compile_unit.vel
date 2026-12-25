@@ -3514,6 +3514,7 @@ fn makeStubTypedBody(
     .localDecls = Vec<LocalDecl>.new(a),
     .vlaDimExprs = Vec<u32>.new(a),
     .paramVlaExprs = Vec<u32>.new(a),
+    .paramVlaIds = Vec<u64>.new(a),
     .switches = Vec<SwitchRecord>.new(a),
     .switchCases = Vec<SwitchCaseEntry>.new(a),
     .labels = Vec<BodyLabelRecord>.new(a),

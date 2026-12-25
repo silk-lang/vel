@@ -6482,6 +6482,193 @@ test "c.driver large constant initializers of locals become one copy" {
   }
 }
 
+test "c.driver assignments, operands and declarations that C forbids are errors" {
+  var a = testAlloc()
+  var td = expectOk(tempDir())
+  var target = SemTarget.forId(TargetId.X8664UnknownLinuxGnu)
+  var sources: [2]str = {
+    "enum { A, B, A };\n"
+    "int twice(int a, int a);\n",
+    "struct T { int x; } t;\n"
+    "struct K { const int a; } k, k2;\n"
+    "struct Later *later;\n"
+    "const int c;\n"
+    "_Thread_local int own;\n"
+    "int call(void);\n"
+    "void assign(int n, int *p, char *q, double d) {\n"
+    "  n + 1 = 2;\n"
+    "  c = 1;\n"
+    "  k = k2;\n"
+    "  call()++;\n"
+    "  int v[2]; v = p;\n"
+    "  n += t;\n"
+    "  p += 1.5;\n"
+    "  d %= 2;\n"
+    "  t++;\n"
+    "  later++;\n"
+    "  n = p - q;\n"
+    "  p = &(n + 1);\n"
+    "  register int r; p = &r;\n"
+    "  n ? t : 1;\n"
+    "  n ? p : q;\n"
+    "}\n"
+    "void declare(int n) {\n"
+    "  int n;\n"
+    "  int s; float s;\n"
+    "  extern int e; static int e;\n"
+    "  typedef int I; typedef float I;\n"
+    "  static int *a = &n, *b = &own;\n"
+    "  inline int i;\n"
+    "  goto gone;\n"
+    "  __asm__(\"\" : \"=r\"(c) : \"0\"(n));\n"
+    "}\n"
+  }
+  var names: [2]str = {
+    ":1:14-1:15: error[C0228]: redefinition of identifier in the same scope",
+    ":2:22-2:23: error[C0228]: redefinition of identifier in the same scope",
+  }
+  var bodies: [24]str = {
+    ":8:3-8:8: error[C0226]: expression is not assignable",
+    ":9:3-9:4: error[C0226]: cannot modify an object of type 'const int'",
+    ":10:3-10:4: error[C0226]: cannot modify an object with a 'const' member, of type 'struct K'",
+    ":11:3-11:9: error[C0226]: expression is not assignable",
+    ":12:13-12:14: error[C0226]: cannot assign to an array of type 'int[2]'",
+    ":13:5-13:7: error[C0112]: invalid operands 'int' and 'struct T'",
+    ":14:5-14:7: error[C0112]: invalid operands 'int *' and 'double'",
+    ":15:5-15:7: error[C0112]: invalid operands 'double' and 'int'",
+    ":16:4-16:6: error[C0112]: cannot increment or decrement a value of type 'struct T'",
+    ":17:8-17:10: error[C0076]: arithmetic on a pointer to incomplete type 'struct Later'",
+    ":18:9-18:10: error[C0112]: invalid operands 'int *' and 'char *'",
+    ":19:8-19:15: error[C0227]: cannot take the address of an rvalue of type 'int'",
+    ":20:24-20:25: error[C0227]: cannot take the address of a 'register' object",
+    ":21:3-21:12: error[C0225]: incompatible operand types 'struct T' and 'int'",
+    ":22:3-22:12: error[C0225]: incompatible operand types 'int *' and 'char *'",
+    ":25:7-25:8: error[C0228]: redefinition of identifier in the same scope",
+    ":26:16-26:17: error[C0228]: redefinition of identifier in the same scope",
+    ":27:28-27:29: error[C0073]: declaration has conflicting linkage with prior declaration",
+    ":28:32-28:33: error[C0104]: typedef redefinition with different types",
+    ":29:19-29:21: error[C0148]: initializer element is not a compile-time constant",
+    ":29:28-29:32: error[C0148]: initializer element is not a compile-time constant",
+    ":30:3-30:9: error[C0131]: function specifier can only appear on functions",
+    ":31:8-31:12: error[C0171]: use of undeclared label",
+    ":32:21-32:22: error[C0226]: cannot modify an object of type 'const int'",
+  }
+  var path = expectOk(path_mod.join(a, td.path(), "bad.c"))
+  for (var i = 0usize; i < 2; i++) {
+    _ = expectOk(fs.writeFile(a, path.asStr(), sources[i]))
+    var given: [3]str = { "-std=gnu17", "-fsyntax-only", "bad.c" }
+    var args = makeArgVec(a, given[0..3])
+    var result = expectOk(runArgs(a, args.asSlice(), target, td.path()))
+    expectEqual(result.status, 1)
+    var text = ByteBuf.new(a)
+    const count = i == 0 ? 2usize : 24usize
+    for (var k = 0usize; k < count; k++) {
+      _ = expectOk(text.pushStr(path.asStr()))
+      _ = expectOk(text.pushStr(i == 0 ? names[k] : bodies[k]))
+      _ = expectOk(text.push('\n'))
+    }
+    expectStrEqual(result.errors.asStr(), text.asStr())
+  }
+}
+
+test "c.driver statement expressions, variable arrays, asm operands and record casts run" {
+  static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
+    var a = testAlloc()
+    var td = expectOk(tempDir())
+    var target = SemTarget.forId(TargetId.X8664UnknownLinuxGnu)
+    var path = expectOk(path_mod.join(a, td.path(), "main.c"))
+    var modes: [2]str = { "-std=gnu23", "-std=gnu89" }
+    var sources: [2]str = {
+      "#define HIDE(p, o) ({ unsigned long q; __asm__(\"\" : \"=r\"(q) : \"0\"(p)); (__typeof__(p))(q + (o)); })\n"
+      "#define FIND(a, n, x) ({ __label__ out; int i, r = -1; for (i = 0; i < (n); i++) if ((a)[i] == (x)) { r = i; goto out; } out: r; })\n"
+      "struct S { int a[4], n; };\n"
+      "struct N { struct N *next; int v; };\n"
+      "union U { struct N n; double d; int i; };\n"
+      "int shared = 7;\n"
+      "static int renamed __asm__(\"other\") = 21;\n"
+      "constexpr int three = 3;\n"
+      "static int log;\n"
+      "static void wipe(struct S *s) { s->a[0] = -1; }\n"
+      "static void note(int *k) { log = log * 10 + *k; }\n"
+      "static struct S made(int n) { return ({ __attribute__((cleanup(wipe))) struct S s = { { n, n + 1 }, n }; s; }); }\n"
+      "static int count(void) { return ({ static int n; ++n; }); }\n"
+      "static int pick(int x) { return ({ int r; switch (x) { case 1: r = 10; break; default: r = 20; } r; }); }\n"
+      "static int leave(int n) {\n"
+      "  int sum = 0;\n"
+      "  for (int i = 0; i < n; i++)\n"
+      "    sum += ({ __attribute__((cleanup(note))) int k = i; if (i == 1) continue; if (i == 3) break; i * 10; });\n"
+      "  return sum;\n"
+      "}\n"
+      "static int again(int n) { int s = 0, i = 0; top: s += ({ int v[i + 1]; v[i] = i; i++; if (i < n) goto top; (int)sizeof v; }); return s; }\n"
+      "static int grid(int n, int m, int g[n][m]) {\n"
+      "  int (*p)[m] = g + 1, h[n][m];\n"
+      "  typedef int row[m];\n"
+      "  m += 5;\n"
+      "  for (int i = 0; i < n; i++) for (int j = 0; j < 3; j++) h[i][j] = g[i][j] + 1;\n"
+      "  p++;\n"
+      "  return p[0][1] + (int)(p - g) * 100 + h[2][2] + (int)sizeof(row) * 1000 + (int)(sizeof h / sizeof *h) * 100000;\n"
+      "}\n"
+      "static void swap(int *a, int *b) { int x, y; __asm__(\"\" : \"=r\"(x), [o]\"=r\"(y) : \"0\"(*b), \"[o]\"(*a)); *a = x; *b = y; }\n"
+      "static int atomics(int n) {\n"
+      "  int g[3][n], v[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };\n"
+      "  int (*_Atomic row)[n] = g;\n"
+      "  int *_Atomic p = v, *q = v;\n"
+      "  row++;\n"
+      "  row += 1;\n"
+      "  __c11_atomic_fetch_add(&p, 3, 5);\n"
+      "  __atomic_fetch_add(&q, 8, 5);\n"
+      "  return (row - g) * 1000 + *(p + 1) * 100 + p[2] * 10 + (p - v) + *q;\n"
+      "}\n"
+      "extern inline int outer(void) { static int n = 4; return n + log; }\n"
+      "int main(void) {\n"
+      "  if (made(4).a[0] != 4 || made(5).n != 5) return 1;\n"
+      "  count(); count();\n"
+      "  if (count() != 3 || pick(1) != 10 || pick(2) != 20) return 2;\n"
+      "  if (leave(9) != 20 || log != 123) return 3;\n"
+      "  if (({ extern int shared; int inc(int); inc(shared); }) != 8) return 4;\n"
+      "  if (again(4) != 16) return 5;\n"
+      "  int g[3][3] = { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } };\n"
+      "  if (grid(3, 3, g) != 312218) return 6;\n"
+      "  int list[] = { 4, 5, 6 }, one = 1, two = 2;\n"
+      "  if (FIND(list, 3, 6) != 2 || FIND(list, 3, 9) != -1) return 7;\n"
+      "  swap(&one, &two);\n"
+      "  if (one != 2 || two != 1 || *HIDE(&list[0], 4) != 5) return 8;\n"
+      "  static int x = 6, *at = &x;\n"
+      "  static void *self = &self;\n"
+      "  void *near = ({ int y = 1; (void)y; (void *)&near; });\n"
+      "  if (*at != 6 || self != (void *)&self || near != (void *)&near) return 9;\n"
+      "  char fixed[three];\n"
+      "  { int three = one + 3; if (three == 3 || sizeof(char[three]) != 5) return 10; }\n"
+      "  union U u = (union U)2.5;\n"
+      "  struct N n = (struct N)(struct N){ .v = 3 };\n"
+      "  if (u.d != 2.5 || n.v != sizeof fixed || ((union { float f; unsigned u; }){ 1 }).u != 0x3f800000) return 11;\n"
+      "  static int *label = &renamed;\n"
+      "  extern int linked __asm__(\"shared\");\n"
+      "  if (atomics(5) != 2455 || *label != 21 || linked != 7) return 12;\n"
+      "  return sizeof(void) != 1 || outer() != 127 ? 13 : 0;\n"
+      "}\n"
+      "int inc(int x) { return x + 1; }\n",
+      "_Static_assert(sizeof(int) == 4);\n"
+      "int main(void) { return twice(3) != 6; }\n"
+      "int twice(a) int a; { return a + a; }\n"
+    }
+    var ways: [2][2]str = { { "--backend=direct", "-O0" }, { "--backend=llvm", "-O2" } }
+    for (var i = 0usize; i < 2; i++) {
+      _ = expectOk(fs.writeFile(a, path.asStr(), sources[i]))
+      for (var k = 0usize; k < 2; k++) {
+        var given: [7]str = { modes[i], ways[k][0], ways[k][1], "--no-cache", "main.c", "-o", "main" }
+        var args = makeArgVec(a, given[0..7])
+        var built = expectOk(runArgs(a, args.asSlice(), target, td.path()))
+        expectStrEqual(built.errors.asStr(), "")
+        var bin = expectOk(path_mod.join(a, td.path(), "main"))
+        var cmd = Command.new(a, bin.asStr())
+        var status = expectOk(cmd.status())
+        expectEqual(match status.code() { .Some(c) => c, .None => -1 }, 0)
+      }
+    }
+  }
+}
+
 test "c.driver a memory clobber on asm makes a loop read memory again" {
   static if (Target.os == TargetOs.Linux && Target.arch == TargetArch.X86_64) {
     var a = testAlloc()

@@ -91,6 +91,11 @@ pub struct DeclRecord {
   pub prevFileDecl: u32,
   /// Alignment that the declarations of an object ask for, or `0`.
   pub alignment: u32,
+  /// The constant value of a `constexpr` object, or `NO_INDEX`.
+  pub constant: u32,
+  /// The label of `__asm__("name")` in `DeclSession.asmLabels`, or `NO_INDEX`.
+  pub asmLabel: u32,
+  pub isThreadLocal: bool,
 }
 
 /// One tag-namespace (`struct`/`union`/`enum`) record.
@@ -735,6 +740,9 @@ impl ScopeTable {
         .scopeDepth = 0,
         .prevFileDecl = prevFile,
         .alignment = 0,
+        .constant = NO_INDEX,
+        .asmLabel = NO_INDEX,
+        .isThreadLocal = false,
       }
       try self.decls.push(rec)
       self.activeOrdinary.asMutSlice()[nameIdx] = newIdx
@@ -759,6 +767,9 @@ impl ScopeTable {
       .scopeDepth = curDepth,
       .prevFileDecl = NO_INDEX,
       .alignment = 0,
+      .constant = NO_INDEX,
+      .asmLabel = NO_INDEX,
+      .isThreadLocal = false,
     }
     try self.decls.push(rec)
     try self.ordinaryUndo.push(ScopeBindingEntry { .name = name, .prevIdx = prevActive })
@@ -770,6 +781,27 @@ impl ScopeTable {
   pub fn setAlignment(self: &mut Self, name: u32, alignment: u32) {
     const slot = self.activeOrdinary.asSlice()[@cast<usize>(name)]
     self.decls.asMutSlice()[@cast<usize>(slot)].alignment = alignment
+  }
+
+  /// Records the constant value of the active declaration of `name`, a `constexpr` object.
+  pub fn setConstant(self: &mut Self, name: u32, constant: u32) {
+    const slot = self.activeOrdinary.asSlice()[@cast<usize>(name)]
+    self.decls.asMutSlice()[@cast<usize>(slot)].constant = constant
+  }
+
+  /// Records what the address of the active declaration of `name` depends on.
+  pub fn setSymbol(self: &mut Self, name: u32, asmLabel: u32, isThreadLocal: bool) {
+    const record = &mut self.decls.asMutSlice()[@cast<usize>(self.activeOrdinary.asSlice()[@cast<usize>(name)])]
+    record.asmLabel = asmLabel
+    record.isThreadLocal = isThreadLocal
+  }
+
+  /// The active declaration of `name`, without a record of the read. The caller has looked it up.
+  pub fn activeDecl(self: &Self, name: u32) -> Option<DeclRecord> {
+    if (@cast<usize>(name) >= self.activeOrdinary.len()) { return .None }
+    const slot = self.activeOrdinary.asSlice()[@cast<usize>(name)]
+    if (slot == NO_INDEX) { return .None }
+    return .Some(self.decls.asSlice()[@cast<usize>(slot)])
   }
 
   /// Returns the active declaration slot or NO_INDEX. Preserve file-scope and

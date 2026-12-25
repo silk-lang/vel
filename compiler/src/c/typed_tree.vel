@@ -177,8 +177,11 @@ pub enum BuiltinKind : u8 {
   AtomicCompareExchangeStrong,
   AtomicCompareExchangeWeak,
   AtomicCompareExchangePtr,
+  /// GNU C adds to a pointer in bytes, `__c11_atomic_fetch_add` in elements.
   AtomicFetchAdd,
   AtomicFetchSub,
+  AtomicFetchAddElements,
+  AtomicFetchSubElements,
   AtomicFetchOr,
   AtomicFetchXor,
   AtomicFetchAnd,
@@ -207,39 +210,6 @@ pub enum BuiltinKind : u8 {
   Clrsb,
   /// `__builtin_prefetch`: evaluates its arguments and does nothing.
   Prefetch,
-}
-
-/// Discriminant for statements nested inside a GNU statement expression `({ ... })` (`EXT-1`).
-pub enum StmtExprNodeKind {
-  Block,
-  Expr,
-  LocalDecl,
-  If,
-  While,
-  DoWhile,
-  For,
-  Break,
-  Continue,
-  Return,
-  Null,
-}
-
-/// One checked statement node inside a GNU statement expression `({ ... })`.
-pub struct StmtExprNode {
-  pub kind: StmtExprNodeKind,
-  pub exprId: u32,
-  pub expr2Id: u32,
-  pub expr3Id: u32,
-  pub bodyNode: u32,
-  pub auxNode: u32,
-  pub childrenStart: u32,
-  pub childrenLen: u32,
-  pub localDeclId: u32,
-  pub localTy: TypeId,
-  /// Alignment that the declaration asks for, or `0`.
-  pub localAlign: u32,
-  pub localInitId: u32,
-  pub span: Span,
 }
 
 /// Unary operator kind.
@@ -459,8 +429,6 @@ pub owned struct TypedUnit {
   pub decls: Vec<TypedDecl>,
   pub constVals: Vec<ConstVal>,
   pub bodies: Vec<FunctionBodyRecord>,
-  pub stmtExprNodes: Vec<StmtExprNode>,
-  pub stmtExprChildren: Vec<u32>,
   pub stringData: ByteBuf,
   pub staticAssertsChecked: u32,
   /// Names given to `#pragma weak`: every declaration of one is `__attribute__((weak))`.
@@ -517,8 +485,6 @@ impl TypedUnit {
       .decls = Vec<TypedDecl>.new(a),
       .constVals = Vec<ConstVal>.new(a),
       .bodies = Vec<FunctionBodyRecord>.new(a),
-      .stmtExprNodes = Vec<StmtExprNode>.new(a),
-      .stmtExprChildren = Vec<u32>.new(a),
       .stringData = ByteBuf.new(a),
       .staticAssertsChecked = 0,
       .pragmaWeak = Vec<ByteBuf>.new(a),
@@ -579,16 +545,6 @@ impl TypedUnit {
   pub fn addBody(self: &mut Self, body: FunctionBodyRecord) -> Result<bool, AllocError> {
     try self.bodies.push(body)
     return .Ok(true)
-  }
-
-  pub fn addStmtExprNode(self: &mut Self, node: StmtExprNode) -> Result<u32, AllocError> {
-    const id = @cast<u32>(self.stmtExprNodes.len())
-    try self.stmtExprNodes.push(node)
-    return .Ok(id)
-  }
-
-  pub fn getStmtExprNode(self: &Self, id: u32) -> StmtExprNode {
-    return self.stmtExprNodes.asSlice()[@cast<usize>(id)]
   }
 }
 

@@ -654,6 +654,12 @@ impl TokenStream {
     return .Some(computeChunkSpellingDigest(&chunks[cid], embedPool, idents))
   }
 
+  /// The position of the token at `loc`.
+  pub fn lineColAt(self: &Self, chunkPool: &ChunkPool, loc: SourceLoc) -> LineCol {
+    const chunk = self.chunkIds.asSlice()[@cast<usize>(loc.chunkInstance)]
+    return chunkLineCol(&chunkPool.chunks.asSlice()[@cast<usize>(chunk)], @cast<usize>(loc.tokenIndex))
+  }
+
   /// Skips the entire current chunk in O(1) — called immediately after a §4.3 `DeclCache` replay
   /// hit so none of the chunk's tokens are lexed or parsed.
   pub fn skipCurrentChunk(self: &mut Self, chunkPool: &ChunkPool) {

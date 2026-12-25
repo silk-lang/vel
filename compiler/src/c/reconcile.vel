@@ -398,9 +398,9 @@ pub fn reconcileUnitWithLabels(
           binding = SymbolBinding.InlineOnly
         }
 
-        // C23 6.7.5p3: external-linkage `inline` definition cannot define modifiable static/TLS
+        // C23 6.7.5p3: an `inline` definition, which `extern` makes an external one, cannot define modifiable static/TLS
         // locals or reference internal-linkage identifiers!
-        if (s.linkage == Linkage.External && s.hasAnyInline) {
+        if (binding == SymbolBinding.InlineOnly && !s.hasAnyGnuInline) {
           if (facts.definesModifiableStaticLocal) {
             errorCount = errorCount + 1
             try diags.push(ReconcileDiag {

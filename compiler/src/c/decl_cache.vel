@@ -63,6 +63,10 @@ pub struct CachedDecl {
   pub isTentative: bool,
   pub isDefined: bool,
   pub alignment: u32,
+  /// The constant value of a `constexpr` object, or `NO_CONST`.
+  pub constant: u32,
+  pub asmLabel: u32,
+  pub isThreadLocal: bool,
 }
 
 /// One cached file-scope tag declaration or completion effect.
@@ -98,6 +102,9 @@ pub struct CachedBodyRange {
 /// One warning-option-free diagnostic stored relative to its chunk (§4.0, §4.3).
 pub struct CachedDeclDiag {
   pub tokenIndex: u32,
+  /// How far the span ends below its first line, and its width, or the end column when it does.
+  pub lineCount: u32,
+  pub width: u32,
   pub diagCode: u16,
   pub warnGroup: u16,
   pub defaultSeverity: u8,
@@ -119,6 +126,8 @@ pub struct ReplayedBody {
 /// Replayed diagnostic bound to the current unit's `chunkInstance` with its outer note resolved.
 pub struct ResolvedDeclDiag {
   pub loc: SourceLoc,
+  pub lineCount: u32,
+  pub width: u32,
   pub diagCode: u16,
   pub warnGroup: u16,
   pub defaultSeverity: u8,
@@ -589,6 +598,8 @@ impl DeclCacheStore {
       }
       try resolvedDiags.push(ResolvedDeclDiag {
         .loc = SourceLoc { .chunkInstance = chunkInstance, .tokenIndex = cd.tokenIndex },
+        .lineCount = cd.lineCount,
+        .width = cd.width,
         .diagCode = cd.diagCode,
         .warnGroup = cd.warnGroup,
         .defaultSeverity = cd.defaultSeverity,
@@ -630,6 +641,8 @@ impl DeclCacheStore {
         cd.isDefined
       )
       if (cd.alignment != 0) { scope.setAlignment(cd.name, cd.alignment) }
+      if (cd.asmLabel != ~0u32 || cd.isThreadLocal) { scope.setSymbol(cd.name, cd.asmLabel, cd.isThreadLocal) }
+      if (cd.constant != ~0u32) { scope.setConstant(cd.name, cd.constant) }
       k = k + 1usize
     }
 
@@ -712,6 +725,9 @@ test "c.decl_cache fast-path hit, pragma-change invalidation, slow-path hit, and
     .tokenIndex = 3,
     .isTentative = false,
     .isDefined = true,
+    .constant = ~0u32,
+    .asmLabel = ~0u32,
+    .isThreadLocal = false,
   }))
   _ = expectOk(builder.addBodyRange(CachedBodyRange {
     .funcName = idInner,
@@ -724,6 +740,8 @@ test "c.decl_cache fast-path hit, pragma-change invalidation, slow-path hit, and
   }))
   _ = expectOk(builder.addDiag(CachedDeclDiag {
     .tokenIndex = 3,
+    .lineCount = 0,
+    .width = 1,
     .diagCode = 1,
     .warnGroup = 0,
     .defaultSeverity = 1,
