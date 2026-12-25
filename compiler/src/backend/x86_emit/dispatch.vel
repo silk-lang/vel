@@ -753,6 +753,19 @@ fn markBswapDeadFixed(
   }
 }
 
+// Whether one of the first `limit` instructions of a block reads `value`, so that `value` is live
+// from the block's start, or its definition there, to that read.
+fn readsBefore(function: &SsaFunction, insts: &[usize], value: u64, limit: usize) -> bool {
+  for (var i: usize = 0; i < limit; i++) {
+    if (function.instructionRef(insts[i]).removed) { continue }
+    const ops = function.operandsOf(insts[i])
+    for (var j: usize = 0; j < ops.len; j++) {
+      if (ops[j] == value) { return true }
+    }
+  }
+  return false
+}
+
 fn isBswapSrcPreserved(
   em: &xst.Emitter,
   function: &SsaFunction,
@@ -771,6 +784,9 @@ fn isBswapSrcPreserved(
   const rSrc = xst.valReg(em, srcVal)
   const offSrc = xst.valOff(em, srcVal)
   if (rSrc == xf.regNone() && offSrc == 0) { return false }
+  // Part of the swap can sit in earlier blocks. Unless this block reads `srcVal`, it may be dead
+  // here and its register or stack slot may already hold another value.
+  if (!readsBefore(function, insts, srcVal, toPos)) { return false }
   const isCallerSaved = rSrc == 1 || rSrc == 2 || rSrc == 6 || rSrc == 7 || rSrc == 8 || rSrc == 9
   var j = fromPos
   while (j < toPos) {

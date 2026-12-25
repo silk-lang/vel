@@ -726,6 +726,43 @@ test "aarch64_emit: FP/FMA/sqrt, 128-bit NEON SIMD, AArch64 crypto intrinsic, an
   expectEqual(emitted.rodata.len() % 16, 0usize)
 }
 
+test "aarch64_emit: swaps bytes of a value only in a block that reads it" {
+  const a = testAlloc()
+  const word = Kind.integer(32)
+  for (var split = 0usize; split < 2; split++) {
+    var f = expectOk(SsaFunction.new(a, "swap", 64))
+    const x = expectOk(f.argument(word))
+    f.setResult(word)
+    for (var i = 0usize; i < 3; i++) { _ = expectOk(f.newBlock()) }
+    f.startBlock(0)
+    const c8 = expectOk(f.integer(32, 8))
+    const c16 = expectOk(f.integer(32, 16))
+    const mask = expectOk(f.integer(32, 0xFF00FF00))
+    const turned = expectOk(f.rotate(false, x, c16))
+    const mixed = expectOk(f.binary(Binary.Xor, x, turned))
+    const kept = expectOk(f.binary(Binary.And, mixed, mask))
+    const high = expectOk(f.binary(Binary.LShr, kept, c8))
+    const low = expectOk(f.rotate(false, x, c8))
+    var swapped = split == 0 ? expectOk(f.binary(Binary.Xor, high, low)) : none()
+    const same = expectOk(split == 0 ? f.compare(Predicate.Eq, swapped, c8) : f.compare(Predicate.Eq, high, low))
+    _ = expectOk(f.branchIf(same, 1, 2))
+    f.startBlock(1)
+    _ = expectOk(f.ret(c8))
+    f.startBlock(2)
+    if (split == 1) { swapped = expectOk(f.binary(Binary.Xor, high, low)) }
+    _ = expectOk(f.ret(swapped))
+    _ = expectOk(f.finish())
+    var emitted = expectOk(emit(a, &f, "swap", ""))
+    const code = emitted.code.asBytes()
+    var swaps = false
+    // rev Wd, Wn.
+    for (var i = 0usize; i + 3 < code.len; i += 4) {
+      if (code[i + 3] == 0x5A && code[i + 2] == 0xC0 && (code[i + 1] & 0xFC) == 0x08) { swaps = true }
+    }
+    expectTrue(swaps == (split == 0))
+  }
+}
+
 test "aarch64_emit: atomics, inline assembly, and Unsupported refusal paths" {
   var a = testAlloc()
   var f = expectOk(SsaFunction.new(a, "atomics_and_asm", 64))
