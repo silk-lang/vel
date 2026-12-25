@@ -2927,6 +2927,10 @@ pub fn buildOrderAndIntervals(
               }
               c = c + 1usize
             }
+            if (inlineAsm.operands.len() != 0) {
+              const placed = try x86_asm.planOperands(alloc, inlineAsm)
+              reservedCalleeMask = reservedCalleeMask | (placed.used & calleeBits)
+            }
             if (inst.result != noVal) {
               const rIdx = @cast<usize>(inst.result)
               if (rIdx < noXmmMut.len) { noXmmMut[rIdx] = 1 }

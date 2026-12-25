@@ -223,6 +223,11 @@ impl DeclSession {
     return &self.constVals.asSlice()[@cast<usize>(idx)]
   }
 
+  pub fn addDiagText(self: &mut Self, text: &[u8]) -> Result<u32, AllocError> {
+    const detail = try ByteBuf.fromSlice(self._alloc, text)
+    return self.addDiagDetail(detail)
+  }
+
   fn addDiagDetail(self: &mut Self, detail: ByteBuf) -> Result<u32, AllocError> {
     const idx = @cast<u32>(self.diagDetails.len())
     try self.diagDetails.push(detail)
@@ -1173,7 +1178,7 @@ impl Parser {
     return Parser.emitDiagWithDetail(&mut *self, code, span, NO_DIAG_DETAIL)
   }
 
-  fn emitDiagWithDetail(self: &mut Self, code: DiagCode, span: Span, detailIdx: u32) -> Result<bool, AllocError> {
+  pub fn emitDiagWithDetail(self: &mut Self, code: DiagCode, span: Span, detailIdx: u32) -> Result<bool, AllocError> {
     if (code.defaultSeverity() == Severity.Error) {
       self.errorCount = self.errorCount + 1
     }
@@ -7751,7 +7756,8 @@ impl Parser {
     if (isKw(tok, Keyword.Asm)) {
       const text = try Parser.parseAsmLabel(&mut *self, &mut *session, chunkPool, embedPool, idents)
       if (text != NO_ASM_LABEL) {
-        try Parser.emitDiag(&mut *self, DiagCode.InlineAsmBodyNotSupported, Span.fromToken(tok))
+        const detail = try session.addDiagText("inline assembly outside a function is not supported")
+        try Parser.emitDiagWithDetail(&mut *self, DiagCode.InlineAsmBodyNotSupported, Span.fromToken(tok), detail)
       }
       try Parser.consumePunct(&mut *self, Tok.TK_SEMI, chunkPool, embedPool, idents)
       return .Ok(true)

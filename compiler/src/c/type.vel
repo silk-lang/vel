@@ -2224,6 +2224,19 @@ impl TypeArena {
     return k == TagKind.Struct || k == TagKind.Union
   }
 
+  /// Whether values of type `ty` are GNU vectors.
+  pub fn isVector(self: &Self, ty: TypeId) -> bool {
+    const n = self.valueNode(ty)
+    return n.kind == TypeKind.Tag && isVectorRecord(self.tagRecord(n.tag))
+  }
+
+  pub fn isArray(self: &Self, ty: TypeId) -> bool { return self.valueNode(ty).kind == TypeKind.Array }
+
+  pub fn isLongDouble(self: &Self, ty: TypeId) -> bool {
+    const n = self.valueNode(ty)
+    return n.kind == TypeKind.Scalar && n.scalar == ScalarKind.LongDouble
+  }
+
   pub fn isAtomic(self: &Self, ty: TypeId) -> bool {
     return self.topQuals(ty).isAtomic()
   }

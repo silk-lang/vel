@@ -26,11 +26,15 @@ pub import c.body {
   TypedBody,
   TypedStmt,
 }
+import backend.ssa_function { AsmPlace }
+import backend.x86_asm as x86_asm
 import c.body { PendingGoto, VlaSnap }
 import c.diag { DiagCode, Severity }
 import c.embed { EmbedPool }
 import c.ident as Ident { IdentTable }
+import c.inline_asm as InlineAsm { AsmArgument, AsmCode, AsmConstraint }
 import c.int128 { I128 }
+import c.layout as Layout
 import c.literal { Keyword }
 import c.macro_table { ChunkPool, PpToken }
 import c.parser as P { DeclSession, DeclSpecResult, DeclaratorResult, Parser, ParserDiag }
@@ -39,7 +43,7 @@ import c.scope { BodyScope, DeclKind, Linkage, ScopeKind, ScopeTable }
 import c.standard { LanguageMode }
 import c.token as Tok
 import c.token_stream { BodyRange, CToken, CTokenKind, StreamPosition, TokenStream }
-import c.type { ArrayKind, QUAL_CONST, TypeArena, TypeId, TypeKind, VLA_PARAM_DIM }
+import c.type { ArrayKind, QUAL_CONST, ScalarKind, TypeArena, TypeId, TypeKind, VLA_PARAM_DIM }
 import c.typed_tree as TT {
   NO_ASM_LABEL,
   BuiltinKind,
@@ -164,46 +168,25 @@ fn asmFence(template: &[u8], clobbersMemory: bool) -> BuiltinKind {
 /// One operand of an `asm` statement: `[name] "constraint" (expression)`.
 struct AsmOperand {
   name: u32,
-  /// The output that an input shares its place with, by position or by name.
-  tiedTo: u32,
+  constraint: AsmConstraint,
+  /// The output that `[name]` in the constraint says.
   tiedName: u32,
-  /// The letter of a constraint that allows a single register, or `0`.
-  letter: u8,
-  inMemory: bool,
   exprId: u32,
+  span: Span,
 }
 
 impl AsmOperand {
-  fn sharesRegister(self: &Self, output: &AsmOperand, position: u32) -> bool {
-    return self.tiedTo == position
-      || (self.tiedName != Ident.NONE && self.tiedName == output.name)
-    || (self.letter != 0 && self.letter == output.letter)
+  fn isMemoryOnly(self: &Self) -> bool {
+    return self.constraint.allowsMemory && !self.constraint.allowsRegister && self.constraint.immediate == 0
   }
-}
 
-fn readAsmConstraint(text: &[u8], operand: &mut AsmOperand, idents: &IdentTable) {
-  var start = 0usize
-  while (start < text.len && (text[start] == '=' || text[start] == '+' || text[start] == '&' || text[start] == '%')) { start++ }
-  const rest = (text)[start..text.len]
-  if (rest.len == 0) { return }
-  if (rest[0] >= '0' && rest[0] <= '9') {
-    var position = 0u32
-    for (var i = 0usize; i < rest.len && rest[i] >= '0' && rest[i] <= '9'; i++) { position = position * 10 + @cast<u32>(rest[i] - '0') }
-    operand.tiedTo = position
-    return
+  fn isTiedTo(self: &Self, output: &AsmOperand, position: u32) -> bool {
+    return self.constraint.tied == position || (self.tiedName != Ident.NONE && self.tiedName == output.name)
   }
-  if (rest[0] == '[' && rest[rest.len - 1] == ']') {
-    if let .Some(name) = idents.lookup((rest)[1..rest.len - 1]) { operand.tiedName = name }
-    return
+
+  fn sharesRegister(self: &Self, output: &AsmOperand, position: u32) -> bool {
+    return self.isTiedTo(output, position) || (self.constraint.reg != InlineAsm.ANY_REGISTER && self.constraint.reg == output.constraint.reg)
   }
-  const isFixed = rest[0] == 'a' || rest[0] == 'b' || rest[0] == 'c' || rest[0] == 'd' || rest[0] == 'S' || rest[0] == 'D'
-  if (rest.len == 1 && isFixed) { operand.letter = rest[0] }
-  var allowsRegister = false
-  var allowsMemory = false
-  for (var i = 0usize; i < rest.len; i++) {
-    if (rest[i] == 'm' || rest[i] == 'o' || rest[i] == 'Q') { allowsMemory = true } else if (rest[i] != ',') { allowsRegister = true }
-  }
-  operand.inMemory = allowsMemory && !allowsRegister
 }
 
 fn isAsmQualifierToken(tok: CToken, idents: &IdentTable) -> bool {
@@ -775,6 +758,8 @@ impl BodyChecker {
           local.ty = finalTy
           local.initId = initId
           local.constValIdx = constValIdx
+          // Only inline assembly heeds the register of a variable.
+          local.asmLabelIdx = decl.asmLabelIdx
           local.vlaDimsStart = vlaDimsStart
           local.vlaDimsLen = vlaDimsLen
           local.vlaScopeId = vlaId
@@ -923,7 +908,7 @@ impl BodyChecker {
       const lead = try Parser.peek(&mut *parser, chunkPool, embedPool, idents)
       if (P.isPunct(lead, Tok.TK_COLON) || P.isPunct(lead, Tok.TK_COLON_COLON) || P.isPunct(lead, Tok.TK_RPAREN)) { return .Ok(true) }
       var operand = AsmOperand {
-        .name = Ident.NONE, .tiedTo = NO_EXPR, .tiedName = Ident.NONE, .letter = 0, .inMemory = false, .exprId = NO_EXPR
+        .name = Ident.NONE, .constraint = InlineAsm.readConstraint(""), .tiedName = Ident.NONE, .exprId = NO_EXPR, .span = Span.fromToken(lead)
       }
       if (try Parser.consumePunct(&mut *parser, Tok.TK_LBRACKET, chunkPool, embedPool, idents)) {
         const name = try Parser.next(&mut *parser, chunkPool, embedPool, idents)
@@ -936,9 +921,13 @@ impl BodyChecker {
         return .Ok(false)
       }
       const text = try BodyChecker.parseAsmString(&mut *parser, chunkPool, embedPool, idents)
-      readAsmConstraint(text.asBytes(), &mut operand, idents)
+      operand.constraint = InlineAsm.readConstraint(text.asBytes())
+      if (operand.constraint.isNamed) {
+        if let .Some(name) = idents.lookup(InlineAsm.tiedName(text.asBytes())) { operand.tiedName = name }
+      }
       try Parser.requirePunct(&mut *parser, Tok.TK_LPAREN, chunkPool, embedPool, idents)
       operand.exprId = try Parser.parseExpr(&mut *parser, &mut *session, chunkPool, embedPool, idents)
+      operand.span = parser.typed.getExpr(operand.exprId).span
       try Parser.requirePunct(&mut *parser, Tok.TK_RPAREN, chunkPool, embedPool, idents)
       try operands.push(operand)
       if (!(try Parser.consumePunct(&mut *parser, Tok.TK_COMMA, chunkPool, embedPool, idents))) { return .Ok(true) }
@@ -978,6 +967,11 @@ impl BodyChecker {
       .constValIdx = value.constValIdx,
       .span = value.span,
     })
+    return BodyChecker.addTemporary(&mut *parser, ty, initId, value.span, outStmts)
+  }
+
+  /// Declares a local without a name and answers an expression for it.
+  fn addTemporary(parser: &mut Parser, ty: TypeId, initId: u32, span: Span, outStmts: &mut Vec<u32>) -> Result<u32, AllocError> {
     const localIdx = @cast<u32>(parser.body.localDecls.len())
     try parser.body.localDecls.push(LocalDecl {
       .inferred = false,
@@ -999,13 +993,13 @@ impl BodyChecker {
       .vlaDimsLen = 0,
       .vlaScopeId = 0,
       .cleanupExprId = NO_EXPR,
-      .span = value.span,
+      .span = span,
     })
-    var st = makeStmt(StmtKind.Decl, value.span, BodyChecker.currentVlaDepth(&*parser))
+    var st = makeStmt(StmtKind.Decl, span, BodyChecker.currentVlaDepth(&*parser))
     st.localDeclIdx = localIdx
     const stId = try BodyChecker.addStmt(&mut *parser, st)
     try outStmts.push(stId)
-    var ref = TT.makeExpr(ExprKind.DeclRef, ty, value.span)
+    var ref = TT.makeExpr(ExprKind.DeclRef, ty, span)
     ref.declId = localIdx
     ref.declScopeDepth = ScopeTable.depth(&parser.scope)
     ref.declKind = DeclKind.Object
@@ -1013,9 +1007,298 @@ impl BodyChecker {
     return parser.typed.addExpr(ref)
   }
 
-  /// Parses an `asm` statement (`EXT-1`). Only templates without an effect on their operands are
-  /// supported (C0194). Such a statement evaluates its inputs, keeps memory accesses in order, and
-  /// copies each input that shares a register with an output to that output.
+  fn addCompound(parser: &mut Parser, items: &Vec<u32>, span: Span, vlaDepth: u32) -> Result<u32, AllocError> {
+    try BodyChecker.drainParserDiags(&mut *parser)
+    var st = makeStmt(StmtKind.Compound, span, vlaDepth)
+    st.childrenStart = @cast<u32>(parser.body.stmtChildren.len())
+    st.childrenLen = @cast<u32>(items.len())
+    try parser.body.stmtChildren.pushSlice(items.asSlice())
+    return BodyChecker.addStmt(&mut *parser, st)
+  }
+
+  fn emitAsmProblem(parser: &mut Parser, problem: &[u8], span: Span, session: &mut DeclSession) -> Result<bool, AllocError> {
+    const detail = try session.addDiagText(problem)
+    return Parser.emitDiagWithDetail(&mut *parser, DiagCode.InlineAsmBodyNotSupported, span, detail)
+  }
+
+  /// `target = value`, with the conversion of a cast.
+  fn addAssignment(parser: &mut Parser, target: u32, value: u32, outStmts: &mut Vec<u32>, session: &mut DeclSession) -> Result<bool, AllocError> {
+    const to = parser.typed.getExpr(target)
+    const from = parser.typed.getExpr(value)
+    const ty = session.types.lvalueConvert(to.ty)
+    var source = value
+    if (session.types.isScalar(ty) && !session.types.lvalueConvert(from.ty).equals(ty)) {
+      var cast = TT.makeExpr(ExprKind.Cast, ty, from.span)
+      cast.lhs = value
+      source = try parser.typed.addExpr(cast)
+    }
+    var copy = TT.makeExpr(ExprKind.BinaryOp, ty, to.span)
+    copy.binaryOp = TT.BinaryOpKind.Assign
+    copy.lhs = target
+    copy.rhs = source
+    const id = try parser.typed.addExpr(copy)
+    return BodyChecker.addExprStmt(&mut *parser, id, outStmts)
+  }
+
+  /// A temporary with the address of `exprId`.
+  fn addressToTemporary(parser: &mut Parser, exprId: u32, outStmts: &mut Vec<u32>, session: &mut DeclSession) -> Result<u32, AllocError> {
+    const object = parser.typed.getExpr(exprId)
+    var address = TT.makeExpr(ExprKind.UnaryOp, try session.types.pointerTo(object.ty), object.span)
+    address.unaryOp = TT.UnaryOpKind.AddrOf
+    address.lhs = exprId
+    const id = try parser.typed.addExpr(address)
+    return BodyChecker.copyToTemporary(&mut *parser, id, outStmts, &mut *session)
+  }
+
+  /// The register that `register T x __asm__("r10")` binds the operand to, or `ANY_REGISTER`.
+  fn boundRegister<'a>(parser: &Parser, exprId: u32, session: &'a DeclSession) -> &'a [u8] {
+    const value = parser.typed.getExpr(exprId)
+    if (value.kind != ExprKind.DeclRef || value.declScopeDepth == 0 || value.declId == NO_DECL) { return "" }
+    const decl = parser.body.localDecls.at(@cast<usize>(value.declId))
+    if ((decl.storageClass & TT.SC_REGISTER) == 0 || decl.asmLabelIdx == NO_ASM_LABEL) { return "" }
+    const name = session.getAsmLabel(decl.asmLabelIdx)
+    return name.len > 0 && (name[0] == '%' || name[0] == 1) ? name[1..name.len] : name
+  }
+
+  /// Decides where `operand` goes: a register that can hold its type, a constant that fits, or else
+  /// memory. Answers what is wrong when it can go nowhere.
+  fn placeAsmOperand(parser: &Parser, operand: &AsmOperand, isOutput: bool, argument: &mut AsmArgument, session: &DeclSession) -> Result<&'static [u8], AllocError> {
+    const constraint = &operand.constraint
+    if (!constraint.isKnown) { return .Ok("unsupported constraint in inline assembly") }
+    const value = parser.typed.getExpr(operand.exprId)
+    const ty = session.types.lvalueConvert(value.ty)
+    argument.isEarly = constraint.isEarly
+    if (constraint.place == AsmPlace.Flag) {
+      argument.place = AsmPlace.Flag
+      argument.reg = constraint.reg
+      return .Ok(isOutput && !constraint.isReadWrite && session.types.isInteger(ty) ? "" : "a flag output of inline assembly has to be an integer")
+    }
+    if (!isOutput && constraint.immediate != 0 && value.isIntConstExpr && value.constValIdx != NO_CONST) {
+      const known = session.getConstVal(value.constValIdx)
+      if (Type.isVariant(known, .Int)) {
+        const number = &Type.payload(known, .Int)
+        const bits = number.isSigned ? number.signedVal.toI64Trunc() : number.unsignedVal.toI128Bits().toI64Trunc()
+        if (InlineAsm.fitsImmediate(constraint.immediate, bits)) {
+          argument.place = AsmPlace.Immediate
+          argument.value = bits
+          return .Ok("")
+        }
+      }
+    }
+    const size = match try Layout.typeLayout(parser.alloc, &session.types, ty, &parser.target) {
+      .Some(layout) => layout.size,
+      .None => 0u64,
+    }
+    const isPointer = session.types.isPointer(ty) || (session.types.isArray(ty) && !isOutput)
+    const isLongDouble = session.types.isLongDouble(ty)
+    const isVector = session.types.isVector(ty)
+    if (constraint.allowsRegister) {
+      const isScalar = session.types.isScalar(ty) && !isLongDouble
+      const isFloat = session.types.isBinaryRealFloating(ty)
+      const fits = match constraint.place {
+        AsmPlace.Vector => (isScalar && (size == 4 || size == 8)) || (isVector && (size == 16 || size == 32)),
+        AsmPlace.StackTop | AsmPlace.StackSecond => isLongDouble || (isFloat && (size == 4 || size == 8)),
+        _ => isPointer || isScalar && (size == 1 || size == 2 || size == 4 || size == 8),
+      }
+      if (fits) {
+        argument.place = constraint.place
+        argument.reg = constraint.reg
+        const bound = BodyChecker.boundRegister(parser, operand.exprId, session)
+        if (bound.len > 0 && constraint.reg == InlineAsm.ANY_REGISTER) {
+          const number = constraint.place == AsmPlace.Vector ? x86_asm.parseVectorName(bound) : x86_asm.parseRegisterName(bound)
+          if let .Some(found) = number { argument.reg = found } else { return .Ok("unsupported register for a variable in inline assembly") }
+          if (constraint.place != AsmPlace.Vector && (argument.reg == 4 || argument.reg == 5)) { return .Ok("unsupported register for a variable in inline assembly") }
+          if (constraint.place == AsmPlace.LegacyRegister) { argument.place = AsmPlace.Register }
+        }
+        return .Ok("")
+      }
+    }
+    if (constraint.allowsMemory) {
+      argument.place = AsmPlace.Memory
+      return .Ok(value.isBitField ? "a bit-field cannot be a memory operand of inline assembly" : "")
+    }
+    if (constraint.immediate != 0 && !constraint.allowsRegister) {
+      return .Ok("this operand of inline assembly has to be a constant in the range of its constraint")
+    }
+    return .Ok("the type of this operand of inline assembly does not fit its constraint")
+  }
+
+  /// Turns an `asm` statement with instructions into an `StmtKind.Assembly` between statements that
+  /// evaluate its operands once and in order, and ones that assign its outputs. Everything the
+  /// assembly itself refers to is a temporary. `hasOperands` says whether the statement has any
+  /// colon. Answers false after a diagnostic.
+  fn buildAssembly(
+    parser: &mut Parser,
+    template: &[u8],
+    hasOperands: bool,
+    outputs: &[AsmOperand],
+    inputs: &[AsmOperand],
+    clobbers: ByteBuf,
+    span: Span,
+    items: &mut Vec<u32>,
+    session: &mut DeclSession,
+    idents: &IdentTable,
+  ) -> Result<bool, AllocError> {
+    var code = AsmCode {
+      .template = ByteBuf.new(parser.alloc), .clobbers = clobbers, .arguments = Vec<AsmArgument>.new(parser.alloc)
+    }
+    var names = Vec<&[u8]>.new(parser.alloc)
+    for (var i = 0usize; i < outputs.len + inputs.len; i++) {
+      const operand = i < outputs.len ? &outputs[i] : &inputs[i - outputs.len]
+      try names.push(operand.name == Ident.NONE ? "" : idents.spelling(operand.name))
+    }
+    if (!(try InlineAsm.translateTemplate(&mut code.template, template, names.asSlice(), hasOperands))) {
+      try BodyChecker.emitAsmProblem(&mut *parser, "this template of inline assembly names an operand that does not exist, or a label", span, &mut *session)
+      return .Ok(false)
+    }
+
+    const blank = AsmArgument {
+      .place = AsmPlace.Register, .reg = InlineAsm.ANY_REGISTER, .tied = InlineAsm.UNTIED, .isOutput = false, .isEarly = false, .exprId = NO_EXPR, .value = 0
+    }
+    var targets = Vec<u32>.new(parser.alloc)
+    var isValid = true
+    for (var i = 0usize; i < outputs.len; i++) {
+      const output = &outputs[i]
+      const target = parser.typed.getExpr(output.exprId)
+      try targets.push(NO_EXPR)
+      if (target.kind == ExprKind.Error) { return .Ok(false) }
+      // An array can be written in memory.
+      const isArray = target.isLvalue && output.isMemoryOnly() && session.types.isArray(target.ty)
+      if (!isArray && !(try Parser.checkModifiable(&mut *parser, &target, &mut *session, idents))) { return .Ok(false) }
+      var argument = blank
+      argument.isOutput = true
+      const problem = try BodyChecker.placeAsmOperand(&*parser, output, true, &mut argument, &*session)
+      if (problem.len > 0) {
+        try BodyChecker.emitAsmProblem(&mut *parser, problem, target.span, &mut *session)
+        isValid = false
+        try code.arguments.push(argument)
+        continue
+      }
+      if (argument.place == AsmPlace.Memory) {
+        argument.exprId = try BodyChecker.addressToTemporary(&mut *parser, output.exprId, items, &mut *session)
+        try code.arguments.push(argument)
+        continue
+      }
+      // The target is evaluated before the assembly, and only once.
+      var place = output.exprId
+      if (target.kind != ExprKind.DeclRef && !target.isBitField) {
+        const pointer = try BodyChecker.addressToTemporary(&mut *parser, output.exprId, items, &mut *session)
+        var deref = TT.makeExpr(ExprKind.UnaryOp, target.ty, target.span)
+        deref.unaryOp = TT.UnaryOpKind.Deref
+        deref.lhs = pointer
+        deref.isLvalue = true
+        place = try parser.typed.addExpr(deref)
+      }
+      targets.asMutSlice()[i] = place
+      var ty = session.types.lvalueConvert(target.ty)
+      if (argument.place == AsmPlace.Flag) { ty = session.types.scalar(ScalarKind.UnsignedChar) }
+      // An input with more bits than the output it is tied to decides the size of the register.
+      for (var k = 0usize; k < inputs.len; k++) {
+        if (!inputs[k].isTiedTo(output, @cast<u32>(i)) || !session.types.isInteger(ty)) { continue }
+        const given = session.types.lvalueConvert(parser.typed.getExpr(inputs[k].exprId).ty)
+        if (session.types.isInteger(given) && try BodyChecker.sizeOf(&*parser, given, &*session) > try BodyChecker.sizeOf(&*parser, ty, &*session)) { ty = given }
+      }
+      argument.exprId = try BodyChecker.addTemporary(&mut *parser, ty, NO_INIT, target.span, items)
+      if (output.constraint.isReadWrite) {
+        try BodyChecker.addAssignment(&mut *parser, argument.exprId, place, items, &mut *session)
+      }
+      try code.arguments.push(argument)
+    }
+
+    for (var k = 0usize; k < inputs.len; k++) {
+      const input = &inputs[k]
+      const value = parser.typed.getExpr(input.exprId)
+      if (value.kind == ExprKind.Error) { return .Ok(false) }
+      var argument = blank
+      for (var i = 0usize; i < outputs.len; i++) {
+        if (input.isTiedTo(&outputs[i], @cast<u32>(i))) { argument.tied = @cast<u32>(i) }
+      }
+      var problem = ""
+      if (argument.tied != InlineAsm.UNTIED) {
+        const output = code.arguments.asSlice()[@cast<usize>(argument.tied)]
+        argument.place = output.place
+        argument.reg = output.reg
+        if (output.place == AsmPlace.Memory || output.place == AsmPlace.Flag || outputs[@cast<usize>(argument.tied)].constraint.isReadWrite) {
+          problem = "an input of inline assembly can only share the place of an output in a register"
+        } else if (output.exprId != NO_EXPR) {
+          const ty = parser.typed.getExpr(output.exprId).ty
+          const decayed = try session.types.decay(value.ty)
+          const given = session.types.lvalueConvert(decayed)
+          if (!session.types.isScalar(ty) && !given.equals(ty) || session.types.isScalar(ty) != session.types.isScalar(given)
+            || session.types.isBinaryRealFloating(ty) != session.types.isBinaryRealFloating(given)) {
+            problem = "an input of inline assembly has a type unlike that of the output it shares a place with"
+          } else {
+            argument.exprId = try BodyChecker.addTemporary(&mut *parser, ty, NO_INIT, value.span, items)
+            try BodyChecker.addAssignment(&mut *parser, argument.exprId, input.exprId, items, &mut *session)
+          }
+        }
+      } else if (input.constraint.tied != InlineAsm.UNTIED || input.constraint.isNamed) {
+        problem = "an input of inline assembly shares the place of an output that does not exist"
+      } else {
+        problem = try BodyChecker.placeAsmOperand(&*parser, input, false, &mut argument, &*session)
+        if (problem.len == 0 && argument.place == AsmPlace.Memory) {
+          const held = value.isLvalue ? input.exprId : try BodyChecker.copyToTemporary(&mut *parser, input.exprId, items, &mut *session)
+          argument.exprId = try BodyChecker.addressToTemporary(&mut *parser, held, items, &mut *session)
+        } else if (problem.len == 0 && argument.place != AsmPlace.Immediate) {
+          argument.exprId = try BodyChecker.copyToTemporary(&mut *parser, input.exprId, items, &mut *session)
+        } else {
+          argument.exprId = input.exprId
+        }
+      }
+      if (problem.len > 0) {
+        try BodyChecker.emitAsmProblem(&mut *parser, problem, value.span, &mut *session)
+        isValid = false
+      }
+      try code.arguments.push(argument)
+    }
+    // `"+r"` is an output and an input tied to it. The template cannot name the input.
+    for (var i = 0usize; i < outputs.len; i++) {
+      var argument = code.arguments.asSlice()[i]
+      if (!outputs[i].constraint.isReadWrite || argument.place == AsmPlace.Memory) { continue }
+      argument.isOutput = false
+      argument.isEarly = false
+      argument.tied = @cast<u32>(i)
+      try code.arguments.push(argument)
+    }
+    if (!isValid) { return .Ok(false) }
+    const changed = x86_asm.parseClobberMask(code.clobbers.asBytes())
+    var taken = 0u64
+    for (var i = 0usize; i < code.arguments.len(); i++) {
+      const argument = code.arguments.asSlice()[i]
+      if (argument.reg > 15 || (argument.place != AsmPlace.Register && argument.place != AsmPlace.LegacyRegister)) { continue }
+      const bit = 1u64 << @cast<u64>(argument.reg)
+      if ((changed & bit) != 0 || (argument.isOutput && (taken & bit) != 0)) {
+        const usedAt = parser.typed.getExpr(argument.exprId).span
+        try BodyChecker.emitAsmProblem(&mut *parser, "inline assembly uses the same register twice", usedAt, &mut *session)
+        return .Ok(false)
+      }
+      if (argument.isOutput) { taken = taken | bit }
+    }
+
+    var st = makeStmt(StmtKind.Assembly, span, BodyChecker.currentVlaDepth(&*parser))
+    st.exprId = @cast<u32>(parser.body.assemblies.len())
+    var temporaries = Vec<u32>.new(parser.alloc)
+    for (var i = 0usize; i < outputs.len; i++) { try temporaries.push(code.arguments.asSlice()[i].exprId) }
+    try parser.body.assemblies.push(code)
+    const stId = try BodyChecker.addStmt(&mut *parser, st)
+    try items.push(stId)
+    for (var i = 0usize; i < outputs.len; i++) {
+      if (targets.asSlice()[i] == NO_EXPR) { continue }
+      try BodyChecker.addAssignment(&mut *parser, targets.asSlice()[i], temporaries.asSlice()[i], items, &mut *session)
+    }
+    return .Ok(true)
+  }
+
+  fn sizeOf(parser: &Parser, ty: TypeId, session: &DeclSession) -> Result<u64, AllocError> {
+    return match try Layout.typeLayout(parser.alloc, &session.types, ty, &parser.target) {
+      .Some(layout) => .Ok(layout.size),
+      .None => .Ok(0u64),
+    }
+  }
+
+  /// Parses an `asm` statement (`EXT-1`). One without instructions evaluates its
+  /// inputs, keeps memory accesses in order, and copies each input that shares a register with an
+  /// output to that output. Any other is checked by `buildAssembly`.
   fn parseAsmStmt(
     parser: &mut Parser,
     startSpan: Span,
@@ -1034,7 +1317,7 @@ impl BodyChecker {
     try Parser.requirePunct(&mut *parser, Tok.TK_LPAREN, chunkPool, embedPool, idents)
     const lead = try Parser.peek(&mut *parser, chunkPool, embedPool, idents)
     const template = try BodyChecker.parseAsmString(&mut *parser, chunkPool, embedPool, idents)
-    if (lead.kind != CTokenKind.StringLit || !isAllowedZeroOpAsmTemplate(template.asBytes())) {
+    if (lead.kind != CTokenKind.StringLit) {
       var depth = 1usize
       while (true) {
         const tok = try Parser.peek(&mut *parser, chunkPool, embedPool, idents)
@@ -1053,7 +1336,9 @@ impl BodyChecker {
     // `: outputs : inputs : clobbers : labels`
     var outputs = Vec<AsmOperand>.new(parser.alloc)
     var inputs = Vec<AsmOperand>.new(parser.alloc)
+    var clobbers = ByteBuf.new(parser.alloc)
     var clobbersMemory = false
+    var problem = ""
     var section = 0u32
     while (true) {
       const tok = try Parser.peek(&mut *parser, chunkPool, embedPool, idents)
@@ -1071,9 +1356,11 @@ impl BodyChecker {
         if (section == 3 && item.kind == CTokenKind.StringLit) {
           const clobber = try BodyChecker.parseAsmString(&mut *parser, chunkPool, embedPool, idents)
           if (P.sameBytes(trimAsciiSpaces(clobber.asBytes()), "memory")) { clobbersMemory = true }
+          if (!(try InlineAsm.addClobber(&mut clobbers, clobber.asBytes()))) { problem = "unsupported register in the clobbers of inline assembly" }
         } else if (section == 4 && item.kind == CTokenKind.Ident) {
           try Parser.discardToken(&mut *parser, chunkPool, embedPool, idents)
           _ = try parser.body.useLabel(item.ident, Span.fromToken(item))
+          problem = "inline assembly that jumps to labels is not supported"
         } else {
           break
         }
@@ -1084,13 +1371,27 @@ impl BodyChecker {
     try Parser.requirePunct(&mut *parser, Tok.TK_SEMI, chunkPool, embedPool, idents)
 
     var items = Vec<u32>.new(parser.alloc)
+    const id = parser.target.id()
+    const isX86 = id == TargetId.X8664UnknownLinuxGnu || id == TargetId.X8664AppleDarwin
+    if (isX86 ? trimAsciiSpaces(template.asBytes()).len > 0 : !isAllowedZeroOpAsmTemplate(template.asBytes())) {
+      if (!isX86) { problem = "inline assembly with instructions is only supported on x86-64" }
+      if (problem.len > 0) {
+        try BodyChecker.emitAsmProblem(&mut *parser, problem, Span.fromToken(keyword), &mut *session)
+      } else if (try BodyChecker.buildAssembly(
+        &mut *parser, template.asBytes(), section > 0, outputs.asSlice(), inputs.asSlice(), clobbers, startSpan, &mut items, &mut *session, idents
+        )) {
+        return BodyChecker.addCompound(&mut *parser, &items, startSpan, vlaDepth)
+      }
+      try BodyChecker.drainParserDiags(&mut *parser)
+      return BodyChecker.addStmt(&mut *parser, makeStmt(StmtKind.Error, Span.fromToken(keyword), vlaDepth))
+    }
     var copies = Vec<u32>.new(parser.alloc)
     for (var i = 0usize; i < inputs.len(); i++) {
       const input = inputs.asSlice()[i]
       const value = parser.typed.getExpr(input.exprId)
       if (value.kind == ExprKind.Error || session.types.isVoid(value.ty)) {
         try copies.push(NO_EXPR)
-      } else if (input.inMemory && value.isLvalue) {
+      } else if (input.isMemoryOnly() && value.isLvalue) {
         try copies.push(NO_EXPR)
         try BodyChecker.evaluateAddress(&mut *parser, input.exprId, &mut items, &mut *session)
       } else {
@@ -1132,12 +1433,7 @@ impl BodyChecker {
       const copyId = try parser.typed.addExpr(copy)
       try BodyChecker.addExprStmt(&mut *parser, copyId, &mut items)
     }
-    try BodyChecker.drainParserDiags(&mut *parser)
-    var st = makeStmt(StmtKind.Compound, startSpan, vlaDepth)
-    st.childrenStart = @cast<u32>(parser.body.stmtChildren.len())
-    st.childrenLen = @cast<u32>(items.len())
-    try parser.body.stmtChildren.pushSlice(items.asSlice())
-    return BodyChecker.addStmt(&mut *parser, st)
+    return BodyChecker.addCompound(&mut *parser, &items, startSpan, vlaDepth)
   }
 
   fn addExprStmt(parser: &mut Parser, exprId: u32, outStmts: &mut Vec<u32>) -> Result<bool, AllocError> {
@@ -1727,7 +2023,7 @@ impl BodyChecker {
       return .Ok(try BodyChecker.addStmt(&mut *parser, makeStmt(StmtKind.Error, Span.fromToken(bad), vlaDepth)))
     }
 
-    // Inline `asm(...)` statements (`EXT-1`, C0194).
+    // Inline `asm(...)` statements (`EXT-1`).
     if ((isKeyword && tok.keyword == Keyword.Asm)
       || (tok.kind == CTokenKind.Ident
       && (statementWord(spelling, "asm")
@@ -2014,6 +2310,7 @@ pub fn parseFunctionBody(
   _ = &oldStringData
   var outStmts = replace<Vec<TypedStmt>>(&mut parser.body.stmts, Vec<TypedStmt>.new(a))
   var outStmtChildren = replace<Vec<u32>>(&mut parser.body.stmtChildren, Vec<u32>.new(a))
+  var outAssemblies = replace<Vec<AsmCode>>(&mut parser.body.assemblies, Vec<AsmCode>.new(a))
   var outLocalDecls = replace<Vec<LocalDecl>>(&mut parser.body.localDecls, Vec<LocalDecl>.new(a))
   var outVlaDimExprs = replace<Vec<u32>>(&mut parser.body.vlaDimExprs, Vec<u32>.new(a))
   var outSwitches = replace<Vec<SwitchRecord>>(&mut parser.body.switches, Vec<SwitchRecord>.new(a))
@@ -2033,6 +2330,7 @@ pub fn parseFunctionBody(
     .typed = outTyped,
     .stmts = outStmts,
     .stmtChildren = outStmtChildren,
+    .assemblies = outAssemblies,
     .localDecls = outLocalDecls,
     .vlaDimExprs = outVlaDimExprs,
     .paramVlaExprs = paramVlaExprs,

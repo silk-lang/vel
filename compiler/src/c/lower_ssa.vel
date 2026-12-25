@@ -16,6 +16,8 @@ import backend.ssa_bit_fields { bitFieldUnit, loadSplitBits, storeSplitBits }
 import backend.ssa_function {
   AbiExtension,
   AbiValueClass,
+  AsmOperand,
+  AsmPlace,
   AtomicOrdering,
   Binary,
   CallingConvention,
@@ -23,6 +25,7 @@ import backend.ssa_function {
   Count,
   Kind,
   Modify,
+  NO_TIE,
   Operation,
   OptLevel,
   ParameterAbi,
@@ -46,6 +49,7 @@ import c.const_val { ConstVal }
 import c.embed { EmbedPool, EmbedRun }
 import c.ident as Ident
 import c.ident { IdentTable }
+import c.inline_asm { AsmCode, UNTIED }
 import c.layout as Layout
 import c.layout { FieldLayout, RecordLayout }
 import c.loc as Loc
@@ -7338,6 +7342,60 @@ impl SsaLowerer {
     return .Ok(true)
   }
 
+  /// Lowers a checked assembly. Its outputs and x87 inputs are temporaries passed by address.
+  fn lowerAssembly(
+    self: &mut Self,
+    code: &AsmCode,
+    body: &TypedBody,
+    unitDecls: &[TypedDecl],
+    session: &DeclSession,
+    embedPool: &EmbedPool,
+    idents: &IdentTable,
+  ) -> Result<bool, AllocError> {
+    const arguments = code.arguments.asSlice()
+    var described = try Vec<AsmOperand>.withCapacity(self._alloc, arguments.len)
+    var values = try Vec<u64>.withCapacity(self._alloc, arguments.len)
+    for (var i = 0usize; i < arguments.len; i++) {
+      const argument = arguments[i]
+      const ty = body.typed.exprRef(argument.exprId).ty
+      const isPointed = argument.place == AsmPlace.Memory
+      const held = isPointed ? session.types.node(session.types.lvalueConvert(ty)).inner : ty
+      const isVector = session.types.isVector(held)
+      const isAggregate = !isVector && isAggregateType(&session.types, held)
+      const isStack = argument.place == AsmPlace.StackTop || argument.place == AsmPlace.StackSecond
+      const size = isAggregate || !session.types.isComplete(held) ? 8u64 : (try self.layoutOf(&session.types, held)).size
+      var kind = isAggregate || isVector ? Kind.integer(64) : cTypeToSsaKind(&session.types, held, &self.target)
+      if (isVector) { kind = Kind.vector(Kind.integer(8), @cast<usize>(size)) }
+      if (kind.isAddress() || (kind.isFloat() && argument.place != AsmPlace.Vector && !isStack)) { kind = Kind.integer(@cast<usize>(size) * 8) }
+
+      var value = none()
+      if (argument.place == AsmPlace.Immediate) {
+        value = try self.f.constant(kind, @cast<u64>(argument.value))
+      } else if (argument.isOutput && !isPointed || isStack) {
+        value = (try self.lowerLValue(argument.exprId, body, unitDecls, session, embedPool, idents)).addr
+      } else {
+        value = try self.lowerExpr(argument.exprId, body, unitDecls, session, embedPool, idents)
+        if (isVector && !isPointed) {
+          value = try self.f.load(kind, value, 0, 1usize)
+        } else if (self.f.kindOf(value).isFloat() && !kind.isFloat()) {
+          value = try self.f.cast(Cast.Bitcast, value, kind)
+        } else if (!isPointed && self.f.kindOf(value).isAddress()) {
+          value = try self.f.cast(Cast.PtrToInt, value, kind)
+        }
+      }
+      try values.push(value)
+      try described.push(AsmOperand {
+        .place = argument.place,
+        .kind = kind,
+        .reg = argument.reg,
+        .tied = argument.tied == UNTIED ? NO_TIE : @cast<usize>(argument.tied),
+        .isOutput = argument.isOutput,
+        .isEarly = argument.isEarly,
+      })
+    }
+    return self.f.inlineAsmOperands(code.template.asBytes(), code.clobbers.asBytes(), described.asSlice(), values.asSlice())
+  }
+
   /// Lowers one `TypedStmt` into SSA blocks/instructions.
   fn lowerStmt(
     self: &mut Self,
@@ -7355,7 +7413,13 @@ impl SsaLowerer {
     }
 
     match st.kind {
-      StmtKind.Null | StmtKind.StaticAssert | StmtKind.Fallthrough | StmtKind.Error => {
+      StmtKind.Error => {
+        // A diagnostic about a system header does not stop the build, so this code may exist but
+        // cannot do what it should.
+        if (!self.f.isOpen()) { return .Ok(true) }
+        return self.f.trap()
+      },
+      StmtKind.Null | StmtKind.StaticAssert | StmtKind.Fallthrough => {
         return .Ok(true)
       },
       StmtKind.Expr => {
@@ -7374,6 +7438,10 @@ impl SsaLowerer {
           }
         }
         return .Ok(true)
+      },
+      StmtKind.Assembly => {
+        if (!self.f.isOpen()) { return .Ok(true) }
+        return self.lowerAssembly(&body.assemblies.asSlice()[@cast<usize>(st.exprId)], body, unitDecls, session, embedPool, idents)
       },
       StmtKind.Decl => {
         if (!self.f.isOpen() || st.localDeclIdx == NO_DECL) { return .Ok(true) }

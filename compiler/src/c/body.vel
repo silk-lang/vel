@@ -1,6 +1,7 @@
 //! What the statements of one C function become: the checked tree in [`TypedBody`], and the
 //! [`BodyState`] that `c.stmt` keeps in the parser while it builds that tree.
 import c.diag { DiagCode }
+import c.inline_asm { AsmCode }
 import c.pragma_state { StdcPragmaState }
 import c.scope { DeclKind }
 import c.type { TypeId }
@@ -73,6 +74,8 @@ pub enum StmtKind {
   Case,
   Default,
   Decl,
+  /// Inline assembly, `TypedBody.assemblies` at `exprId`.
+  Assembly,
   StaticAssert,
   Fallthrough,
   Error,
@@ -246,6 +249,7 @@ pub owned struct TypedBody {
   pub typed: TypedUnit,
   pub stmts: Vec<TypedStmt>,
   pub stmtChildren: Vec<u32>,
+  pub assemblies: Vec<AsmCode>,
   pub localDecls: Vec<LocalDecl>,
   pub vlaDimExprs: Vec<u32>,
   /// The array dimensions in the parameter list, and the `TypeNode.arrayLen` that names each.
@@ -272,6 +276,7 @@ pub owned struct BodyState {
   pub isVariadic: bool,
   pub stmts: Vec<TypedStmt>,
   pub stmtChildren: Vec<u32>,
+  pub assemblies: Vec<AsmCode>,
   pub localDecls: Vec<LocalDecl>,
   pub vlaDimExprs: Vec<u32>,
   pub switches: Vec<SwitchRecord>,
@@ -306,6 +311,7 @@ impl BodyState {
       .isVariadic = false,
       .stmts = Vec<TypedStmt>.new(a),
       .stmtChildren = Vec<u32>.new(a),
+      .assemblies = Vec<AsmCode>.new(a),
       .localDecls = Vec<LocalDecl>.new(a),
       .vlaDimExprs = Vec<u32>.new(a),
       .switches = Vec<SwitchRecord>.new(a),

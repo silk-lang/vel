@@ -341,9 +341,9 @@ fn emitMemBytes(out: &mut ByteBuf, reg: u8, mem: Mem, rex: u8, op: u8, hasOp: bo
   if (mem.rip) {
     buf[2] = r | 5
   } else if (mem.abs) {
-    // SIB without either index or base, followed by disp32.
+    // SIB without a base, followed by disp32.
     buf[2] = r | 4
-    buf[3] = 0x25
+    buf[3] = mem.index == 255 ? 0x25 : ((scaleBits(mem.scale) << 6) | ((mem.index & 7) << 3) | 5)
     dispAt = 4
   } else {
     const base = mem.base & 7
@@ -372,7 +372,9 @@ fn emitMemBytes(out: &mut ByteBuf, reg: u8, mem: Mem, rex: u8, op: u8, hasOp: bo
   return .Ok(out.len() - width)
 }
 
-fn emitModRmMem(out: &mut ByteBuf, reg: u8, mem: Mem) -> Result<usize, AllocError> {
+/// Appends the ModRM, SIB and displacement bytes that name `mem` next to `reg`, whose fourth bits
+/// belong in a prefix. Answers the offset of the displacement.
+pub fn modRmMem(out: &mut ByteBuf, reg: u8, mem: Mem) -> Result<usize, AllocError> {
   return emitMemBytes(out, reg, mem, 0, 0, false)
 }
 
@@ -691,7 +693,7 @@ pub fn movzxRm8(out: &mut ByteBuf, dst: u8, mem: Mem) -> Result<usize, AllocErro
   try emitSegmentPrefix(out, mem)
   try emitRexRm(out, false, dst, mem, false)
   try push2(out, 0x0F, 0xB6)
-  return emitModRmMem(out, dst, mem)
+  return modRmMem(out, dst, mem)
 }
 
 /// `movzx dst32, word ptr [mem]` (16-bit zero-extending load), returning displacement offset.
@@ -699,7 +701,7 @@ pub fn movzxRm16(out: &mut ByteBuf, dst: u8, mem: Mem) -> Result<usize, AllocErr
   try emitSegmentPrefix(out, mem)
   try emitRexRm(out, false, dst, mem, false)
   try push2(out, 0x0F, 0xB7)
-  return emitModRmMem(out, dst, mem)
+  return modRmMem(out, dst, mem)
 }
 
 /// `movsx dst64, byte ptr [mem]` (8-bit sign-extending load), returning displacement offset.
@@ -707,7 +709,7 @@ pub fn movsxRm8(out: &mut ByteBuf, dst: u8, mem: Mem) -> Result<usize, AllocErro
   try emitSegmentPrefix(out, mem)
   try emitRexRm(out, true, dst, mem, false)
   try push2(out, 0x0F, 0xBE)
-  return emitModRmMem(out, dst, mem)
+  return modRmMem(out, dst, mem)
 }
 
 /// `movsx dst64, word ptr [mem]` (16-bit sign-extending load), returning displacement offset.
@@ -715,7 +717,7 @@ pub fn movsxRm16(out: &mut ByteBuf, dst: u8, mem: Mem) -> Result<usize, AllocErr
   try emitSegmentPrefix(out, mem)
   try emitRexRm(out, true, dst, mem, false)
   try push2(out, 0x0F, 0xBF)
-  return emitModRmMem(out, dst, mem)
+  return modRmMem(out, dst, mem)
 }
 
 /// `movsx dst32, byte ptr [mem]` (8-bit to 32-bit sign-extending load), returning displacement offset.
@@ -723,7 +725,7 @@ pub fn movsxRm8_32(out: &mut ByteBuf, dst: u8, mem: Mem) -> Result<usize, AllocE
   try emitSegmentPrefix(out, mem)
   try emitRexRm(out, false, dst, mem, false)
   try push2(out, 0x0F, 0xBE)
-  return emitModRmMem(out, dst, mem)
+  return modRmMem(out, dst, mem)
 }
 
 /// `movsx dst32, word ptr [mem]` (16-bit to 32-bit sign-extending load), returning displacement offset.
@@ -731,7 +733,7 @@ pub fn movsxRm16_32(out: &mut ByteBuf, dst: u8, mem: Mem) -> Result<usize, Alloc
   try emitSegmentPrefix(out, mem)
   try emitRexRm(out, false, dst, mem, false)
   try push2(out, 0x0F, 0xBF)
-  return emitModRmMem(out, dst, mem)
+  return modRmMem(out, dst, mem)
 }
 
 /// `movsxd dst64, dword ptr [mem]` (32-bit sign-extending load), returning displacement offset.
@@ -770,7 +772,7 @@ pub fn movMi8(out: &mut ByteBuf, mem: Mem, imm: u8) -> Result<usize, AllocError>
   try emitSegmentPrefix(out, mem)
   try emitRexRm(out, false, 0, mem, false)
   try byte(out, 0xC6)
-  const dispAt = try emitModRmMem(out, 0, mem)
+  const dispAt = try modRmMem(out, 0, mem)
   try byte(out, imm)
   return .Ok(dispAt)
 }
@@ -781,7 +783,7 @@ pub fn movMi16(out: &mut ByteBuf, mem: Mem, imm: u16) -> Result<usize, AllocErro
   try byte(out, 0x66)
   try emitRexRm(out, false, 0, mem, false)
   try byte(out, 0xC7)
-  const dispAt = try emitModRmMem(out, 0, mem)
+  const dispAt = try modRmMem(out, 0, mem)
   try u16Le(out, @cast<u64>(imm))
   return .Ok(dispAt)
 }
@@ -791,7 +793,7 @@ pub fn movMi32(out: &mut ByteBuf, mem: Mem, imm: u64) -> Result<usize, AllocErro
   try emitSegmentPrefix(out, mem)
   try emitRexRm(out, false, 0, mem, false)
   try byte(out, 0xC7)
-  const dispAt = try emitModRmMem(out, 0, mem)
+  const dispAt = try modRmMem(out, 0, mem)
   try u32Le(out, imm)
   return .Ok(dispAt)
 }
@@ -801,7 +803,7 @@ pub fn movMi64(out: &mut ByteBuf, mem: Mem, imm: i32) -> Result<usize, AllocErro
   try emitSegmentPrefix(out, mem)
   try emitRexRm(out, true, 0, mem, false)
   try byte(out, 0xC7)
-  const dispAt = try emitModRmMem(out, 0, mem)
+  const dispAt = try modRmMem(out, 0, mem)
   try i32Le(out, imm)
   return .Ok(dispAt)
 }
@@ -1009,12 +1011,12 @@ pub fn aluMi64(out: &mut ByteBuf, op: Alu, mem: Mem, imm: i32) -> Result<usize, 
   try emitRexRm(out, true, 0, mem, false)
   if (fitsI8(imm)) {
     try byte(out, 0x83)
-    const dispAt = try emitModRmMem(out, aluExt(op), mem)
+    const dispAt = try modRmMem(out, aluExt(op), mem)
     try byte(out, @cast<u8>(imm))
     return .Ok(dispAt)
   }
   try byte(out, 0x81)
-  const dispAt = try emitModRmMem(out, aluExt(op), mem)
+  const dispAt = try modRmMem(out, aluExt(op), mem)
   try i32Le(out, imm)
   return .Ok(dispAt)
 }
@@ -1025,12 +1027,12 @@ pub fn aluMi32(out: &mut ByteBuf, op: Alu, mem: Mem, imm: i32) -> Result<usize, 
   try emitRexRm(out, false, 0, mem, false)
   if (fitsI8(imm)) {
     try byte(out, 0x83)
-    const dispAt = try emitModRmMem(out, aluExt(op), mem)
+    const dispAt = try modRmMem(out, aluExt(op), mem)
     try byte(out, @cast<u8>(imm))
     return .Ok(dispAt)
   }
   try byte(out, 0x81)
-  const dispAt = try emitModRmMem(out, aluExt(op), mem)
+  const dispAt = try modRmMem(out, aluExt(op), mem)
   try i32Le(out, imm)
   return .Ok(dispAt)
 }
@@ -1042,12 +1044,12 @@ pub fn aluMi16(out: &mut ByteBuf, op: Alu, mem: Mem, imm: i32) -> Result<usize, 
   try emitRexRm(out, false, 0, mem, false)
   if (fitsI8(imm)) {
     try byte(out, 0x83)
-    const dispAt = try emitModRmMem(out, aluExt(op), mem)
+    const dispAt = try modRmMem(out, aluExt(op), mem)
     try byte(out, @cast<u8>(imm))
     return .Ok(dispAt)
   }
   try byte(out, 0x81)
-  const dispAt = try emitModRmMem(out, aluExt(op), mem)
+  const dispAt = try modRmMem(out, aluExt(op), mem)
   try u16Le(out, @cast<u64>(@cast<u32>(imm)))
   return .Ok(dispAt)
 }
@@ -1057,7 +1059,7 @@ pub fn aluMi8(out: &mut ByteBuf, op: Alu, mem: Mem, imm: u8) -> Result<usize, Al
   try emitSegmentPrefix(out, mem)
   try emitRexRm(out, false, 0, mem, false)
   try byte(out, 0x80)
-  const dispAt = try emitModRmMem(out, aluExt(op), mem)
+  const dispAt = try modRmMem(out, aluExt(op), mem)
   try byte(out, imm)
   return .Ok(dispAt)
 }
@@ -1118,7 +1120,7 @@ pub fn testMi8(out: &mut ByteBuf, mem: Mem, imm: u8) -> Result<usize, AllocError
   try emitSegmentPrefix(out, mem)
   try emitRexRm(out, false, 0, mem, false)
   try byte(out, 0xF6)
-  const dispAt = try emitModRmMem(out, 0, mem)
+  const dispAt = try modRmMem(out, 0, mem)
   try byte(out, imm)
   return .Ok(dispAt)
 }
@@ -1129,7 +1131,7 @@ pub fn testMi16(out: &mut ByteBuf, mem: Mem, imm: u64) -> Result<usize, AllocErr
   try byte(out, 0x66)
   try emitRexRm(out, false, 0, mem, false)
   try byte(out, 0xF7)
-  const dispAt = try emitModRmMem(out, 0, mem)
+  const dispAt = try modRmMem(out, 0, mem)
   try u16Le(out, imm)
   return .Ok(dispAt)
 }
@@ -1139,7 +1141,7 @@ pub fn testMi32(out: &mut ByteBuf, mem: Mem, imm: u64) -> Result<usize, AllocErr
   try emitSegmentPrefix(out, mem)
   try emitRexRm(out, false, 0, mem, false)
   try byte(out, 0xF7)
-  const dispAt = try emitModRmMem(out, 0, mem)
+  const dispAt = try modRmMem(out, 0, mem)
   try u32Le(out, imm)
   return .Ok(dispAt)
 }
@@ -1149,7 +1151,7 @@ pub fn testMi64(out: &mut ByteBuf, mem: Mem, imm: i32) -> Result<usize, AllocErr
   try emitSegmentPrefix(out, mem)
   try emitRexRm(out, true, 0, mem, false)
   try byte(out, 0xF7)
-  const dispAt = try emitModRmMem(out, 0, mem)
+  const dispAt = try modRmMem(out, 0, mem)
   try i32Le(out, imm)
   return .Ok(dispAt)
 }
@@ -1195,7 +1197,7 @@ pub fn imulRm64(out: &mut ByteBuf, dst: u8, mem: Mem) -> Result<usize, AllocErro
   try emitSegmentPrefix(out, mem)
   try emitRexRm(out, true, dst, mem, false)
   try push2(out, 0x0F, 0xAF)
-  return emitModRmMem(out, dst, mem)
+  return modRmMem(out, dst, mem)
 }
 
 /// Two-operand 32-bit `imul dst32, dword [mem]`.
@@ -1203,7 +1205,7 @@ pub fn imulRm32(out: &mut ByteBuf, dst: u8, mem: Mem) -> Result<usize, AllocErro
   try emitSegmentPrefix(out, mem)
   try emitRexRm(out, false, dst, mem, false)
   try push2(out, 0x0F, 0xAF)
-  return emitModRmMem(out, dst, mem)
+  return modRmMem(out, dst, mem)
 }
 
 /// One-operand 64-bit widening unsigned multiply `mul src` (`rdx:rax = rax * src`).
@@ -1412,7 +1414,7 @@ pub fn xchgMr(out: &mut ByteBuf, mem: Mem, reg: u8, widthBytes: usize) -> Result
   if (widthBytes == 2) { try byte(out, 0x66) }
   try emitRexRm(out, widthBytes == 8, reg, mem, widthBytes == 1)
   if (widthBytes == 1) { try byte(out, 0x86) } else { try byte(out, 0x87) }
-  return emitModRmMem(out, reg, mem)
+  return modRmMem(out, reg, mem)
 }
 
 /// Atomic `lock xadd [mem], reg` (`widthBytes` is 1, 2, 4, or 8).
@@ -1423,7 +1425,7 @@ pub fn lockXadd(out: &mut ByteBuf, mem: Mem, reg: u8, widthBytes: usize) -> Resu
   try emitRexRm(out, widthBytes == 8, reg, mem, widthBytes == 1)
   try byte(out, 0x0F)
   if (widthBytes == 1) { try byte(out, 0xC0) } else { try byte(out, 0xC1) }
-  return emitModRmMem(out, reg, mem)
+  return modRmMem(out, reg, mem)
 }
 
 /// Atomic `lock cmpxchg [mem], reg` (compares `[mem]` with `rax`/`eax`/`ax`/`al`, swaps `reg` on
@@ -1435,7 +1437,7 @@ pub fn lockCmpxchg(out: &mut ByteBuf, mem: Mem, reg: u8, widthBytes: usize) -> R
   try emitRexRm(out, widthBytes == 8, reg, mem, widthBytes == 1)
   try byte(out, 0x0F)
   if (widthBytes == 1) { try byte(out, 0xB0) } else { try byte(out, 0xB1) }
-  return emitModRmMem(out, reg, mem)
+  return modRmMem(out, reg, mem)
 }
 
 /// Atomic `lock cmpxchg16b [mem]` (compares 128-bit `[mem]` with `rdx:rax`, stores `rcx:rbx`).
@@ -1444,7 +1446,7 @@ pub fn lockCmpxchg16b(out: &mut ByteBuf, mem: Mem) -> Result<usize, AllocError> 
   try emitSegmentPrefix(out, mem)
   try emitRexRm(out, true, 1, mem, false)
   try push2(out, 0x0F, 0xC7)
-  return emitModRmMem(out, 1, mem)
+  return modRmMem(out, 1, mem)
 }
 
 // ---- SSE2 / SSSE3 / SSE4.1 / AES-NI / PCLMUL / SHA ----
@@ -1459,7 +1461,7 @@ fn sse2Rm(out: &mut ByteBuf, prefix: u8, w: bool, op: u8, reg: u8, mem: Mem) -> 
   if (prefix != 0) { try byte(out, prefix) }
   try emitRexRm(out, w, reg, mem, false)
   try push2(out, 0x0F, op)
-  return emitModRmMem(out, reg, mem)
+  return modRmMem(out, reg, mem)
 }
 
 // Helper for `[prefix] [REX] 0F 38 op ModRM(dst, src)`.
@@ -2267,7 +2269,7 @@ pub fn prefetch(out: &mut ByteBuf, hint: u8, mem: Mem) -> Result<usize, AllocErr
   try emitSegmentPrefix(out, mem)
   try emitRexRm(out, false, hint, mem, false)
   try push2(out, 0x0F, 0x18)
-  return emitModRmMem(out, hint, mem)
+  return modRmMem(out, hint, mem)
 }
 
 /// Prefetch for write `prefetchw [mem]`.
@@ -2275,7 +2277,7 @@ pub fn prefetchw(out: &mut ByteBuf, mem: Mem) -> Result<usize, AllocError> {
   try emitSegmentPrefix(out, mem)
   try emitRexRm(out, false, 1, mem, false)
   try push2(out, 0x0F, 0x0D)
-  return emitModRmMem(out, 1, mem)
+  return modRmMem(out, 1, mem)
 }
 
 fn emitVexRm(out: &mut ByteBuf, map: u8, w: bool, l: bool, pp: u8, op: u8, reg: u8, vvvv: u8, mem: Mem) -> Result<usize, AllocError> {
@@ -2284,7 +2286,7 @@ fn emitVexRm(out: &mut ByteBuf, map: u8, w: bool, l: bool, pp: u8, op: u8, reg: 
   const b = !mem.rip && !mem.abs && mem.base >= 8
   try emitVex(out, reg >= 8, x, b, map, w, vvvv, l, pp)
   try byte(out, op)
-  return emitModRmMem(out, reg, mem)
+  return modRmMem(out, reg, mem)
 }
 
 /// BMI1 `andn dst, src1, src2` (64-bit: `dst = (~src1) & src2`).

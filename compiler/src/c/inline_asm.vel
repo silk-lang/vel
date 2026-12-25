@@ -1,0 +1,293 @@
+//! What `c.stmt` keeps of an inline assembly statement, its constraints, and its template as the
+//! backends take it.
+import backend.ssa_function { AsmPlace }
+import backend.x86_asm as x86_asm
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+/// The register of an operand that can be in any.
+pub const ANY_REGISTER: u8 = 255
+
+/// The output of an input that shares none.
+pub const UNTIED: u32 = ~0u32
+
+/// One operand of a checked assembly.
+pub struct AsmArgument {
+  pub place: AsmPlace,
+  pub reg: u8,
+  /// The output an input shares its place with, or `UNTIED`.
+  pub tied: u32,
+  pub isOutput: bool,
+  pub isEarly: bool,
+  /// The object an output goes to, the address of a memory operand, or the value of another.
+  pub exprId: u32,
+  /// The value of an `AsmPlace.Immediate`.
+  pub value: i64,
+}
+
+/// A checked inline assembly statement.
+pub owned struct AsmCode {
+  /// The template with operands as `$0` or `${0:b}` and `$` as `$$`.
+  pub template: ByteBuf,
+  /// The registers it changes, separated by commas.
+  pub clobbers: ByteBuf,
+  pub arguments: Vec<AsmArgument>,
+}
+
+/// What the first alternative of a constraint allows.
+pub struct AsmConstraint {
+  pub isReadWrite: bool,
+  pub isEarly: bool,
+  /// A general, vector or x87 register.
+  pub allowsRegister: bool,
+  pub place: AsmPlace,
+  /// The only register allowed, or `ANY_REGISTER`. The condition of a flag output.
+  pub reg: u8,
+  pub allowsMemory: bool,
+  /// The first letter that allows a constant, or zero.
+  pub immediate: u8,
+  /// The number of the output an input shares its place with, or `UNTIED`.
+  pub tied: u32,
+  /// Whether `[name]` says which output that is. The name is everything between the brackets.
+  pub isNamed: bool,
+  /// Whether every letter is one this compiler knows.
+  pub isKnown: bool,
+}
+
+fn isSame(left: &[u8], right: &[u8]) -> bool {
+  if (left.len != right.len) { return false }
+  for (var i = 0usize; i < left.len; i++) {
+    if (left[i] != right[i]) { return false }
+  }
+  return true
+}
+
+fn trimmed(text: &[u8]) -> &[u8] {
+  var start = 0usize
+  var end = text.len
+  while (start < end && text[start] <= ' ') { start++ }
+  while (end > start && text[end - 1] <= ' ') { end-- }
+  return text[start..end]
+}
+
+fn isDigit(ch: u8) -> bool { return ch >= '0' && ch <= '9' }
+
+/// The part of a constraint that names an output, without the brackets.
+pub fn tiedName(text: &[u8]) -> &[u8] {
+  var start = 0usize
+  while (start < text.len && text[start] != '[') { start++ }
+  var end = start
+  while (end < text.len && text[end] != ']') { end++ }
+  return start < end ? text[start + 1..end] : text[..0]
+}
+
+fn fixedRegister(letter: u8) -> u8 {
+  return match letter {
+    'a' => 0, 'c' => 1, 'd' => 2, 'b' => 3, 'S' => 6, 'D' => 7,
+    _ => ANY_REGISTER,
+  }
+}
+
+/// Reads the constraint of an operand for x86-64.
+pub fn readConstraint(whole: &[u8]) -> AsmConstraint {
+  var made = AsmConstraint {
+    .isReadWrite = false, .isEarly = false, .allowsRegister = false, .place = AsmPlace.Register, .reg = ANY_REGISTER, .allowsMemory = false,
+    .immediate = 0, .tied = UNTIED, .isNamed = false, .isKnown = true,
+  }
+  const text = trimmed(whole)
+  for (var i = 0usize; i < text.len; i++) {
+    const ch = text[i]
+    // A later alternative is never better than the first for code that is assembled once.
+    if (ch == ',') { break }
+    if (ch == '#') {
+      while (i + 1 < text.len && text[i + 1] != ',') { i++ }
+      continue
+    }
+    if (ch == '=' || ch == '%' || ch == '?' || ch == '!' || ch <= ' ') { continue }
+    if (ch == '+') {
+      made.isReadWrite = true
+      continue
+    }
+    if (ch == '&') {
+      made.isEarly = true
+      continue
+    }
+    if (ch == '*') {
+      i++
+      continue
+    }
+    if (isDigit(ch)) {
+      made.tied = 0
+      while (i < text.len && isDigit(text[i])) {
+        made.tied = made.tied * 10 + @cast<u32>(text[i] - '0')
+        i++
+      }
+      break
+    }
+    if (ch == '[') {
+      made.isNamed = true
+      break
+    }
+    if (ch == '@') {
+      made.isKnown = false
+      if (i + 3 < text.len && isSame(text[i..i + 3], "@cc")) {
+        if let .Some(condition) = x86_asm.conditionNumber(text[i + 3..text.len]) {
+          made.place = AsmPlace.Flag
+          made.reg = condition
+          made.isKnown = true
+        }
+      }
+      return made
+    }
+    if (ch == 'm' || ch == 'o' || ch == 'V') {
+      made.allowsMemory = true
+      continue
+    }
+    if (ch == 'g' || ch == 'X') {
+      made.allowsMemory = true
+      if (made.immediate == 0) { made.immediate = 'i' }
+      made.allowsRegister = true
+      continue
+    }
+    if (ch == 'i' || ch == 'n' || ch == 'e' || ch == 'Z' || (ch >= 'I' && ch <= 'O')) {
+      if (made.immediate == 0) { made.immediate = ch }
+      continue
+    }
+    const fixed = fixedRegister(ch)
+    var place = AsmPlace.Register
+    if (ch == 'Q') { place = AsmPlace.LegacyRegister } else if (ch == 'x' || ch == 'v') { place = AsmPlace.Vector } else if (ch == 't') { place = AsmPlace.StackTop } else if (ch == 'u') { place = AsmPlace.StackSecond } else if (ch != 'r' && ch != 'q' && ch != 'R' && ch != 'l' && ch != 'p' && fixed == ANY_REGISTER) {
+      made.isKnown = false
+      continue
+    }
+    // The first letter wins, since any of the allowed places will do.
+    if (made.allowsRegister) { continue }
+    made.place = place
+    made.reg = fixed
+    made.allowsRegister = true
+  }
+  return made
+}
+
+/// Whether the constant `value` is in the range that `letter` allows.
+pub fn fitsImmediate(letter: u8, value: i64) -> bool {
+  return match letter {
+    'I' => value >= 0 && value <= 31,
+    'J' => value >= 0 && value <= 63,
+    'K' => value >= -128 && value <= 127,
+    'L' => value == 0xff || value == 0xffff || value == 0xffffffff,
+    'M' => value >= 0 && value <= 3,
+    'N' => value >= 0 && value <= 255,
+    'O' => value >= 0 && value <= 127,
+    'e' => value >= -2147483648 && value <= 2147483647,
+    'Z' => value >= 0 && value <= 0xffffffff,
+    _ => true,
+  }
+}
+
+/// Adds the register that a clobber names to `out`, in the spelling that both backends read.
+/// Answers false for one that does not exist, or that no code can do without.
+pub fn addClobber(out: &mut ByteBuf, whole: &[u8]) -> Result<bool, AllocError> {
+  var name = trimmed(whole)
+  if (name.len > 0 && name[0] == '%') { name = name[1..name.len] }
+  // GCC also numbers the registers, in an order of its own.
+  if (name.len == 1 && name[0] >= '0' && name[0] <= '7') {
+    const order: str = "axdxcxbxsidibpsp"
+    const at = @cast<usize>(name[0] - '0') * 2
+    name = order[at..at + 2]
+  }
+  // Every assembly is taken to change the flags and memory.
+  if (isSame(name, "cc") || isSame(name, "memory") || isSame(name, "flags") || isSame(name, "dirflag") || isSame(name, "fpsr") || isSame(name, "redzone")) { return .Ok(true) }
+  if let .Some(number) = x86_asm.parseRegisterName(name) {
+    if (number == 4) { return .Ok(true) }
+    if (number == 5) { return .Ok(false) }
+  } else {
+    const isVector = name.len > 3 && name[1] == 'm' && name[2] == 'm' && isDigit(name[3]) && (name[0] == 'x' || name[0] == 'y' || name[0] == 'z')
+    const isStack = isSame(name, "st") || (name.len == 5 && isSame(name[..3], "st(") && name[3] >= '0' && name[3] <= '7' && name[4] == ')')
+    const isOther = (name.len == 3 && isSame(name[..2], "mm") && isDigit(name[2])) || (name.len == 2 && name[0] == 'k' && isDigit(name[1]))
+    if (!isVector && !isStack && !isOther) { return .Ok(false) }
+    if (isVector) {
+      if (out.len() > 0) { try out.push(',') }
+      try out.pushStr("xmm")
+      try out.pushBytes(name[3..name.len])
+      return .Ok(true)
+    }
+  }
+  if (out.len() > 0) { try out.push(',') }
+  try out.pushBytes(name)
+  return .Ok(true)
+}
+
+/// Appends the C template `text` to `out` in the form of [`AsmCode.template`]. `names` has the name
+/// of each operand, empty without one. Without `hasOperands` only `$` is special. Answers false for an operand that does not exist and for
+/// labels of `asm goto`.
+pub fn translateTemplate(out: &mut ByteBuf, text: &[u8], names: &[&[u8]], hasOperands: bool) -> Result<bool, AllocError> {
+  var isSkipping = false
+  var depth = 0usize
+  var at = 0usize
+  while (at < text.len) {
+    const ch = text[at]
+    at++
+    // `{att|intel}`
+    if (hasOperands && ch == '{') {
+      depth++
+      continue
+    }
+    if (depth > 0 && (ch == '|' || ch == '}')) {
+      isSkipping = ch == '|'
+      if (ch == '}') { depth-- }
+      continue
+    }
+    if (!hasOperands || ch != '%') {
+      if (isSkipping) { continue }
+      try out.pushStr(ch == '$' ? "$" : "")
+      try out.push(ch)
+      continue
+    }
+    if (at >= text.len) { return .Ok(false) }
+    var next = text[at]
+    at++
+    if (isSkipping) { continue }
+    if (next == '%' || next == '{' || next == '|' || next == '}') {
+      try out.push(next)
+      continue
+    }
+    if (next == '=') {
+      try out.pushStr("${:uid}")
+      continue
+    }
+    var modifier = 0u8
+    if (!isDigit(next) && next != '[') {
+      modifier = next
+      if (at >= text.len || modifier == 'l') { return .Ok(false) }
+      next = text[at]
+      at++
+    }
+    var number = names.len
+    if (next == '[') {
+      const start = at
+      while (at < text.len && text[at] != ']') { at++ }
+      if (at >= text.len) { return .Ok(false) }
+      for (var i = names.len; i > 0; i--) {
+        if (names[i - 1].len > 0 && isSame(names[i - 1], text[start..at])) { number = i - 1 }
+      }
+      at++
+    } else if (isDigit(next)) {
+      number = @cast<usize>(next - '0')
+      while (at < text.len && isDigit(text[at]) && number < 100) {
+        number = number * 10 + @cast<usize>(text[at] - '0')
+        at++
+      }
+    }
+    if (number >= names.len) { return .Ok(false) }
+    try out.pushStr("${")
+    try out.pushU64(@cast<u64>(number))
+    if (modifier != 0) {
+      try out.push(':')
+      try out.push(modifier)
+    }
+    try out.push('}')
+  }
+  return .Ok(true)
+}

@@ -32,6 +32,8 @@ import backend.ssa_function {
   AbiExtension,
   AbiValueClass,
   ArchOperation,
+  AsmOperand,
+  AsmPlace,
   AtomicOrdering,
   Binary,
   BlockExit,
@@ -42,10 +44,12 @@ import backend.ssa_function {
   Edge,
   Extreme,
   Form,
+  InlineAsm,
   Instruction,
   Kind,
   MemoryEffect,
   Modify,
+  NO_TIE,
   Operation,
   ParameterAbi,
   Predicate,
@@ -64,6 +68,7 @@ import backend.ssa_graph { SsaGraph }
 import backend.ssa_lanes { mostInPairs }
 import backend.ssa_late_choices as ssa_late_choices
 import backend.ssa_prediction as ssa_prediction
+import backend.x86_asm as x86_asm
 import backend.x86_frame.types { Weave, weaveOf }
 import semantic.intern_index { InternIndex }
 import std.collections.bytes { ByteBuf }
@@ -1054,6 +1059,98 @@ fn unboxAbiValue(module: &mut Module, value: u64, kind: Kind, cls: AbiValueClass
   return .Ok(value)
 }
 
+fn asmOperandType(module: &mut Module, one: &AsmOperand) -> Result<u64, EmitError> {
+  if ((one.place == AsmPlace.StackTop || one.place == AsmPlace.StackSecond) && one.kind.bits == 128) { return mapAllocU64(module.x86Fp80()) }
+  return emitKind(module, one.kind)
+}
+
+fn appendAsmConstraint(out: &mut ByteBuf, one: &AsmOperand, tied: usize) -> Result<bool, AllocError> {
+  if (out.len() > 0) { try out.push(',') }
+  if (one.place == AsmPlace.Memory) { return out.push('r') }
+  if (one.isOutput) { try out.push('=') }
+  if (one.isEarly) { try out.push('&') }
+  if (tied != NO_TIE) { return appendDecimal(out, @cast<u64>(tied)) }
+  match one.place {
+    AsmPlace.Immediate => { return out.push('i') },
+    AsmPlace.StackTop => { return out.pushStr("{st}") },
+    AsmPlace.StackSecond => { return out.pushStr("{st(1)}") },
+    AsmPlace.LegacyRegister => { return out.push('Q') },
+    AsmPlace.Flag => {
+      const names: str = "o nob aee nebea s nsp npl gele g "
+      const at = @cast<usize>(one.reg) * 2
+      try out.pushStr("{@cc")
+      try out.pushBytes(names[at..names[at + 1] == ' ' ? at + 1 : at + 2])
+      return out.push('}')
+    },
+    _ => {},
+  }
+  const isVector = one.place == AsmPlace.Vector
+  if (one.reg == 255) { return out.push(isVector ? 'x' : 'r') }
+  try out.push('{')
+  if (isVector) {
+    try out.pushStr("xmm")
+    try appendDecimal(out, @cast<u64>(one.reg))
+  } else if (one.reg >= 8) {
+    try out.push('r')
+    try appendDecimal(out, @cast<u64>(one.reg))
+  } else {
+    const names: str = "axcxdxbxspbpsidi"
+    const at = @cast<usize>(one.reg) * 2
+    try out.push('r')
+    try out.pushBytes(names[at..at + 2])
+  }
+  return out.push('}')
+}
+
+// Rewrites the operand numbers of `template` to `numbers`, and memory operands as their address in
+// a register.
+fn renumberAsm(a: AllocRef, template: &[u8], operands: &[AsmOperand], numbers: &[usize]) -> Result<ByteBuf, AllocError> {
+  var out = ByteBuf.new(a)
+  var at: usize = 0
+  while (at < template.len) {
+    if (template[at] != '$' || at + 1 >= template.len) {
+      try out.push(template[at])
+      at = at + 1
+      continue
+    }
+    var digits = at + (template[at + 1] == '{' ? 2usize : 1usize)
+    const first = digits
+    var number: usize = 0
+    while (digits < template.len && template[digits] >= '0' && template[digits] <= '9') {
+      number = number * 10 + @cast<usize>(template[digits] - '0')
+      digits = digits + 1
+    }
+    if (digits == first || number >= operands.len) {
+      try out.pushBytes(template[at..at + 2])
+      at = at + 2
+      continue
+    }
+    const isBraced = template[at + 1] == '{'
+    const modifier: u8 = isBraced && digits + 1 < template.len && template[digits] == ':' ? template[digits + 1] : 0
+    at = isBraced ? digits + (modifier != 0 ? 3usize : 1usize) : digits
+    const isMemory = operands[number].place == AsmPlace.Memory
+    if (isMemory && modifier == 'z') {
+      const size = operands[number].kind.storeSize()
+      try out.push(size == 1 ? 'b' : (size == 2 ? 'w' : (size == 4 ? 'l' : 'q')))
+      continue
+    }
+    if (isMemory) {
+      if (modifier == 'H') { try out.push('8') }
+      // `8+%0` adds to the displacement, which LLVM does not read before a parenthesis.
+      if (out.len() > 0 && out.asBytes()[out.len() - 1] == '+') { try out.push('0') }
+      try out.push('(')
+    }
+    try out.pushStr("${")
+    try appendDecimal(&mut out, @cast<u64>(numbers[number]))
+    if (modifier != 0 && !isMemory) {
+      try out.push(':')
+      try out.push(modifier)
+    }
+    try out.pushStr(isMemory ? ":q})" : "}")
+  }
+  return .Ok(out)
+}
+
 fn emitResultType(
   module: &mut Module,
   kinds: &[Kind],
@@ -1834,6 +1931,81 @@ impl Emitter {
     }
   }
 
+  // Emits an assembly with an operand list. LLVM returns the outputs in registers, and they are
+  // stored to the addresses the operation has for them. Memory operands become their addresses in
+  // registers, as in the direct backend, and one the template never names is left out.
+  fn emitAsmOperands(self: &mut Self, module: &mut Module, f: &SsaFunction, desc: &InlineAsm, ops: &[u64], renames: &SymbolMap) -> Result<bool, EmitError> {
+    const a = module.alloc()
+    const operands = desc.operands.asSlice()
+    const template = desc.template.asBytes()
+    var numbers = Vec<usize>.new(a)
+    _ = try mapAllocBool(numbers.pushRepeated(NO_TIE, operands.len))
+    var resultTypes = Vec<u64>.new(a)
+    var paramTypes = Vec<u64>.new(a)
+    var callArgs = Vec<u64>.new(a)
+    var constraints = ByteBuf.new(a)
+    var count: usize = 0
+    for (var round: usize = 0; round < 2; round++) {
+      for (var i: usize = 0; i < operands.len; i++) {
+        const one = operands[i]
+        const isResult = one.isOutput && one.place != AsmPlace.Memory
+        if (isResult != (round == 0) || (one.place == AsmPlace.Memory && !x86_asm.namesOperand(template, i))) { continue }
+        numbers.asMutSlice()[i] = count
+        count = count + 1
+        _ = try mapAllocBool(appendAsmConstraint(&mut constraints, &one, one.tied != NO_TIE ? numbers.asSlice()[one.tied] : NO_TIE))
+        if (isResult) {
+          _ = try mapAllocBool(resultTypes.push(try asmOperandType(module, &one)))
+          continue
+        }
+        var arg = try self.getValue(module, f, ops[i], renames)
+        if (one.place == AsmPlace.StackTop || one.place == AsmPlace.StackSecond) {
+          const held = try asmOperandType(module, &one)
+          arg = try mapAllocU64(module.load(held, arg, 1, false))
+          _ = try mapAllocBool(paramTypes.push(held))
+        } else {
+          _ = try mapAllocBool(paramTypes.push(try emitKind(module, f.kindOf(ops[i]))))
+        }
+        _ = try mapAllocBool(callArgs.push(arg))
+      }
+    }
+    const clobbers = desc.clobbers.asBytes()
+    var start: usize = 0
+    while (start < clobbers.len) {
+      var end = start
+      while (end < clobbers.len && clobbers[end] != ',') { end++ }
+      _ = try mapAllocBool(constraints.pushStr(constraints.len() > 0 ? ",~{" : "~{"))
+      _ = try mapAllocBool(constraints.pushBytes(clobbers[start..end]))
+      _ = try mapAllocBool(constraints.push('}'))
+      start = end + 1
+    }
+    _ = try mapAllocBool(constraints.pushStr(constraints.len() > 0 ? "," : ""))
+    _ = try mapAllocBool(constraints.pushStr("~{memory},~{dirflag},~{fpsr},~{flags}"))
+
+    const single = resultTypes.len() == 1
+    const resultType = resultTypes.isEmpty() ? try mapAllocU64(module.voidType())
+    : (single ? resultTypes.asSlice()[0] : try mapAllocU64(module.structure(resultTypes.asSlice())))
+    const fnType = try mapAllocU64(module.function(resultType, paramTypes.asSlice(), false))
+    const text = try mapAllocBuf(renumberAsm(a, template, operands, numbers.asSlice()))
+    const callee = try mapAllocU64(module.inlineAssembly(fnType, text.asBytes(), constraints.asBytes(), 1))
+    var callAttrs: u64 = 0
+    if (self.strictFloat) {
+      module.beginAttributes()
+      const strict: [2]u64 = { 0, Bitcode.attrStrictFP() }
+      _ = try mapAllocBool(module.attributeGroup(Bitcode.positionFunction(), strict[..]))
+      callAttrs = try mapAllocU64(module.endAttributes())
+    }
+    const made = try mapAllocU64(module.call(fnType, callee, callArgs.asSlice(), callAttrs, false))
+    var at: usize = 0
+    for (var i: usize = 0; i < operands.len; i++) {
+      if (!operands[i].isOutput || operands[i].place == AsmPlace.Memory) { continue }
+      const part = single ? made : try mapAllocU64(module.extractValue(made, at))
+      const to = try self.getValue(module, f, ops[i], renames)
+      _ = try mapAllocBool(module.store(part, to, 1, false))
+      at = at + 1
+    }
+    return .Ok(true)
+  }
+
   fn emitInlineAsm(
     self: &mut Self,
     module: &mut Module,
@@ -1849,6 +2021,7 @@ impl Emitter {
   ) -> Result<bool, EmitError> {
     const a = module.alloc()
     const desc = f.asmAt(index)
+    if (desc.operands.len() != 0) { return self.emitAsmOperands(module, f, desc, ops, renames) }
     var paramTypes = Vec<u64>.new(a)
     var callArgs = Vec<u64>.new(a)
     _ = try mapAllocBool(paramTypes.reserve(ops.len))
