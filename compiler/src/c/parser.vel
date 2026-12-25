@@ -1549,27 +1549,20 @@ impl Parser {
   fn resolveConstAddressSymbol(
     self: &Self,
     symIdent: u32,
+    asmLabel: u32,
     session: &DeclSession,
     idents: &IdentTable
   ) -> Result<ByteBuf, AllocError> {
-    const decls = self.typed.decls.asSlice()
-    var i = decls.len
-    while (i > 0usize) {
-      i = i - 1usize
-      if (decls[i].name == symIdent && decls[i].asmLabelIdx != NO_ASM_LABEL) {
-        const raw = session.getAsmLabel(decls[i].asmLabelIdx)
-        if (raw.len > 0usize) {
-          const tid = self.target.id()
-          if (tid == TargetId.Aarch64AppleDarwin || tid == TargetId.X8664AppleDarwin) {
-            var out = try ByteBuf.withCapacity(self.alloc, raw.len + 1usize)
-            try out.push(1)
-            try out.pushBytes(raw)
-            return .Ok(out)
-          }
-          return .Ok(try ByteBuf.fromSlice(self.alloc, raw))
-        }
-        break
+    const raw = session.getAsmLabel(asmLabel)
+    if (raw.len > 0usize) {
+      const tid = self.target.id()
+      if (tid == TargetId.Aarch64AppleDarwin || tid == TargetId.X8664AppleDarwin) {
+        var out = try ByteBuf.withCapacity(self.alloc, raw.len + 1usize)
+        try out.push(1)
+        try out.pushBytes(raw)
+        return .Ok(out)
       }
+      return .Ok(try ByteBuf.fromSlice(self.alloc, raw))
     }
     return .Ok(try ByteBuf.fromSlice(self.alloc, IdentTable.spelling(idents, symIdent)))
   }
@@ -1592,7 +1585,13 @@ impl Parser {
       if (record.isThreadLocal) { return .Ok(.None) }
       return .Ok(.Some(try ConstVal.address(self.alloc, LOCAL_SYMBOL | local, record.linkSymbol.asBytes(), addend, false, ty)))
     }
-    const symbol = try Parser.resolveConstAddressSymbol(&*self, ref.symIdent, &*session, idents)
+    var label = NO_ASM_LABEL
+    if let .Some(active) = ScopeTable.activeDecl(&self.scope, ref.symIdent) {
+      // Each thread has its own object, so only the running program knows the address (6.6p9).
+      if (active.isThreadLocal) { return .Ok(.None) }
+      label = active.asmLabel
+    }
+    const symbol = try Parser.resolveConstAddressSymbol(&*self, ref.symIdent, label, &*session, idents)
     return .Ok(.Some(try ConstVal.address(self.alloc, ref.symIdent, symbol.asBytes(), addend, session.types.isFunction(ref.ty), ty)))
   }
 
@@ -2243,7 +2242,7 @@ impl Parser {
   /// Checks that arithmetic on the pointer type `ty` knows the size of what it points to
   /// (6.5.6p2). GNU C counts `void` and functions in bytes.
   fn checkPointee(self: &mut Self, ty: TypeId, span: Span, session: &mut DeclSession, idents: &IdentTable) -> Result<bool, AllocError> {
-    const pointee = session.types.node(session.types.unqualified(ty)).inner
+    const pointee = session.types.node(session.types.lvalueConvert(ty)).inner
     if (session.types.isVoid(pointee) || session.types.isFunction(pointee)
       || (try Parser.isCompleteHere(&mut *self, pointee, &*session))) { return .Ok(true) }
     try Parser.emitTypeDiag(&mut *self, DiagCode.IncompleteTypeNotAllowed, span, "arithmetic on a pointer to incomplete type", pointee, "", TypeId.invalid(), &mut *session, idents)
@@ -2339,8 +2338,8 @@ impl Parser {
         if (!(try Parser.checkPointee(&mut *self, lhsTy, opSpan, &mut *session, idents))) { return .Ok(TypeId.invalid()) }
         resTy = lhsTy
       } else if (session.types.isPointer(lhsTy) && session.types.isPointer(rhsTy)) {
-        const left = session.types.unqualified(session.types.node(session.types.unqualified(lhsTy)).inner)
-        const right = session.types.unqualified(session.types.node(session.types.unqualified(rhsTy)).inner)
+        const left = session.types.unqualified(session.types.node(session.types.lvalueConvert(lhsTy)).inner)
+        const right = session.types.unqualified(session.types.node(session.types.lvalueConvert(rhsTy)).inner)
         if (!session.types.isCompatible(left, right, &self.target, self.mode)) {
           return Parser.rejectOperands(&mut *self, lhsTy, rhsTy, opSpan, fullSpan, &mut *session, idents)
         }
@@ -3218,9 +3217,9 @@ impl Parser {
         const iDec = try session.types.decay(idx.ty)
         var elemTy = session.types.intType()
         if (session.types.isPointer(bDec) && session.types.isInteger(iDec)) {
-          elemTy = session.types.node(session.types.unqualified(bDec)).inner
+          elemTy = session.types.node(session.types.lvalueConvert(bDec)).inner
         } else if (session.types.isPointer(iDec) && session.types.isInteger(bDec)) {
-          elemTy = session.types.node(session.types.unqualified(iDec)).inner
+          elemTy = session.types.node(session.types.lvalueConvert(iDec)).inner
         } else {
           try Parser.emitDiag(&mut *self, DiagCode.IncompatibleArithmeticOperands, fullSpan)
         }
@@ -3262,7 +3261,7 @@ impl Parser {
         const bDec = try session.types.decay(base.ty)
         var retTy = TypeId.invalid()
         if (session.types.isPointer(bDec)) {
-          const fnTy = session.types.unqualified(session.types.node(session.types.unqualified(bDec)).inner)
+          const fnTy = session.types.unqualified(session.types.node(session.types.lvalueConvert(bDec)).inner)
           if (session.types.isFunction(fnTy)) {
             if (base.kind != ExprKind.Error) {
               try Parser.checkCallArgs(&mut *self, fnTy, paSlice, Span.fromToken(rp), &mut *session, idents)
@@ -3999,10 +3998,16 @@ impl Parser {
     } else if (sameBytes(idBytes, "__sync_bool_compare_and_swap")) {
       bKind = BuiltinKind.SyncBoolCompareAndSwap
       retTy = session.types.boolType()
-    } else if (sameBytes(idBytes, "__c11_atomic_fetch_add") || sameBytes(idBytes, "__atomic_fetch_add") || sameBytes(idBytes, "__sync_fetch_and_add")) {
+    } else if (sameBytes(idBytes, "__c11_atomic_fetch_add")) {
+      bKind = BuiltinKind.AtomicFetchAddElements
+      inferFromArg0Pointee = true
+    } else if (sameBytes(idBytes, "__atomic_fetch_add") || sameBytes(idBytes, "__sync_fetch_and_add")) {
       bKind = BuiltinKind.AtomicFetchAdd
       inferFromArg0Pointee = true
-    } else if (sameBytes(idBytes, "__c11_atomic_fetch_sub") || sameBytes(idBytes, "__atomic_fetch_sub") || sameBytes(idBytes, "__sync_fetch_and_sub")) {
+    } else if (sameBytes(idBytes, "__c11_atomic_fetch_sub")) {
+      bKind = BuiltinKind.AtomicFetchSubElements
+      inferFromArg0Pointee = true
+    } else if (sameBytes(idBytes, "__atomic_fetch_sub") || sameBytes(idBytes, "__sync_fetch_and_sub")) {
       bKind = BuiltinKind.AtomicFetchSub
       inferFromArg0Pointee = true
     } else if (sameBytes(idBytes, "__c11_atomic_fetch_or") || sameBytes(idBytes, "__atomic_fetch_or") || sameBytes(idBytes, "__sync_fetch_and_or")) {
@@ -4171,7 +4176,7 @@ impl Parser {
       const a0 = self.typed.getExpr(args.asSlice()[0usize])
       const a0Dec = try session.types.decay(a0.ty)
       if (inferFromArg0Pointee && session.types.isPointer(a0Dec)) {
-        retTy = session.types.lvalueConvert(session.types.node(a0Dec).inner)
+        retTy = session.types.lvalueConvert(session.types.node(session.types.lvalueConvert(a0Dec)).inner)
       } else if (inferComplexFromArg0) {
         retTy = session.types.complexOfReal(a0Dec)
       } else if (inferFromArg0) {
@@ -5320,6 +5325,8 @@ impl Parser {
           .isTentative = false,
           .isDefined = true,
           .constant = NO_CONST,
+          .asmLabel = NO_ASM_LABEL,
+          .isThreadLocal = false,
         })
       }
       try enums.push(EnumeratorSpec {
@@ -8205,12 +8212,17 @@ impl Parser {
         const labelIdx = declAliasIdx != 0 ? declAliasIdx - 1 : decl.asmLabelIdx
         const noLabel: &[u8] = ""
         var before = 0u64
+        // A use of a `static` alias names its target.
+        var symbolLabel = linkage == Linkage.Internal ? labelIdx : decl.asmLabelIdx
+        var isThreadLocal = (specs.storageClass & SC_THREAD_LOCAL) != 0
         if let .Some(earlier) = ScopeTable.peekFileOrdinary(&self.scope, decl.name) {
           if ((earlier.kind == DeclKind.Object || earlier.kind == DeclKind.Function)
             && @cast<usize>(earlier.declId) < self.typed.decls.len()) {
             const old = self.typed.decls.at(@cast<usize>(earlier.declId))
             if (old.name == decl.name) { before = old.attributeDigest }
             if (earlier.alignment > objectAlign) { objectAlign = earlier.alignment }
+            if (symbolLabel == NO_ASM_LABEL) { symbolLabel = earlier.asmLabel }
+            isThreadLocal = isThreadLocal || earlier.isThreadLocal
           }
         }
         const attributeDigest = Scope.declAttributeDigest(
@@ -8277,6 +8289,7 @@ impl Parser {
         )
         ScopeTable.setAlignment(&mut self.scope, decl.name, objectAlign)
         ScopeTable.setConstant(&mut self.scope, decl.name, constant)
+        ScopeTable.setSymbol(&mut self.scope, decl.name, symbolLabel, isThreadLocal)
 
         if (self.recordingChunk && ScopeTable.isFileScope(&self.scope)) {
           try self.chunkDecls.push(CachedDecl {
@@ -8291,6 +8304,8 @@ impl Parser {
             .isDefined = isDefined,
             .alignment = objectAlign,
             .constant = constant,
+            .asmLabel = symbolLabel,
+            .isThreadLocal = isThreadLocal,
           })
           if (isTentative) {
             try self.chunkTentatives.push(CachedTentativeDef {

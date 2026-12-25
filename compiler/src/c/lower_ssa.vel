@@ -421,13 +421,14 @@ fn linkFactSlot(facts: &[LinkFact], name: u32) -> usize {
 fn resolveFileLinkSymbol(
   a: AllocRef,
   symIdent: u32,
+  blockLabel: u32,
   facts: &[LinkFact],
   session: &DeclSession,
   idents: &IdentTable,
   target: &CTarget,
 ) -> Result<ByteBuf, AllocError> {
   const fact = &facts[linkFactSlot(facts, symIdent)]
-  const asmIdx = fact.asmLabelIdx
+  const asmIdx = blockLabel != NO_ASM_LABEL ? blockLabel : fact.asmLabelIdx
   if (asmIdx != NO_ASM_LABEL) {
     const raw = session.getAsmLabel(asmIdx)
     if (raw.len > 0usize) {
@@ -2028,7 +2029,7 @@ impl SsaLowerer {
           if (lid < body.localDecls.len()) {
             const ld = body.localDecls.asSlice()[lid]
             if (ld.isExtern) {
-              const linkSym = try resolveFileLinkSymbol(self._alloc, ld.name, self.linkFacts.asSlice(), session, idents, &self.target)
+              const linkSym = try resolveFileLinkSymbol(self._alloc, ld.name, ld.asmLabelIdx, self.linkFacts.asSlice(), session, idents, &self.target)
               const isTls = (ld.storageClass & SC_THREAD_LOCAL) != 0
               const addr = try self.f.symbolAddress(linkSym.asBytes(), 0, isTls)
               if (LD.isUnchangingObject(&session.types, ex.ty)) { self.f.setUnchanging(addr) }
@@ -2039,7 +2040,7 @@ impl SsaLowerer {
           }
         }
         // File-scope object or function (honoring GNU `__asm("label")` renames!).
-        const linkSym = try resolveFileLinkSymbol(self._alloc, ex.symIdent, self.linkFacts.asSlice(), session, idents, &self.target)
+        const linkSym = try resolveFileLinkSymbol(self._alloc, ex.symIdent, NO_ASM_LABEL, self.linkFacts.asSlice(), session, idents, &self.target)
         var isTls = false
         if (ex.declId != NO_DECL && @cast<usize>(ex.declId) < unitDecls.len) {
           isTls = (unitDecls[@cast<usize>(ex.declId)].storageClass & SC_THREAD_LOCAL) != 0
@@ -2108,7 +2109,7 @@ impl SsaLowerer {
         }
         var recTy: TypeId = TypeId.invalid()
         if (ex.isArrow) {
-          const pNode = session.types.node(session.types.unqualified(baseEx.ty))
+          const pNode = session.types.node(session.types.lvalueConvert(baseEx.ty))
           recTy = session.types.unqualified(pNode.inner)
         } else {
           recTy = session.types.unqualified(baseEx.ty)
@@ -3278,8 +3279,9 @@ impl SsaLowerer {
             const dstKind = cTypeToSsaKind(&session.types, lv.ty, &self.target)
             if (session.types.isPointer(lv.ty)) {
               const pNode = session.types.node(session.types.lvalueConvert(lv.ty))
-              const stride = (try self.layoutOf(&session.types, pNode.inner)).size
-              const deltaC = try self.f.constant(intKind, stride)
+              const one = try self.f.word(1)
+              const distance = try self.scaledIndex(one, pNode.inner, body, unitDecls, session, embedPool, idents)
+              const deltaC = try self.scalarToAtomicInt(distance, lay.size)
               const oldInt = try self.f.atomicModify((isInc) ? (Modify.Add) : (Modify.Sub), lv.addr, deltaC)
               const newInt = try self.f.binary((isInc) ? (Binary.Add) : (Binary.Sub), oldInt, deltaC)
               return .Ok(try self.atomicIntToScalar((isPre) ? (newInt) : (oldInt), dstKind))
@@ -3323,7 +3325,7 @@ impl SsaLowerer {
         const oldVal = try self.loadLValue(lv, &session.types)
         var newVal: u64 = 0
         if (session.types.isPointer(lv.ty)) {
-          const pNode = session.types.node(session.types.unqualified(lv.ty))
+          const pNode = session.types.node(session.types.lvalueConvert(lv.ty))
           if (session.types.isVariableLength(pNode.inner)) {
             const one = try self.f.word(isInc ? 1 : ~0u64)
             const distance = try self.scaledIndex(one, pNode.inner, body, unitDecls, session, embedPool, idents)
@@ -3724,16 +3726,9 @@ impl SsaLowerer {
           if (session.types.isPointer(baseLvTy)
             && (ex.binaryOp == BinaryOpKind.AddAssign || ex.binaryOp == BinaryOpKind.SubAssign)) {
             const pNode = session.types.node(baseLvTy)
-            const stride = (try self.layoutOf(&session.types, pNode.inner)).size
             const pwTy = session.types.scalar(ptrSignedScalarForBits(self.ptrBits))
             const idxW = try self.convertValue(rhsV, rhsEx.ty, pwTy, &session.types)
-            var scaled: u64 = 0
-            if (stride == 1) {
-              scaled = idxW
-            } else {
-              const strideC = try self.f.word(stride)
-              scaled = try self.f.binary(Binary.Mul, idxW, strideC)
-            }
+            const scaled = try self.scaledIndex(idxW, pNode.inner, body, unitDecls, session, embedPool, idents)
             const delta = try self.scalarToAtomicInt(scaled, lay.size)
             const modOp = (ex.binaryOp == BinaryOpKind.AddAssign) ? (Modify.Add) : (Modify.Sub)
             const oldInt = try self.f.atomicModify(modOp, lv.addr, delta)
@@ -3802,7 +3797,7 @@ impl SsaLowerer {
       }
       if (session.types.isPointer(lv.ty)
         && (ex.binaryOp == BinaryOpKind.AddAssign || ex.binaryOp == BinaryOpKind.SubAssign)) {
-        const pNode = session.types.node(session.types.unqualified(lv.ty))
+        const pNode = session.types.node(session.types.lvalueConvert(lv.ty))
         const pwTy = session.types.scalar(ptrSignedScalarForBits(self.ptrBits))
         const idxW = try self.convertValue(rhsV, rhsEx.ty, pwTy, &session.types)
         const scaled = try self.scaledIndex(idxW, pNode.inner, body, unitDecls, session, embedPool, idents)
@@ -3907,14 +3902,14 @@ impl SsaLowerer {
       const pTy = (lhsIsPtr) ? (lhsEx.ty) : (rhsEx.ty)
       const iVal = (lhsIsPtr) ? (rhsV) : (lhsV)
       const iTy = (lhsIsPtr) ? (rhsEx.ty) : (lhsEx.ty)
-      const pNode = session.types.node(session.types.unqualified(pTy))
+      const pNode = session.types.node(session.types.lvalueConvert(pTy))
       const pwTy = session.types.scalar(ptrSignedScalarForBits(self.ptrBits))
       const idxW = try self.convertValue(iVal, iTy, pwTy, &session.types)
       const byteOff = try self.scaledIndex(idxW, pNode.inner, body, unitDecls, session, embedPool, idents)
       return .Ok(try self.f.indexed(pVal, byteOff))
     }
     if (ex.binaryOp == BinaryOpKind.Sub && lhsIsPtr && !rhsIsPtr) {
-      const pNode = session.types.node(session.types.unqualified(lhsEx.ty))
+      const pNode = session.types.node(session.types.lvalueConvert(lhsEx.ty))
       const pwTy = session.types.scalar(ptrSignedScalarForBits(self.ptrBits))
       const idxW = try self.convertValue(rhsV, rhsEx.ty, pwTy, &session.types)
       const byteOff = try self.scaledIndex(idxW, pNode.inner, body, unitDecls, session, embedPool, idents)
@@ -3923,7 +3918,7 @@ impl SsaLowerer {
       return .Ok(try self.f.indexed(lhsV, negOff))
     }
     if (ex.binaryOp == BinaryOpKind.Sub && lhsIsPtr && rhsIsPtr) {
-      const pNode = session.types.node(session.types.unqualified(lhsEx.ty))
+      const pNode = session.types.node(session.types.lvalueConvert(lhsEx.ty))
       const isVlaStride = session.types.isVariableLength(pNode.inner)
       const stride = (try self.layoutOf(&session.types, pNode.inner)).size
       const wKind = Kind.integer(self.ptrBits)
@@ -4410,7 +4405,7 @@ impl SsaLowerer {
   ) -> Result<u64, AllocError> {
     self.locateAt(ex.span.chunkInstance, ex.span.line, ex.span.col)
     const calleeEx = body.typed.exprRef(ex.lhs)
-    const calleeNode = session.types.node(session.types.unqualified(calleeEx.ty))
+    const calleeNode = session.types.node(session.types.lvalueConvert(calleeEx.ty))
     var fnTy: TypeId = TypeId.invalid()
     if (calleeNode.kind == TypeKind.Pointer) {
       fnTy = session.types.unqualified(calleeNode.inner)
@@ -4428,7 +4423,9 @@ impl SsaLowerer {
     var directSym = ByteBuf.new(self._alloc)
     if (calleeEx.kind == ExprKind.DeclRef && calleeEx.declKind == DeclKind.Function) {
       isDirect = true
-      directSym = try resolveFileLinkSymbol(self._alloc, calleeEx.symIdent, self.linkFacts.asSlice(), session, idents, &self.target)
+      const blockLabel = calleeEx.declScopeDepth > 0 && @cast<usize>(calleeEx.declId) < body.localDecls.len()
+      ? body.localDecls.at(@cast<usize>(calleeEx.declId)).asmLabelIdx : NO_ASM_LABEL
+      directSym = try resolveFileLinkSymbol(self._alloc, calleeEx.symIdent, blockLabel, self.linkFacts.asSlice(), session, idents, &self.target)
       isReturnsTwice = isReturnsTwiceTarget(calleeEx.symIdent, self.linkFacts.asSlice(), idents)
     }
     // Lower direct calls to standard `sqrt(double)` / `sqrtf(float)` (when not locally defined
@@ -7050,7 +7047,8 @@ impl SsaLowerer {
         }
         return .Ok(try self.f.integer(8, 0))
       },
-      BuiltinKind.AtomicFetchAdd | BuiltinKind.AtomicFetchSub | BuiltinKind.AtomicFetchOr
+      BuiltinKind.AtomicFetchAdd | BuiltinKind.AtomicFetchSub | BuiltinKind.AtomicFetchAddElements
+        | BuiltinKind.AtomicFetchSubElements | BuiltinKind.AtomicFetchOr
         | BuiltinKind.AtomicFetchXor | BuiltinKind.AtomicFetchAnd | BuiltinKind.AtomicAddFetch
         | BuiltinKind.AtomicSubFetch | BuiltinKind.AtomicOrFetch | BuiltinKind.AtomicXorFetch
         | BuiltinKind.AtomicAndFetch => {
@@ -7058,27 +7056,22 @@ impl SsaLowerer {
           const lay = try self.layoutOf(&session.types, ex.ty)
           const dstKind = cTypeToSsaKind(&session.types, ex.ty, &self.target)
           const ord = extractAtomicOrdering(body, ex, 2, session, AtomicOrdering.SeqCst)
-          const isAddOrSub = ex.builtinKind == BuiltinKind.AtomicFetchAdd || ex.builtinKind == BuiltinKind.AtomicFetchSub
-            || ex.builtinKind == BuiltinKind.AtomicAddFetch || ex.builtinKind == BuiltinKind.AtomicSubFetch
+          const inElements = ex.builtinKind == BuiltinKind.AtomicFetchAddElements || ex.builtinKind == BuiltinKind.AtomicFetchSubElements
           var rawDelta: u64 = 0
-          if (session.types.isPointer(ex.ty) && isAddOrSub) {
+          if (session.types.isPointer(ex.ty) && !session.types.isPointer(tSlice[1])) {
             const pNode = session.types.node(session.types.lvalueConvert(ex.ty))
-            const stride = (try self.layoutOf(&session.types, pNode.inner)).size
             const pwTy = session.types.scalar(ptrSignedScalarForBits(self.ptrBits))
-            const idxW = try self.convertValue(vSlice[1], tSlice[1], pwTy, &session.types)
-            if (stride == 1) {
-              rawDelta = idxW
-            } else {
-              const strideW = try self.f.word(stride)
-              rawDelta = try self.f.binary(Binary.Mul, idxW, strideW)
+            rawDelta = try self.convertValue(vSlice[1], tSlice[1], pwTy, &session.types)
+            if (inElements) {
+              rawDelta = try self.scaledIndex(rawDelta, pNode.inner, body, unitDecls, session, embedPool, idents)
             }
           } else {
             rawDelta = try self.convertValue(vSlice[1], tSlice[1], ex.ty, &session.types)
           }
           const dInt = try self.scalarToAtomicInt(rawDelta, lay.size)
           const modOp = match ex.builtinKind {
-            BuiltinKind.AtomicFetchAdd | BuiltinKind.AtomicAddFetch => Modify.Add,
-            BuiltinKind.AtomicFetchSub | BuiltinKind.AtomicSubFetch => Modify.Sub,
+            BuiltinKind.AtomicFetchAdd | BuiltinKind.AtomicFetchAddElements | BuiltinKind.AtomicAddFetch => Modify.Add,
+            BuiltinKind.AtomicFetchSub | BuiltinKind.AtomicFetchSubElements | BuiltinKind.AtomicSubFetch => Modify.Sub,
             BuiltinKind.AtomicFetchOr | BuiltinKind.AtomicOrFetch => Modify.Or,
             BuiltinKind.AtomicFetchXor | BuiltinKind.AtomicXorFetch => Modify.Xor,
             _ => Modify.And,

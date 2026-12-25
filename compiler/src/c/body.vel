@@ -4,7 +4,7 @@ import c.diag { DiagCode }
 import c.pragma_state { StdcPragmaState }
 import c.scope { DeclKind }
 import c.type { TypeId }
-import c.typed_tree { NO_DECL, NO_EXPR, Span, TypedUnit }
+import c.typed_tree { NO_ASM_LABEL, NO_DECL, NO_EXPR, Span, TypedUnit }
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
@@ -126,6 +126,8 @@ pub struct LocalDecl {
   pub isStaticLocal: bool,
   pub staticLocalIdx: u32,
   pub isExtern: bool,
+  /// The label of a block-scope `extern` declaration, or `NO_ASM_LABEL`.
+  pub asmLabelIdx: u32,
   pub isVla: bool,
   /// Slice in `TypedBody.vlaDimExprs` holding runtime VLA dimension expressions.
   pub vlaDimsStart: u32,
@@ -386,6 +388,7 @@ impl BodyState {
       .isStaticLocal = false,
       .staticLocalIdx = NO_DECL,
       .isExtern = true,
+      .asmLabelIdx = NO_ASM_LABEL,
       .isVla = false,
       .vlaDimsStart = 0,
       .vlaDimsLen = 0,

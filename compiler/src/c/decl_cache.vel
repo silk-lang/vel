@@ -65,6 +65,8 @@ pub struct CachedDecl {
   pub alignment: u32,
   /// The constant value of a `constexpr` object, or `NO_CONST`.
   pub constant: u32,
+  pub asmLabel: u32,
+  pub isThreadLocal: bool,
 }
 
 /// One cached file-scope tag declaration or completion effect.
@@ -639,6 +641,7 @@ impl DeclCacheStore {
         cd.isDefined
       )
       if (cd.alignment != 0) { scope.setAlignment(cd.name, cd.alignment) }
+      if (cd.asmLabel != ~0u32 || cd.isThreadLocal) { scope.setSymbol(cd.name, cd.asmLabel, cd.isThreadLocal) }
       if (cd.constant != ~0u32) { scope.setConstant(cd.name, cd.constant) }
       k = k + 1usize
     }
@@ -723,6 +726,8 @@ test "c.decl_cache fast-path hit, pragma-change invalidation, slow-path hit, and
     .isTentative = false,
     .isDefined = true,
     .constant = ~0u32,
+    .asmLabel = ~0u32,
+    .isThreadLocal = false,
   }))
   _ = expectOk(builder.addBodyRange(CachedBodyRange {
     .funcName = idInner,

@@ -41,6 +41,7 @@ import c.token as Tok
 import c.token_stream { BodyRange, CToken, CTokenKind, StreamPosition, TokenStream }
 import c.type { ArrayKind, QUAL_CONST, TypeArena, TypeId, TypeKind, VLA_PARAM_DIM }
 import c.typed_tree as TT {
+  NO_ASM_LABEL,
   BuiltinKind,
   ExprKind,
   FunctionBodyRecord,
@@ -471,6 +472,8 @@ impl BodyChecker {
       }
       if (!isTypedef) { try Parser.checkAlignas(&mut *parser, &*specs, ty, &*session) }
     }
+    // After an error, a name without a type can be an unknown type name.
+    if (!specs.hasExplicitType && parser.errorCount != 0) { return BodyChecker.drainParserDiags(&mut *parser) }
     if let .Some(prev) = ScopeTable.lookupOrdinaryInCurrentScope(&parser.scope, decl.name) {
       const prevTy = TypeId { .index = prev.typeId }
       const hasLinkage = isFunction || (specs.storageClass & SC_EXTERN) != 0
@@ -596,6 +599,7 @@ impl BodyChecker {
           .isStaticLocal = isStatic,
           .staticLocalIdx = staticIdx,
           .isExtern = false,
+          .asmLabelIdx = NO_ASM_LABEL,
           .isVla = isVla,
           .vlaDimsStart = 0,
           .vlaDimsLen = 0,
@@ -732,6 +736,7 @@ impl BodyChecker {
               .isStaticLocal = false,
               .staticLocalIdx = NO_DECL,
               .isExtern = true,
+              .asmLabelIdx = NO_ASM_LABEL,
               .isVla = false,
               .vlaDimsStart = vlaDimsStart,
               .vlaDimsLen = vlaDimsLen,
@@ -749,7 +754,15 @@ impl BodyChecker {
           const localIdx = try parser.body.addExtern(
             decl.name, dKind, finalTy, specs.storageClass, initId, constValIdx, localAlign, decl.nameSpan, decl.span
           )
+          parser.body.localDecls.asMutSlice()[@cast<usize>(localIdx)].asmLabelIdx = decl.asmLabelIdx
           _ = try ScopeTable.declareOrdinary(&mut parser.scope, decl.name, dKind, Linkage.External, finalTy.index, localIdx, localDeclDigest(), decl.nameSpan.toLoc(), false, false)
+          var label = decl.asmLabelIdx
+          var isThreadLocal = (specs.storageClass & SC_THREAD_LOCAL) != 0
+          if let .Some(outer) = ScopeTable.peekFileOrdinary(&parser.scope, decl.name) {
+            if (label == NO_ASM_LABEL) { label = outer.asmLabel }
+            isThreadLocal = isThreadLocal || outer.isThreadLocal
+          }
+          ScopeTable.setSymbol(&mut parser.scope, decl.name, label, isThreadLocal)
         } else {
           const localIdx = objectIdx
           if (staticIdx != NO_DECL) {
@@ -980,6 +993,7 @@ impl BodyChecker {
       .isStaticLocal = false,
       .staticLocalIdx = NO_DECL,
       .isExtern = false,
+      .asmLabelIdx = NO_ASM_LABEL,
       .isVla = false,
       .vlaDimsStart = 0,
       .vlaDimsLen = 0,
@@ -1883,6 +1897,7 @@ pub fn parseFunctionBody(
       .isStaticLocal = false,
       .staticLocalIdx = NO_DECL,
       .isExtern = false,
+      .asmLabelIdx = NO_ASM_LABEL,
       .isVla = false,
       .vlaDimsStart = 0,
       .vlaDimsLen = 0,
