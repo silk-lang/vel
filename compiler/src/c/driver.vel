@@ -5390,12 +5390,12 @@ fn runCompileCommand(
   // names lines, so there such an edit shows, and reading the objects again would cost every link.
   objectsRead := try linkedObjects(a, nativeObjInputs.asSlice(), !optLevel.isNone())
 
-  // One file continues what others that were called the same way have read. Not without `//` comments,
+  // The first thread continues what others that were called the same way have read. Not without `//` comments,
   // which system headers have even then: what a header reads as depends on where it was found first.
   sessionKey := ContentHash { .high = 0, .low = 0 }
   image := Option<SessionImage>.None
   cacheDir := ByteBuf.new(a)
-  if (opts.action == CcAction.CompileObject && inputsSlice.len == 1 && !opts.differential && opts.mode.hasLineComments() && !(useLlvm && opts.lto == CcLto.Full && opts.debugLevel > 0)) {
+  if (inputsSlice.len > 0 && !opts.differential && opts.mode.hasLineComments() && !(useLlvm && opts.lto == CcLto.Full && opts.debugLevel > 0)) {
     if let .Some(dir) = persist.directory() {
       keyStream := ContentHash.stream()
       fk := try makeNoOpBuildKey(a, 4u32, tripleBytes, optTag, useLlvm ? 1u32 : 0u32, modeHash, predefsHash, unitFlagsHash, noOuts, noOuts)

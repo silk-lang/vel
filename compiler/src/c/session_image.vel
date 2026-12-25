@@ -6,6 +6,9 @@
 //! of the allocator's functions, which every container refers to, is copied into the arena and
 //! filled in again by each process.
 //!
+//! Most of the arena is zero: tables with room, freed blocks, small numbers in wide fields. The file
+//! has the words that are not, behind masks that say which these are.
+//!
 //! The file is only valid for one compiler, one way of calling it and one start of the machine, after
 //! which it may be damaged without anyone knowing. It is never changed, only replaced. Whoever maps
 //! it looks at the state of all source files again.
@@ -25,6 +28,7 @@ import std.mem.ops { replace }
 import std.os.fs as os_fs
 import std.path as path_mod
 import std.text as text_mod
+import std.encoding.endian { appendU64Le }
 import std.time { unixNowSecs }
 
 // Whether this target can map a file at an address of its choice.
@@ -33,7 +37,6 @@ const SUPPORTED: bool = Target.os == TargetOs.Linux && Type.sizeOf<usize>() == 8
 static if (Target.os == TargetOs.Linux) {
   extern fn mmap(addr: *void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *void
   extern fn munmap(addr: *void, len: usize) -> i32
-  extern fn lseek(fd: i32, offset: i64, origin: i32) -> i64
 }
 
 // Far from where Linux puts programs, heaps, stacks and mapped files, and where Valgrind lets a
@@ -41,13 +44,15 @@ static if (Target.os == TargetOs.Linux) {
 const BASE: usize = 0x40000000000usize
 const RESERVED: usize = 0x100000000usize
 const PAGE: usize = 4096
+const PROT_READ: i32 = 1
 const PROT_READ_WRITE: i32 = 3
 const MAP_PRIVATE: i32 = 2
 const MAP_FIXED: i32 = 16
 const MAP_ANONYMOUS: i32 = 32
 const MAP_NORESERVE: i32 = 0x4000
+const MAP_POPULATE: i32 = 0x8000
 const MAP_FIXED_NOREPLACE: i32 = 0x100000
-const MAGIC: u64 = 0x31474D4953535343 // "CSSSIMG1"
+const MAGIC: u64 = 0x32474D4953535343 // "CSSSIMG2"
 
 const VTABLE_WORDS: usize = 8
 const SMALL: usize = 1024
@@ -59,6 +64,8 @@ const MIN_TEXT: usize = 8192
 const SLACK: usize = 6 << 20
 // How many files one cache keeps.
 const MAX_FILES: usize = 8
+// How much of a file is written at once.
+const PART: usize = 128 << 10
 const PREFIX: str = "session_"
 // Addresses that differ in the bits from this one on are far from each other.
 const FAR: usize = 44
@@ -68,11 +75,20 @@ owned struct Sessions {
   decl: DeclSession,
 }
 
+// The start of a file. After it, for every eight pages of the arena, there is a word with a byte
+// for each of them: which eighths of the page have something. For each of these eighths there is a
+// word that says which of its 64 words are not zero, and then those words.
+struct Header {
+  magic: u64,
+  // The size of the arena.
+  arena: u64,
+  key: ContentHash,
+  // `Arena.text`.
+  text: u64,
+}
+
 // The start of the mapped memory.
 struct Arena {
-  magic: u64,
-  // The size of the file.
-  size: u64,
   key: ContentHash,
   vtable: [VTABLE_WORDS]usize,
   // Where unused memory begins.
@@ -212,6 +228,41 @@ fn mapNew() -> *Arena {
   return nullptr
 }
 
+unsafe fn allZero(words: *const u64) -> bool {
+  for (i: usize = 0; i < 64; i++) {
+    if (*(words + i) != 0) { return false }
+  }
+  return true
+}
+
+// Fills the zeroed arena of `size` bytes with the `count` words at `from`. Whether they were as
+// many as it takes.
+unsafe fn unpack(from: *const u64, count: usize, size: usize) -> bool {
+  at: usize = 0
+  const words := @cast<*u64>(BASE)
+  const pages := (size + PAGE - 1) / PAGE
+  for (group: usize = 0; group < pages; group += 8) {
+    if (at >= count) { return false }
+    eighths := *(from + at)
+    at++
+    while (eighths != 0) {
+      const eighth := @cast<usize>(@ctz(eighths))
+      eighths &= eighths - 1
+      if (at >= count || group + eighth / 8 >= pages) { return false }
+      mask := *(from + at)
+      at++
+      if (count - at < @cast<usize>(@popcount(mask))) { return false }
+      const to := words + (group * 512 + eighth * 64)
+      while (mask != 0) {
+        *(to + @cast<usize>(@ctz(mask))) = *(from + at)
+        at++
+        mask &= mask - 1
+      }
+    }
+  }
+  return at == count
+}
+
 fn mapFile(a: AllocRef, path: str, key: ContentHash) -> Result<*Arena, AllocError> {
   name := try ByteBuf.fromStr(a, path)
   const cpath := try name.asCStr()
@@ -221,26 +272,27 @@ fn mapFile(a: AllocRef, path: str, key: ContentHash) -> Result<*Arena, AllocErro
     st: os_fs.OsStat = {}
     const known := os_fs.fstatFd(fd, &mut st)
     const size := @cast<usize>(st.size)
-    if (!known || size < Type.sizeOf<Arena>() || size > RESERVED / 2) {
+    const start := Type.sizeOf<Header>()
+    if (!known || size < start || size > RESERVED / 2) {
       _ := os_fs.close(fd)
       return .Ok(nullptr)
     }
-    const file := (size + PAGE - 1) & ~(PAGE - 1)
-    const got := mmap(@cast<*void>(BASE), file, PROT_READ_WRITE, MAP_PRIVATE | MAP_FIXED_NOREPLACE, fd, 0)
+    const file := mmap(nullptr, size, PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd, 0)
     _ := os_fs.close(fd)
-    if (@cast<usize>(got) != BASE) {
-      if (@cast<isize>(got) != -1) { _ := munmap(got, file) }
-      return .Ok(nullptr)
-    }
-    const arena := @cast<*Arena>(got)
-    if ((*arena).magic == MAGIC && (*arena).size == @cast<u64>(size) && ContentHash.equals((*arena).key, key)) {
-      const rest := @cast<*void>(BASE + file)
-      const flags := MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE
-      const more := mmap(rest, RESERVED - file, PROT_READ_WRITE, flags, -1, 0)
-      if (more == rest) { return .Ok(arena) }
-      if (@cast<isize>(more) != -1) { _ := munmap(more, RESERVED - file) }
-    }
-    _ := munmap(got, file)
+    if (@cast<isize>(file) == -1) { return .Ok(nullptr) }
+    defer _ := munmap(file, size)
+    const header := @cast<*const Header>(file)
+    const used := @cast<usize>((*header).arena)
+    if ((*header).magic != MAGIC || !ContentHash.equals((*header).key, key)
+      || used < Type.sizeOf<Arena>() || used > RESERVED / 2) { return .Ok(nullptr) }
+    const arena := mapNew()
+    if (arena == nullptr) { return .Ok(nullptr) }
+    // Nearly all of these pages get something. This is cheaper than a fault for each.
+    const flags := MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_POPULATE
+    const whole := (used + PAGE - 1) & ~(PAGE - 1)
+    if (mmap(@cast<*void>(BASE), whole, PROT_READ_WRITE, flags, -1, 0) == @cast<*void>(BASE)
+      && unpack(@cast<*const u64>(@cast<usize>(file) + start), (size - start) / 8, used)) { return .Ok(arena) }
+    _ := munmap(@cast<*void>(BASE), RESERVED)
   }
   return .Ok(nullptr)
 }
@@ -252,19 +304,19 @@ fn heldText(a: AllocRef, path: str, key: ContentHash) -> Result<usize, AllocErro
   unsafe {
     const fd := os_fs.open(try name.asCStr(), os_fs.O_RDONLY | os_fs.O_CLOEXEC, 0)
     if (fd < 0) { return .Ok(0) }
-    held: Arena = {}
-    const size := Type.sizeOf<Arena>()
+    held: Header = {}
+    const size := Type.sizeOf<Header>()
     const got := os_fs.read(fd, @cast<*void>(&mut held), size)
     _ := os_fs.close(fd)
     if (got != @cast<isize>(size) || held.magic != MAGIC || !ContentHash.equals(held.key, key)) { return .Ok(0) }
-    return .Ok(held.text)
+    return .Ok(@cast<usize>(held.text))
   }
 }
 
 // `key`, and what else a file depends on.
 fn fullKey(a: AllocRef, key: ContentHash) -> Result<Option<ContentHash>, AllocError> {
   s := ContentHash.stream()
-  s.appendStr("c-session-v1")
+  s.appendStr("c-session-v2")
   s.appendWord(key.high, 8)
   s.appendWord(key.low, 8)
   boot := match fs.readFile(a, "/proc/sys/kernel/random/boot_id") {
@@ -325,24 +377,6 @@ fn makeRoom(a: AllocRef, directory: &[u8]) -> Result<bool, AllocError> {
     if (Type.isVariant(&fs.removeFile(a, oldest.asStr()), .Err)) { return .Ok(false) }
   }
   return .Ok(true)
-}
-
-// Goes on at `offset` of a new file, and leaves zeros before it.
-unsafe fn skipTo(fd: i32, offset: usize) -> bool {
-  static if (Target.os == TargetOs.Linux) {
-    return lseek(fd, @cast<i64>(offset), 0) == @cast<i64>(offset)
-  } else {
-    return false
-  }
-}
-
-// Whether the page at `offset` in the arena has only zeros.
-unsafe fn isZero(offset: usize) -> bool {
-  const words := @cast<*const usize>(BASE + offset)
-  for (i: usize = 0; i < PAGE / 8; i++) {
-    if (*(words + i) != 0) { return false }
-  }
-  return true
 }
 
 impl Image {
@@ -414,11 +448,9 @@ impl Image {
       }
       // Another process may have left more in the meantime.
       if (try heldText(a, path.asStr(), arena.key) >= arena.text) { return .Ok(false) }
-      arena.magic = MAGIC
-      arena.size = @cast<u64>(size)
       for (i: usize = 0; i < VTABLE_WORDS; i++) { arena.vtable[i] = 0 }
-      if (!try self.closed(a, size)) { return .Ok(false) }
-      return self.write(a, directory, path.asStr(), size)
+      const others := match try Others.find(a) { .Some(found) => found, .None => { return .Ok(false) } }
+      return self.write(a, directory, path.asStr(), size, &others)
     }
   }
 
@@ -434,9 +466,103 @@ impl Image {
     return sessions.decl.moveConstVals(self.alloc)
   }
 
-  // Whether nothing in the arena can be an address outside of it.
-  unsafe fn closed(self: &Self, a: AllocRef, size: usize) -> Result<bool, AllocError> {
-    maps := match fs.readFile(a, "/proc/self/maps") { .Ok(text) => text, .Err(_) => { return .Ok(false) } }
+  // Writes the arena to `path` unless it has an address outside of it.
+  unsafe fn write(self: &Self, a: AllocRef, directory: &[u8], path: str, size: usize, others: &Others) -> Result<bool, AllocError> {
+    fresh := try ByteBuf.fromStr(a, path)
+    try fresh.pushStr(".new")
+    const fd := os_fs.open(try fresh.asCStr(), os_fs.O_WRONLY | os_fs.O_CREAT | os_fs.O_EXCL | os_fs.O_CLOEXEC, 0o644)
+    if (fd < 0) {
+      // Another process is writing it, or stopped while it did.
+      batch := StatBatch.new(a)
+      const other := try batch.stat(fresh.asBytes())
+      if (other.exists && unixNowSecs() - other.mtimeSec > 60) { _ := os_fs.unlink(try fresh.asCStr()) }
+      return .Ok(false)
+    }
+    out := Output { .fd = fd, .ok = true, .part = try ByteBuf.withCapacity(a, PART + 9 * 4096) }
+    const header := Header {
+      .magic = MAGIC, .arena = @cast<u64>(size), .key = (*self.arena).key, .text = @cast<u64>((*self.arena).text),
+    }
+    try out.part.pushBytes({ .ptr = @cast<*const u8>(&header), .len = Type.sizeOf<Header>() })
+    ok := try out.pack(size, others)
+    out.flush()
+    ok = os_fs.close(fd) == 0 && ok && out.ok
+    if (ok) {
+      if (!self.mapped) { try makeRoom(a, directory) }
+      // ext4 writes a file to the disk at once if it takes the place of another.
+      _ := fs.removeFile(a, path)
+      target := try ByteBuf.fromStr(a, path)
+      ok = os_fs.rename(try fresh.asCStr(), try target.asCStr()) == 0
+    }
+    if (!ok) { _ := os_fs.unlink(try fresh.asCStr()) }
+    return .Ok(ok)
+  }
+}
+
+// A file that is being written.
+struct Output {
+  fd: i32,
+  ok: bool,
+  part: ByteBuf,
+}
+
+impl Output {
+  unsafe fn flush(self: &mut Self) {
+    const part := self.part.asBytes()
+    done: usize = 0
+    while (self.ok && done < part.len) {
+      const n := os_fs.write(self.fd, @cast<*const void>(part.ptr + done), part.len - done)
+      if (n < 0 && os_fs.errno() == os_fs.EINTR) { continue }
+      if (n <= 0) { self.ok = false } else { done += @cast<usize>(n) }
+    }
+    self.part.clear()
+  }
+
+  // Writes what is in the first `size` bytes of the arena, as `Header` says. False if some of it
+  // can be an address of something else.
+  unsafe fn pack(self: &mut Self, size: usize, others: &Others) -> Result<bool, AllocError> {
+    const pages := (size + PAGE - 1) / PAGE
+    for (group: usize = 0; group < pages; group += 8) {
+      const from := @cast<*const u64>(BASE + group * PAGE)
+      const count := (pages - group < 8 ? pages - group : 8) * 8
+      eighths: u64 = 0
+      for (i: usize = 0; i < count; i++) {
+        if (!allZero(from + i * 64)) { eighths |= 1u64 << @cast<u32>(i) }
+      }
+      try appendU64Le(&mut self.part, eighths)
+      for (i: usize = 0; i < count; i++) {
+        if ((eighths >> @cast<u32>(i)) & 1 == 0) { continue }
+        const words := from + i * 64
+        mask: u64 = 0
+        for (k: usize = 0; k < 64; k++) {
+          if (*(words + k) != 0) { mask |= 1u64 << @cast<u32>(k) }
+        }
+        try appendU64Le(&mut self.part, mask)
+        while (mask != 0) {
+          const word := *(words + @cast<usize>(@ctz(mask)))
+          mask &= mask - 1
+          if (others.has(@cast<usize>(word))) { return .Ok(false) }
+          try appendU64Le(&mut self.part, word)
+        }
+      }
+      if (self.part.len() >= PART) { self.flush() }
+    }
+    return .Ok(true)
+  }
+}
+
+// The memory of the process outside of the arena.
+struct Others {
+  from: Vec<usize>,
+  to: Vec<usize>,
+  start: usize,
+  span: usize,
+  above: usize,
+  reach: usize,
+}
+
+impl Others {
+  fn find(a: AllocRef) -> Result<Option<Others>, AllocError> {
+    maps := match fs.readFile(a, "/proc/self/maps") { .Ok(text) => text, .Err(_) => { return .Ok(.None) } }
     const text := maps.asBytes()
     starts := Vec<usize>.new(a)
     ends := Vec<usize>.new(a)
@@ -466,62 +592,25 @@ impl Image {
     }
     const from := starts.asSlice()
     const to := ends.asSlice()
-    const words := @cast<*const usize>(self.arena)
     // Programs and their heaps are far below shared libraries and stacks. Few numbers are near either.
     low: usize = 0
     while (low + 1 < from.len && from[low + 1] >> FAR == from[0] >> FAR) { low++ }
-    if (from.len == 0 || from[0] < 0x10000) { return .Ok(false) }
+    if (from.len == 0 || from[0] < 0x10000) { return .Ok(.None) }
     const start := from[0]
     const span := to[low] - start
     const above := low + 1 < from.len ? from[low + 1] : start
     const reach := low + 1 < from.len ? to[from.len - 1] - above : span
-    for (i: usize = 0; i < size / 8; i++) {
-      const word := *(words + i)
-      if (word - start >= span && word - above >= reach) { continue }
-      for (k: usize = 0; k < from.len; k++) {
-        if (word >= from[k] && word < to[k]) { return .Ok(false) }
-      }
-    }
-    return .Ok(true)
+    return .Ok(.Some(Others { .from = starts, .to = ends, .start = start, .span = span, .above = above, .reach = reach }))
   }
 
-  unsafe fn write(self: &Self, a: AllocRef, directory: &[u8], path: str, size: usize) -> Result<bool, AllocError> {
-    fresh := try ByteBuf.fromStr(a, path)
-    try fresh.pushStr(".new")
-    const fd := os_fs.open(try fresh.asCStr(), os_fs.O_WRONLY | os_fs.O_CREAT | os_fs.O_EXCL | os_fs.O_CLOEXEC, 0o644)
-    if (fd < 0) {
-      // Another process is writing it, or stopped while it did.
-      batch := StatBatch.new(a)
-      const other := try batch.stat(fresh.asBytes())
-      if (other.exists && unixNowSecs() - other.mtimeSec > 60) { _ := os_fs.unlink(try fresh.asCStr()) }
-      return .Ok(false)
+  fn has(self: &Self, word: usize) -> bool {
+    if (word - self.start >= self.span && word - self.above >= self.reach) { return false }
+    const from := self.from.asSlice()
+    const to := self.to.asSlice()
+    for (k: usize = 0; k < from.len; k++) {
+      if (word >= from[k] && word < to[k]) { return true }
     }
-    // Unused parts of tables and freed blocks are zero. Pages of zeros take no place in the file.
-    done: usize = 0
-    while (done < size) {
-      if (done % PAGE == 0) {
-        from := done
-        while (from + PAGE < size && isZero(from)) { from += PAGE }
-        if (from != done && !skipTo(fd, from)) { break }
-        done = from
-      }
-      end := (done | (PAGE - 1)) + 1
-      while (end < size && (end + PAGE >= size || !isZero(end))) { end += PAGE }
-      const n := os_fs.write(fd, @cast<*const void>(BASE + done), (end < size ? end : size) - done)
-      if (n < 0 && os_fs.errno() == os_fs.EINTR) { continue }
-      if (n <= 0) { break }
-      done += @cast<usize>(n)
-    }
-    ok := os_fs.close(fd) == 0 && done == size
-    if (ok) {
-      if (!self.mapped) { try makeRoom(a, directory) }
-      // ext4 writes a file to the disk at once if it takes the place of another.
-      _ := fs.removeFile(a, path)
-      target := try ByteBuf.fromStr(a, path)
-      ok = os_fs.rename(try fresh.asCStr(), try target.asCStr()) == 0
-    }
-    if (!ok) { _ := os_fs.unlink(try fresh.asCStr()) }
-    return .Ok(ok)
+    return false
   }
 }
 
